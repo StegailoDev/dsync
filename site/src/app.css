@@ -1,0 +1,79 @@
+@import '@fontsource-variable/archivo/wdth.css';
+
+:root {
+	color-scheme: light dark;
+	--bg: light-dark(#ffffff, #15140f);
+	--ink: light-dark(#15140f, #f4f1e4);
+	--soft: light-dark(#5b584c, #b5b09d);
+	--line: light-dark(#dcd9cd, #3a382e);
+	--panel: light-dark(#f4f2ea, #211f18);
+	--field: #ffd21a;
+	--on-field: #15140f;
+	--link: light-dark(#0b4fc4, #ffd21a);
+	--mono: ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace;
+}
+* {
+	box-sizing: border-box;
+	min-width: 0;
+}
+html {
+	scroll-padding-top: 24px;
+}
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--ink);
+	font: 17px/1.55 'Archivo Variable', system-ui, sans-serif;
+	overflow-x: clip;
+}
+h1,
+h2,
+h3 {
+	font-stretch: 112%;
+	font-weight: 750;
+	line-height: 1.1;
+	letter-spacing: -0.015em;
+	text-wrap: balance;
+	margin: 0;
+}
+h2 {
+	font-size: clamp(27px, 3.4vw, 38px);
+}
+p {
+	margin: 0;
+	text-wrap: pretty;
+}
+a {
+	color: var(--link);
+	text-underline-offset: 3px;
+}
+:focus-visible {
+	outline: 3px solid var(--link);
+	outline-offset: 2px;
+}
+code,
+pre {
+	font-family: var(--mono);
+	font-size: 0.86em;
+}
+code {
+	overflow-wrap: anywhere;
+}
+pre {
+	margin: 0;
+	overflow-x: auto;
+	background: var(--panel);
+	padding: 16px 18px;
+	line-height: 1.6;
+}
+pre code {
+	font-size: 1em;
+	overflow-wrap: normal;
+}
+.band {
+	padding: clamp(40px, 6vw, 84px) max(5vw, 18px);
+}
+.band > * {
+	max-width: 1200px;
+	margin-inline: auto;
+}
