@@ -1,7 +1,7 @@
 <script>
 	import { resolve } from '$app/paths';
 	import Race from '#lib/Race.svelte';
-	import { RELEASES } from '#lib/site.js';
+	import Install from '#lib/Install.svelte';
 
 	let { data } = $props();
 	const doc = (slug) => resolve('/docs/[slug]', { slug }) + '/';
@@ -55,9 +55,9 @@ dsync -n --delete ./site/ host:/www`;
 				dsync is used like rsync, but spreads every transfer, even of a single file, over several
 				connections at once. On long-distance links that can make it several times faster.
 			</p>
-			<pre><code>cargo install dsync-cli</code></pre>
+			<Install />
 			<p class="links">
-				<a class="main" href={RELEASES}>Download</a>
+				<a class="main" href="{resolve('/releases')}/">All downloads</a>
 				<a href={doc('getting-started')}>Get started</a>
 			</p>
 		</div>
@@ -186,11 +186,6 @@ dsync -n --delete ./site/ host:/www`;
 		margin-top: 20px;
 		font-size: 19px;
 		max-width: 34em;
-	}
-	.intro pre {
-		margin-top: 24px;
-		background: var(--on-field);
-		color: #f4f1e4;
 	}
 	.links {
 		display: flex;

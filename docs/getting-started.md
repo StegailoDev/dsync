@@ -2,9 +2,30 @@
 
 ## Install
 
-Download an archive for Linux or Windows from the
-[releases page](https://github.com/StegailoDev/dsync/releases) and put `dsync` in
-your `PATH`, or build it with Rust 1.85 or newer and a C compiler:
+On Linux:
+
+```sh
+curl -fsSL https://dsync.stegailo.com/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://dsync.stegailo.com/install.ps1 | iex
+```
+
+The installer downloads the latest release, checks its SHA-256 and puts `dsync`
+in `/usr/local/bin` (for root), `~/.local/bin` or `%LOCALAPPDATA%\Programs\dsync`.
+`DSYNC_VERSION` and `DSYNC_INSTALL_DIR` in the environment choose another version
+or directory:
+
+```sh
+curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.1.0 sh
+```
+
+You can also download an archive from the
+[releases page](https://dsync.stegailo.com/releases/), or build dsync with
+Rust 1.85 or newer and a C compiler:
 
 ```sh
 cargo install dsync-cli
@@ -13,12 +34,10 @@ cargo install dsync-cli
 The crate is called `dsync-cli` because `dsync` on crates.io is an unrelated
 project. The command is `dsync`.
 
-To sync with another machine over SSH, install dsync there too. The Linux
-binaries are static, so copying one file is enough:
+To sync with another machine over SSH, install dsync there too:
 
 ```sh
-scp dsync user@server:/usr/local/bin/
-ssh user@server chmod +x /usr/local/bin/dsync
+ssh root@server 'curl -fsSL https://dsync.stegailo.com/install.sh | sh'
 ```
 
 If it is not in the remote `PATH`, name it with `--remote-dsync /path/to/dsync`.

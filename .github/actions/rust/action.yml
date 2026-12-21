@@ -1,0 +1,50 @@
+# Installs Rust and restores the dependencies and build output of an earlier run.
+#
+# GitHub shows a cache only to the branch or tag that made it, and to everyone
+# if that was the default branch. So a run on master fills the cache, and one
+# for a tag only reads it.
+name: Rust with cache
+description: Installs Rust and caches ~/.cargo and target
+inputs:
+  name:
+    description: Tells apart jobs that build different things on the same system
+    required: true
+  toolchain:
+    description: Rust version
+    default: stable
+  components:
+    description: Additional rustup components, separated by commas
+    default: ''
+runs:
+  using: composite
+  steps:
+    - id: rust
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+        PREFIX: rust-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}
+      run: |
+        rustup toolchain install "$TOOLCHAIN" --profile minimal ${COMPONENTS:+-c "$COMPONENTS"}
+        rustup default "$TOOLCHAIN"
+        prefix=$PREFIX-$(rustc -V | cut -d' ' -f2)
+        echo "prefix=$prefix" >>"$GITHUB_OUTPUT"
+        echo "CARGO_INCREMENTAL=0" >>"$GITHUB_ENV"
+    - if: github.ref_type == 'branch'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ steps.rust.outputs.prefix }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: ${{ steps.rust.outputs.prefix }}-
+    - if: github.ref_type == 'tag'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ steps.rust.outputs.prefix }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: ${{ steps.rust.outputs.prefix }}-

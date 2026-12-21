@@ -1,7 +1,8 @@
 # Releasing
 
-Pushing a tag `vX.Y.Z` builds the binaries and the C libraries, creates the
-GitHub release and publishes the crates.
+Pushing a tag `vX.Y.Z` builds the binaries and the C libraries, runs the
+tests, creates the GitHub release with its checksums, publishes the crates and
+updates the website. Nothing runs on ordinary pushes.
 
 ## Every release
 
@@ -9,7 +10,9 @@ GitHub release and publishes the crates.
    `[workspace.package] version` and the `dsync-core` entry of
    `[workspace.dependencies]`. Run `cargo check` to update `Cargo.lock`.
 2. Add a `## X.Y.Z` section to `CHANGELOG.md`. It becomes the release notes.
-3. Commit, push, and wait for CI to pass.
+3. Commit, push, and start the *Release* workflow on `master` by hand. It runs
+   the tests and builds everything without publishing. It also fills the build
+   cache, which makes the real release faster.
 4. Tag and push:
 
    ```sh
@@ -18,9 +21,7 @@ GitHub release and publishes the crates.
    ```
 
 The workflow stops before publishing anything if the tag does not match the
-version, the changelog has no such section, or a test or build fails. To try
-the builds without a release, start the *Release* workflow by hand: it stops
-after building.
+version, the changelog has no such section, or a test or build fails.
 
 A version on crates.io can be yanked but never replaced. If something is wrong
 with a release, publish a new patch version.
@@ -33,7 +34,7 @@ with a release, publish a new patch version.
 * **Secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`**: the account
   that holds `stegailo.com`, and a token with the permission *Account →
   Cloudflare Pages → Edit*. The *Website* workflow creates the Pages project
-  `dsync` and deploys to it on every change of the site or the documentation.
+  `dsync` if needed and deploys to it, after a release or when started by hand.
   Without them it only builds.
 * **Domain**: after the first deployment, in the Cloudflare dashboard, Pages →
   `dsync` → Custom domains → add `dsync.stegailo.com`.

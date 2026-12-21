@@ -1,17 +1,16 @@
-# Builds the website and deploys it to Cloudflare Pages, see RELEASING.md.
+# Builds the website and deploys it to Cloudflare Pages, see RELEASING.md. Runs
+# after a release, or by hand.
 name: Website
 
 on:
-  push:
-    branches: [master]
-    paths: [site/**, docs/**, bench/results/**, .github/workflows/pages.yml]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pages
+  group: website
 
 jobs:
   deploy:
@@ -24,6 +23,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
       - run: npm ci && npm run build
         working-directory: site
       - name: Deploy

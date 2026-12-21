@@ -1,6 +1,5 @@
 # dsync
 
-[![CI](https://github.com/StegailoDev/dsync/actions/workflows/ci.yml/badge.svg)](https://github.com/StegailoDev/dsync/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/dsync-cli.svg)](https://crates.io/crates/dsync-cli)
 [![docs.rs](https://img.shields.io/docsrs/dsync-core)](https://docs.rs/dsync-core)
 
@@ -37,12 +36,20 @@ memory than rsync: see [all results](docs/benchmarks.md), including downloads.
 
 ## Install
 
-Download a binary for Linux or Windows from the [releases page](https://github.com/StegailoDev/dsync/releases),
-or:
+Linux:
 
 ```sh
-cargo install dsync-cli
+curl -fsSL https://dsync.stegailo.com/install.sh | sh
 ```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://dsync.stegailo.com/install.ps1 | iex
+```
+
+Or download any version from the [releases page](https://dsync.stegailo.com/releases/),
+or build it with `cargo install dsync-cli`.
 
 Install it on the remote machine as well.
 

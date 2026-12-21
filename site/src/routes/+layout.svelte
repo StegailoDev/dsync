@@ -1,10 +1,11 @@
 <script>
 	import '../app.css';
 	import { resolve } from '$app/paths';
-	import { REPO, RELEASES } from '#lib/site.js';
+	import { REPO } from '#lib/site.js';
 
 	let { children } = $props();
 	const docs = resolve('/docs/[slug]', { slug: 'getting-started' }) + '/';
+	const releases = resolve('/releases') + '/';
 	const bench = resolve('/docs/[slug]', { slug: 'benchmarks' }) + '/';
 </script>
 
@@ -12,6 +13,7 @@
 	<a class="logo" href={resolve('/')}>dsync</a>
 	<nav aria-label="Main">
 		<a href={docs}>Docs</a>
+		<a href={releases}>Releases</a>
 		<a href={bench}>Benchmarks</a>
 		<a href={REPO}>GitHub</a>
 	</nav>
@@ -23,7 +25,7 @@
 	<p>dsync is free software under the MIT license.</p>
 	<nav aria-label="Footer">
 		<a href={docs}>Docs</a>
-		<a href={RELEASES}>Releases</a>
+		<a href={releases}>Releases</a>
 		<a href="{REPO}/issues">Report a problem</a>
 	</nav>
 </footer>

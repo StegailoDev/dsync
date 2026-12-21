@@ -30,8 +30,8 @@ jobs:
               { echo "::error::$package does not have version $version"; exit 1; }
           done
 
-  ci:
-    uses: ./.github/workflows/ci.yml
+  checks:
+    uses: ./.github/workflows/checks.yml
 
   build:
     needs: check
@@ -53,12 +53,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add ${{ matrix.target }}
+      - uses: ./.github/actions/rust
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.target }}
+      - run: rustup target add ${{ matrix.target }}
       - if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - name: Build
@@ -88,7 +86,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: [ci, build]
+    needs: [checks, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -104,7 +102,10 @@ jobs:
         run: |
           ci/release-notes.sh "${GITHUB_REF_NAME#v}" >notes.md
           cd dist
-          sha256sum * >SHA256SUMS
+          # One file with all checksums, and one next to every archive.
+          sha256sum * >../SHA256SUMS
+          for archive in *; do sha256sum "$archive" >"$archive.sha256"; done
+          mv ../SHA256SUMS .
           case $GITHUB_REF_NAME in *-*) pre=--prerelease ;; *) pre= ;; esac
           gh release create "$GITHUB_REF_NAME" * --verify-tag $pre \
             --title "dsync ${GITHUB_REF_NAME#v}" --notes-file ../notes.md
@@ -132,3 +133,8 @@ jobs:
               cargo publish --locked -p "$package"
             fi
           done
+
+  website:
+    needs: release
+    uses: ./.github/workflows/website.yml
+    secrets: inherit
