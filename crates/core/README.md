@@ -1,6 +1,6 @@
 # dsync-core
 
-The library behind [dsync](https://github.com/StegaDP/dsync): one-way file
+The library behind [dsync](https://github.com/StegailoDev/dsync): one-way file
 synchronization over QUIC that sends only what changed. Works between local
 paths, over SSH, and with a dsync daemon.
 

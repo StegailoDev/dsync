@@ -85,6 +85,6 @@ are in flight at once; lower `--connections` and `-j` trade speed for memory.
 rsync ran in WSL 2 on the same PC, because it has no native Windows version;
 the others ran natively. All tools had their default settings apart from
 what the table says, and rclone its `sftp` backend. The
-[scripts and raw results](https://github.com/StegaDP/dsync/tree/master/bench)
+[scripts and raw results](https://github.com/StegailoDev/dsync/tree/master/bench)
 are in the repository. One run each on one network: expect other numbers on
 yours, and measure if it matters.

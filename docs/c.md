@@ -32,9 +32,9 @@ int main(void)
 }
 ```
 
-The [header](https://github.com/StegaDP/dsync/blob/master/crates/ffi/include/dsync.h)
+The [header](https://github.com/StegailoDev/dsync/blob/master/crates/ffi/include/dsync.h)
 documents every function, and
-[`sync.c`](https://github.com/StegaDP/dsync/blob/master/crates/ffi/examples/sync.c)
+[`sync.c`](https://github.com/StegailoDev/dsync/blob/master/crates/ffi/examples/sync.c)
 shows events and progress.
 
 ## Linking

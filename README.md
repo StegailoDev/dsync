@@ -1,6 +1,6 @@
 # dsync
 
-[![CI](https://github.com/StegaDP/dsync/actions/workflows/ci.yml/badge.svg)](https://github.com/StegaDP/dsync/actions/workflows/ci.yml)
+[![CI](https://github.com/StegailoDev/dsync/actions/workflows/ci.yml/badge.svg)](https://github.com/StegailoDev/dsync/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/dsync-cli.svg)](https://crates.io/crates/dsync-cli)
 [![docs.rs](https://img.shields.io/docsrs/dsync-core)](https://docs.rs/dsync-core)
 
@@ -37,7 +37,7 @@ memory than rsync: see [all results](docs/benchmarks.md), including downloads.
 
 ## Install
 
-Download a binary from the [releases page](https://github.com/StegaDP/dsync/releases),
+Download a binary from the [releases page](https://github.com/StegailoDev/dsync/releases),
 or:
 
 ```sh
@@ -55,7 +55,7 @@ Install it on the remote machine as well.
 * [How it works](docs/how-it-works.md)
 * [Benchmarks](docs/benchmarks.md)
 
-The same pages are on the [website](https://stegadp.github.io/dsync/).
+The same pages are on the [website](https://stegailodev.github.io/dsync/).
 
 dsync copies one way, and does not preserve owners, ACLs, extended attributes
 or hard links. It is young: until 1.0, use the same version on both ends.
