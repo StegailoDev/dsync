@@ -1,0 +1,82 @@
+# dsync
+
+[![CI](https://github.com/StegaDP/dsync/actions/workflows/ci.yml/badge.svg)](https://github.com/StegaDP/dsync/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/dsync-cli.svg)](https://crates.io/crates/dsync-cli)
+[![docs.rs](https://img.shields.io/docsrs/dsync-core)](https://docs.rs/dsync-core)
+
+Copies files and directory trees to another machine, and next time sends only
+what changed. Used like rsync, but it runs over several QUIC connections at
+once, which makes a large difference on long-distance links.
+
+```sh
+dsync -P ./dataset/ user@server:/srv/dataset/   # push
+dsync user@server:/srv/logs/ ./logs/            # pull
+dsync --delete ./site/ user@server:/www/        # mirror
+```
+
+Uploading 5 GiB from a Windows PC to a Linux server over the internet:
+
+| | one video file | the video, changed | 1000 CSV files | the CSVs, changed |
+|---|---|---|---|---|
+| **dsync** | **58 s** | **33 s** | **20 s** | **3.7 s** |
+| rsync | 313 s | 40 s | 258 s | 6.2 s |
+| rsync `-z` (zstd) | – | – | 88 s | 5.9 s |
+| mutagen | 261 s | 96 s | 246 s | 30 s |
+| rclone (sftp) | 278 s | 278 s | 450 s | 71 s |
+
+One run each, on one network. dsync is not ahead everywhere, and uses more
+memory than rsync: see [all results](docs/benchmarks.md), including downloads.
+
+* **No setup.** It starts its other half over SSH. If UDP is blocked, it goes
+  through the SSH connection instead.
+* **Verified.** Every file is checked with BLAKE3 before it replaces the old
+  one, in a single step.
+* **Small changes stay small,** even when they shift the rest of a file.
+* **Native on Windows, Linux and macOS,** as one binary of about 3 MB.
+* **Embeddable**, as a [Rust crate](docs/rust.md) or a [C library](docs/c.md).
+
+## Install
+
+Download a binary from the [releases page](https://github.com/StegaDP/dsync/releases),
+or:
+
+```sh
+cargo install dsync-cli
+```
+
+Install it on the remote machine as well.
+
+## Documentation
+
+* [Getting started](docs/getting-started.md)
+* [Command line](docs/cli.md)
+* [Rust library](docs/rust.md)
+* [C library](docs/c.md)
+* [How it works](docs/how-it-works.md)
+* [Benchmarks](docs/benchmarks.md)
+
+The same pages are on the [website](https://stegadp.github.io/dsync/).
+
+dsync copies one way, and does not preserve owners, ACLs, extended attributes
+or hard links. It is young: until 1.0, use the same version on both ends.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+| directory | contents |
+|---|---|
+| `crates/core` | the library, package `dsync-core` |
+| `crates/cli` | the `dsync` command, package `dsync-cli` |
+| `crates/ffi` | the C library |
+| `docs`, `site` | documentation, and the website made from it |
+| `bench` | benchmark scripts and raw results |
+
+[RELEASING.md](RELEASING.md) describes how a release is made.
+
+## License
+
+[MIT](LICENSE)
