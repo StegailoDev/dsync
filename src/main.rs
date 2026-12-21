@@ -27,7 +27,7 @@ Options:
   -W, --whole-file         never use delta transfer
   -z, --compress-level N   zstd level (default 3, 0 disables)
       --no-compress        same as --compress-level 0
-  -j, --jobs N             files transferred in parallel (default 4)
+  -j, --jobs N             files transferred in parallel (default 8)
       --exclude PATTERN    skip matching paths (repeatable; *, **, ?)
       --no-perms           do not copy permission bits
       --fsync              fsync every file before installing it
@@ -38,6 +38,10 @@ Options:
   -e, --ssh CMD            ssh command (default \"ssh\")
       --remote-dsync PATH  dsync program on the remote host (default \"dsync\")
       --port N[-M]         UDP port (range) for the remote side
+                           (default: first free of 7444-7459, else any)
+      --transport MODE     auto (default): direct UDP, else tunnel through ssh;
+                           direct: UDP only; ssh: always tunnel through ssh
+      --connections N      parallel connections per session (default 8)
       --cc cubic|bbr       congestion controller (default cubic)
       --token TOKEN        daemon token (or DSYNC_TOKEN)
       --fingerprint HEX    expected daemon certificate fingerprint
@@ -102,6 +106,10 @@ fn run() -> Result<ExitCode> {
             args.pos = 1;
             return run_server(args);
         }
+        Some("--attach") if args.items.len() == 3 => {
+            session::run_attach(args.items[1].parse()?, &args.items[2])?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some("serve") => {
             args.pos = 1;
             return run_daemon(args);
@@ -144,6 +152,17 @@ fn run() -> Result<ExitCode> {
                 "remote-dsync" => cfg.remote_dsync = args.value("--remote-dsync", inline)?,
                 "port" => cfg.ports = Some(parse_ports(&args.value("--port", inline)?)?),
                 "cc" => cfg.congestion = parse_cc(&args.value("--cc", inline)?)?,
+                "connections" => {
+                    cfg.connections = args.value("--connections", inline)?.parse::<usize>()?.clamp(1, 16)
+                }
+                "transport" => {
+                    cfg.transport = match args.value("--transport", inline)?.as_str() {
+                        "auto" => session::TransportMode::Auto,
+                        "direct" | "udp" | "quic" => session::TransportMode::Direct,
+                        "ssh" | "tunnel" => session::TransportMode::Ssh,
+                        other => bail!("unknown transport {other}"),
+                    }
+                }
                 "token" => cfg.token = Some(args.value("--token", inline)?),
                 "fingerprint" => {
                     cfg.fingerprint = Some(parse_fingerprint(&args.value("--fingerprint", inline)?)?)
@@ -273,11 +292,11 @@ fn split_command(s: &str) -> Vec<String> {
 }
 
 fn run_server(mut args: Args) -> Result<ExitCode> {
-    let mut ports = (0, 0);
+    let mut ports = None;
     let mut cc = Congestion::Cubic;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--port" => ports = parse_ports(&args.value("--port", None)?)?,
+            "--port" => ports = Some(parse_ports(&args.value("--port", None)?)?),
             "--cc" => cc = parse_cc(&args.value("--cc", None)?)?,
             other => bail!("unknown server option {other}"),
         }

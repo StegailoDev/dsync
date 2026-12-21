@@ -4,6 +4,7 @@
 
 use crate::chunk;
 use crate::error::{Context, Result};
+use crate::lanes::Lanes;
 use crate::proto::*;
 use crate::scan::{Excludes, has_trailing_separator, join_safe, ns_to_system_time};
 use crate::sender::{WANT_CHECK, WANT_SIG, hash_reader};
@@ -34,7 +35,23 @@ struct Shared {
     opts: Arc<Options>,
     stats: Arc<Stats>,
     plans: Mutex<HashMap<u64, Planned>>,
+    /// Files arriving in several segments, by list index.
+    assemblies: Mutex<HashMap<u64, Arc<Mutex<Assembly>>>>,
     verbose: bool,
+}
+
+/// A file being written by several segment streams at once.
+struct Assembly {
+    planned: Planned,
+    rel: String,
+    tmp: PathBuf,
+    /// `None` once finished, or if the temporary file could not be created.
+    file: Option<File>,
+    remaining: u64,
+    failed: bool,
+    mtime: i64,
+    btime: i64,
+    perm: u32,
 }
 
 struct PlanItem {
@@ -48,6 +65,8 @@ struct PlanItem {
 
 enum Completion {
     Done,
+    /// One segment of a file that is still incomplete.
+    Partial,
     Retry(u64),
     Failed,
     ConnectionLost(String),
@@ -72,7 +91,7 @@ pub struct ReceiverOutcome {
 }
 
 pub async fn run_receiver(
-    conn: quinn::Connection,
+    lanes: Arc<Lanes>,
     cs: quinn::SendStream,
     mut cr: quinn::RecvStream,
     dest: String,
@@ -84,6 +103,7 @@ pub async fn run_receiver(
         opts: opts.clone(),
         stats: stats.clone(),
         plans: Mutex::new(HashMap::new()),
+        assemblies: Mutex::new(HashMap::new()),
         verbose,
     });
     let excludes = Excludes::new(&opts.excludes);
@@ -99,36 +119,23 @@ pub async fn run_receiver(
         Result::<()>::Ok(())
     });
 
-    // Data streams.
+    // Data streams, from every lane of the session.
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Completion>();
     let acceptor = {
-        let conn = conn.clone();
+        let mut new_lanes = lanes.watch();
         let shared = shared.clone();
         let done_tx = done_tx.clone();
         tokio::spawn(async move {
-            loop {
-                match conn.accept_uni().await {
-                    Ok(stream) => {
-                        let shared = shared.clone();
-                        let done_tx = done_tx.clone();
-                        tokio::spawn(async move {
-                            let completion = match receive_file(stream, &shared).await {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    Stats::add(&shared.stats.errors, 1);
-                                    eprintln!("dsync: {e}");
-                                    Completion::Failed
-                                }
-                            };
-                            let _ = done_tx.send(completion);
-                        });
-                    }
-                    Err(e) => {
-                        let _ = done_tx.send(Completion::ConnectionLost(e.to_string()));
-                        return;
-                    }
-                }
+            let mut accepting = tokio::task::JoinSet::new();
+            let mut primary = true;
+            while let Some(conn) = new_lanes.recv().await {
+                let shared = shared.clone();
+                let done_tx = done_tx.clone();
+                accepting.spawn(accept_streams(conn, shared, done_tx, primary));
+                primary = false;
             }
+            // Keep accepting until aborted.
+            while accepting.join_next().await.is_some() {}
         })
     };
 
@@ -252,6 +259,7 @@ pub async fn run_receiver(
     while completed < expected {
         match done_rx.recv().await {
             Some(Completion::Done | Completion::Failed) => completed += 1,
+            Some(Completion::Partial) => {}
             Some(Completion::Retry(i)) => {
                 completed += 1;
                 expected += 1;
@@ -302,10 +310,44 @@ pub async fn run_receiver(
             other => bail!("unexpected frame {other} from sender"),
         }
     };
-    conn.close(quinn::VarInt::from_u32(0), b"done");
+    lanes.close_all(b"done");
     Ok(ReceiverOutcome {
         sender: sender_totals,
     })
+}
+
+async fn accept_streams(
+    conn: quinn::Connection,
+    shared: Arc<Shared>,
+    done_tx: mpsc::UnboundedSender<Completion>,
+    primary: bool,
+) {
+    loop {
+        match conn.accept_uni().await {
+            Ok(stream) => {
+                let shared = shared.clone();
+                let done_tx = done_tx.clone();
+                tokio::spawn(async move {
+                    let completion = match receive_file(stream, &shared).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            Stats::add(&shared.stats.errors, 1);
+                            eprintln!("dsync: {e}");
+                            Completion::Failed
+                        }
+                    };
+                    let _ = done_tx.send(completion);
+                });
+            }
+            Err(e) => {
+                // Losing an extra lane only fails the streams it carried.
+                if primary {
+                    let _ = done_tx.send(Completion::ConnectionLost(e.to_string()));
+                }
+                return;
+            }
+        }
+    }
 }
 
 /// Decides what to do with one file of the list. Returns `None` when the
@@ -443,6 +485,24 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     let mtime = d.i64()?;
     let btime = d.i64()?;
     let perm = d.var()? as u32;
+    let offset = d.var()?;
+    let len = d.var()?;
+    let count = d.var()?;
+    if count > 1 {
+        let seg = Segment {
+            index,
+            rel,
+            mode,
+            size: _size,
+            offset,
+            len,
+            count,
+            mtime,
+            btime,
+            perm,
+        };
+        return receive_segment(stream, seg, shared).await;
+    }
     let planned = shared
         .plans
         .lock()
@@ -493,6 +553,261 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     Ok(completion)
 }
 
+struct Segment {
+    index: u64,
+    rel: String,
+    mode: u8,
+    size: u64,
+    offset: u64,
+    len: u64,
+    count: u64,
+    mtime: i64,
+    btime: i64,
+    perm: u32,
+}
+
+/// Finds or starts the assembly a segment belongs to. Every segment of a
+/// file gets the same assembly, so exactly one of them completes the file.
+fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Arc<Mutex<Assembly>>> {
+    let mut plans = shared.plans.lock().expect("plans lock");
+    let mut assemblies = shared.assemblies.lock().expect("assemblies lock");
+    if let Some(a) = assemblies.get(&seg.index) {
+        return Ok(a.clone());
+    }
+    let planned = plans
+        .remove(&seg.index)
+        .ok_or_else(|| err!("sender sent an unrequested file: {}", seg.rel))?;
+    let valid = seg.mode == MODE_FULL
+        && seg.size == planned.size
+        && seg.count == seg.size.div_ceil(crate::sender::SEGMENT)
+        && seg.count <= 1 << 20;
+    let tmp = temp_path(&planned.target);
+    let file = valid
+        .then(|| {
+            let f = File::create(&tmp).ok()?;
+            f.set_len(seg.size).ok()?;
+            Some(f)
+        })
+        .flatten();
+    let failed = file.is_none();
+    if failed {
+        let _ = fs::remove_file(&tmp);
+        Stats::add(&shared.stats.errors, 1);
+        eprintln!("dsync: {}: cannot create {}", seg.rel, tmp.display());
+    }
+    let a = Arc::new(Mutex::new(Assembly {
+        planned,
+        rel: seg.rel.clone(),
+        tmp,
+        file,
+        remaining: seg.count,
+        failed,
+        mtime: seg.mtime,
+        btime: seg.btime,
+        perm: seg.perm,
+    }));
+    assemblies.insert(seg.index, a.clone());
+    Ok(a)
+}
+
+async fn receive_segment(
+    mut stream: quinn::RecvStream,
+    seg: Segment,
+    shared: &Arc<Shared>,
+) -> Result<Completion> {
+    let asm = assembly_for(&seg, shared)?;
+    let in_range = seg.len > 0
+        && seg.offset % crate::sender::SEGMENT == 0
+        && seg.offset.checked_add(seg.len).is_some_and(|end| end <= seg.size);
+    let file = {
+        let a = asm.lock().expect("assembly lock");
+        if a.failed || !in_range {
+            None
+        } else {
+            a.file.as_ref().and_then(|f| f.try_clone().ok())
+        }
+    };
+    let result = match file {
+        None => Err(err!("skipped")),
+        Some(file) => {
+            let (tx, rx) = mpsc::channel::<Msg>(3);
+            let writer = {
+                let shared = shared.clone();
+                let (offset, len) = (seg.offset, seg.len);
+                tokio::task::spawn_blocking(move || write_segment(rx, &file, offset, len, &shared.stats))
+            };
+            let mut result = Ok(());
+            loop {
+                let mut frame = Vec::new();
+                match read_frame(&mut stream, &mut frame).await {
+                    Ok(Some(ty)) => {
+                        let last = ty == T_END || ty == T_FAIL;
+                        if tx.send(Msg::Frame(ty, frame)).await.is_err() || last {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            drop(tx);
+            let written = writer.await?;
+            result.and(written)
+        }
+    };
+    let finished = {
+        let mut a = asm.lock().expect("assembly lock");
+        if let Err(e) = &result {
+            if !a.failed {
+                a.failed = true;
+                Stats::add(&shared.stats.errors, 1);
+                eprintln!("dsync: {}: {e}", a.rel);
+            }
+        }
+        a.remaining -= 1;
+        a.remaining == 0
+    };
+    if !finished {
+        return Ok(Completion::Partial);
+    }
+    shared.assemblies.lock().expect("assemblies lock").remove(&seg.index);
+    let shared = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut a = asm.lock().expect("assembly lock");
+        let file = a.file.take();
+        if a.failed {
+            drop(file);
+            let _ = fs::remove_file(&a.tmp);
+            return Completion::Failed;
+        }
+        let file = file.expect("assembly file");
+        let finish = || -> Result<()> {
+            if shared.opts.fsync {
+                file.sync_all()?;
+            }
+            apply_times(&a.tmp, Some(&file), a.mtime, a.btime)?;
+            drop(file);
+            if shared.opts.preserve_perms {
+                set_mode(&a.tmp, a.perm);
+            }
+            replace(&a.tmp, &a.planned.target)
+        };
+        match finish() {
+            Ok(()) => {
+                Stats::add(&shared.stats.files_transferred, 1);
+                if shared.verbose {
+                    eprintln!("{}", a.rel);
+                }
+                Completion::Done
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&a.tmp);
+                Stats::add(&shared.stats.errors, 1);
+                eprintln!("dsync: {}: {e}", a.rel);
+                Completion::Failed
+            }
+        }
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Writes one segment at its offset and checks its length and hash.
+fn write_segment(
+    mut rx: mpsc::Receiver<Msg>,
+    file: &File,
+    offset: u64,
+    len: u64,
+    stats: &Stats,
+) -> Result<()> {
+    let mut hasher = blake3::Hasher::new();
+    let mut inflater = Inflater::default();
+    let mut pos = 0u64;
+    while let Some(Msg::Frame(ty, payload)) = rx.blocking_recv() {
+        match ty {
+            T_DATA | T_DATA_Z => {
+                let (data, wire_len) = inflater.data(ty, &payload)?;
+                if pos + data.len() as u64 > len {
+                    bail!("segment longer than announced");
+                }
+                write_at(file, data, offset + pos)?;
+                hasher.update(data);
+                pos += data.len() as u64;
+                Stats::add(&stats.literal_bytes, data.len() as u64);
+                Stats::add(&stats.payload_bytes, wire_len as u64);
+            }
+            T_END => {
+                let expected = Dec::new(&payload).hash32()?;
+                if pos != len {
+                    bail!("segment shorter than announced");
+                }
+                if *hasher.finalize().as_bytes() != expected {
+                    bail!("content hash mismatch after transfer");
+                }
+                return Ok(());
+            }
+            T_FAIL => bail!("{}", Dec::new(&payload).str()?),
+            other => bail!("unexpected frame {other} in file data"),
+        }
+    }
+    bail!("data stream ended before the end of the segment")
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+/// Turns DATA / DATA_Z payloads into raw bytes.
+#[derive(Default)]
+struct Inflater {
+    zstd: Option<zstd::bulk::Decompressor<'static>>,
+    out: Vec<u8>,
+}
+
+impl Inflater {
+    /// Returns the raw bytes and the size they had on the wire.
+    fn data<'a>(&'a mut self, ty: u8, payload: &'a [u8]) -> Result<(&'a [u8], usize)> {
+        if ty == T_DATA {
+            return Ok((payload, payload.len()));
+        }
+        let mut d = Dec::new(payload);
+        let raw_len = d.usize()?;
+        if raw_len > MAX_DECOMPRESSED {
+            bail!("compressed block too large");
+        }
+        let z = match self.zstd.as_mut() {
+            Some(z) => z,
+            None => self.zstd.insert(zstd::bulk::Decompressor::new()?),
+        };
+        self.out.clear();
+        self.out.reserve(raw_len);
+        let compressed = d.rest();
+        let n = z.decompress_to_buffer(compressed, &mut self.out)?;
+        if n != raw_len {
+            bail!("corrupt compressed block");
+        }
+        Ok((&self.out, compressed.len()))
+    }
+}
+
 fn temp_path(target: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let name = target
@@ -514,7 +829,7 @@ fn write_file(
 ) -> Result<Completion> {
     let stats = &shared.stats;
     if mode == MODE_UNCHANGED {
-        while let Some(Msg::Frame(ty, payload)) = rx.blocking_recv() {
+        if let Some(Msg::Frame(ty, payload)) = rx.blocking_recv() {
             match ty {
                 T_END => {
                     let _ = apply_times(&planned.target, None, mtime, btime);
@@ -583,38 +898,16 @@ fn write_temp(
         (_, MODE_DELTA) => bail!("delta data without a basis file"),
         _ => None,
     };
-    let mut zstd: Option<zstd::bulk::Decompressor<'static>> = None;
-    let mut out = Vec::new();
+    let mut inflater = Inflater::default();
     let mut copy_buf = Vec::new();
     while let Some(Msg::Frame(ty, payload)) = rx.blocking_recv() {
         match ty {
-            T_DATA => {
-                file.write_all(&payload)?;
-                hasher.update(&payload);
-                Stats::add(&stats.literal_bytes, payload.len() as u64);
-                Stats::add(&stats.payload_bytes, payload.len() as u64);
-            }
-            T_DATA_Z => {
-                let mut d = Dec::new(&payload);
-                let raw_len = d.usize()?;
-                if raw_len > MAX_DECOMPRESSED {
-                    bail!("compressed block too large");
-                }
-                let z = match zstd.as_mut() {
-                    Some(z) => z,
-                    None => zstd.insert(zstd::bulk::Decompressor::new()?),
-                };
-                out.clear();
-                out.reserve(raw_len);
-                let compressed = d.rest();
-                let n = z.decompress_to_buffer(compressed, &mut out)?;
-                if n != raw_len {
-                    bail!("corrupt compressed block");
-                }
-                file.write_all(&out)?;
-                hasher.update(&out);
-                Stats::add(&stats.literal_bytes, n as u64);
-                Stats::add(&stats.payload_bytes, compressed.len() as u64);
+            T_DATA | T_DATA_Z => {
+                let (data, wire_len) = inflater.data(ty, &payload)?;
+                file.write_all(data)?;
+                hasher.update(data);
+                Stats::add(&stats.literal_bytes, data.len() as u64);
+                Stats::add(&stats.payload_bytes, wire_len as u64);
             }
             T_COPY => {
                 let Some((bf, offsets)) = basis.as_mut() else {
@@ -671,6 +964,7 @@ fn replace(tmp: &Path, target: &Path) -> Result<()> {
     }
 }
 
+#[cfg_attr(not(windows), allow(unused_mut))]
 fn apply_times(path: &Path, file: Option<&File>, mtime: i64, btime: i64) -> Result<()> {
     let mut times = fs::FileTimes::new().set_modified(ns_to_system_time(mtime));
     #[cfg(windows)]

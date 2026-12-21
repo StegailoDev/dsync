@@ -12,6 +12,8 @@ pub mod chunk;
 pub mod error;
 pub mod proto;
 mod receiver;
+mod lanes;
+mod relay;
 pub mod scan;
 mod sender;
 pub mod session;
@@ -21,5 +23,7 @@ pub mod wire;
 
 pub use error::{Error, Result};
 pub use proto::{Options, Totals};
-pub use session::{Config, Location, Report, ServeConfig, serve, serve_async, sync, sync_async};
+pub use session::{
+    Config, Location, Report, ServeConfig, TransportMode, serve, serve_async, sync, sync_async,
+};
 pub use transport::Congestion;

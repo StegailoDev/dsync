@@ -2,6 +2,7 @@
 
 use crate::chunk::{self, ChunkHash, Chunker};
 use crate::error::{Context, Result};
+use crate::lanes::Lanes;
 use crate::proto::*;
 use crate::scan::{Excludes, SourceTree, join_safe, scan_source, system_time_ns};
 use crate::stats::Stats;
@@ -18,6 +19,9 @@ use tokio::sync::{Semaphore, mpsc};
 
 /// Raw bytes per data frame.
 pub const BLOCK: usize = 512 * 1024;
+/// Files sent whole are split into segments of this size, each on its own
+/// stream (and possibly its own lane), written in parallel by the receiver.
+pub const SEGMENT: u64 = 8 << 20;
 const LIST_FRAME_BYTES: usize = 256 * 1024;
 
 pub const WANT_CHECK: u8 = 1;
@@ -60,7 +64,7 @@ pub struct SenderOutcome {
 }
 
 pub async fn run_sender(
-    conn: quinn::Connection,
+    lanes: Arc<Lanes>,
     cs: quinn::SendStream,
     mut cr: quinn::RecvStream,
     path: String,
@@ -92,7 +96,7 @@ pub async fn run_sender(
         };
         match ty {
             T_WANT => {
-                let want = Want::decode(&buf)?;
+                let want = Arc::new(Want::decode(&buf)?);
                 let entry = tree
                     .entries
                     .get(want.index as usize)
@@ -101,23 +105,44 @@ pub async fn run_sender(
                     .clone();
                 Stats::add(&stats.files_planned, 1);
                 Stats::add(&stats.bytes_planned, entry.size);
-                let permit = semaphore.clone().acquire_owned().await?;
                 let abs = if tree.single_file {
                     tree.base.join(&entry.path)
                 } else {
                     join_safe(&tree.base, &entry.path)?
                 };
-                let conn = conn.clone();
-                let opts = opts.clone();
-                let stats = stats.clone();
-                tasks.spawn(async move {
-                    let result = send_file(conn, want, entry.path.clone(), abs, opts, stats).await;
-                    drop(permit);
-                    if verbose && result.is_ok() {
-                        eprintln!("{}", entry.path);
-                    }
-                    result
-                });
+                let whole = want.check.is_none() && want.sig.is_none();
+                let segments = if whole && entry.size > 2 * SEGMENT {
+                    entry.size.div_ceil(SEGMENT)
+                } else {
+                    1
+                };
+                for seg in 0..segments {
+                    let part = Part {
+                        offset: seg * SEGMENT,
+                        len: if segments == 1 {
+                            entry.size
+                        } else {
+                            SEGMENT.min(entry.size - seg * SEGMENT)
+                        },
+                        count: segments,
+                        size: entry.size,
+                    };
+                    let permit = semaphore.clone().acquire_owned().await?;
+                    let lanes = lanes.clone();
+                    let opts = opts.clone();
+                    let stats = stats.clone();
+                    let want = want.clone();
+                    let rel = entry.path.clone();
+                    let abs = abs.clone();
+                    tasks.spawn(async move {
+                        let result = send_file(&lanes, want, part, rel.clone(), abs, opts, stats).await;
+                        drop(permit);
+                        if verbose && result.is_ok() && part.offset == 0 {
+                            eprintln!("{rel}");
+                        }
+                        result
+                    });
+                }
                 while let Some(done) = tasks.try_join_next() {
                     done??;
                 }
@@ -136,8 +161,9 @@ pub async fn run_sender(
     stats.totals().encode(&mut bye);
     wire::write(&mut cs, bye.finish()).await?;
     cs.finish()?;
-    // The receiver closes the connection once it has read BYE.
-    let _ = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await;
+    // The receiver closes the connections once it has read BYE.
+    let primary = lanes.connections().swap_remove(0);
+    let _ = tokio::time::timeout(Duration::from_secs(10), primary.closed()).await;
     Ok(SenderOutcome {
         receiver: receiver_totals,
     })
@@ -178,18 +204,30 @@ async fn send_list(
     Ok(cs)
 }
 
+/// The byte range of a file carried by one data stream.
+#[derive(Clone, Copy)]
+struct Part {
+    offset: u64,
+    len: u64,
+    count: u64,
+    /// Size of the whole file as listed.
+    size: u64,
+}
+
 async fn send_file(
-    conn: quinn::Connection,
-    want: Want,
+    lanes: &Lanes,
+    want: Arc<Want>,
+    part: Part,
     rel: String,
     abs: PathBuf,
     opts: Arc<Options>,
     stats: Arc<Stats>,
 ) -> Result<()> {
+    let (conn, _lane) = lanes.pick();
     let mut stream = conn.open_uni().await?;
     let (tx, mut rx) = mpsc::channel::<Bytes>(3);
     let producer =
-        tokio::task::spawn_blocking(move || produce(want, rel, abs, &opts, &stats, &tx));
+        tokio::task::spawn_blocking(move || produce(&want, part, rel, abs, &opts, &stats, &tx));
     while let Some(frame) = rx.recv().await {
         stream.write_chunk(frame).await?;
     }
@@ -239,7 +277,8 @@ impl Out<'_> {
 }
 
 fn produce(
-    want: Want,
+    want: &Want,
+    part: Part,
     rel: String,
     abs: PathBuf,
     opts: &Options,
@@ -257,10 +296,12 @@ fn produce(
         zbuf: Vec::new(),
         skip: 0,
     };
-    let result = produce_inner(&want, &rel, &abs, &mut out);
+    let result = produce_inner(want, part, &rel, &abs, &mut out);
     match result {
         Ok(()) => {
-            Stats::add(&stats.files_transferred, 1);
+            if part.offset == 0 {
+                Stats::add(&stats.files_transferred, 1);
+            }
             Ok(())
         }
         Err(e) if e.message() == "connection closed" => Err(e),
@@ -275,9 +316,12 @@ fn produce(
     }
 }
 
-fn produce_inner(want: &Want, rel: &str, abs: &PathBuf, out: &mut Out<'_>) -> Result<()> {
+fn produce_inner(want: &Want, part: Part, rel: &str, abs: &PathBuf, out: &mut Out<'_>) -> Result<()> {
     let mut file = File::open(abs).with_ctx(|| format!("cannot open {}", abs.display()))?;
     let meta = file.metadata()?;
+    if part.count > 1 && meta.len() != part.size {
+        bail!("file changed while being sent");
+    }
     let header = |mode: u8| {
         let mut f = Frame::new(T_FILE);
         f.var(want.index)
@@ -286,7 +330,10 @@ fn produce_inner(want: &Want, rel: &str, abs: &PathBuf, out: &mut Out<'_>) -> Re
             .var(meta.len())
             .i64(meta.modified().map(system_time_ns).unwrap_or(0))
             .i64(meta.created().map(system_time_ns).unwrap_or(0))
-            .var(u64::from(crate::scan::mode_of(&meta)));
+            .var(u64::from(crate::scan::mode_of(&meta)))
+            .var(part.offset)
+            .var(if part.count > 1 { part.len } else { meta.len() })
+            .var(part.count);
         f
     };
     if let Some(expected) = want.check {
@@ -305,8 +352,14 @@ fn produce_inner(want: &Want, rel: &str, abs: &PathBuf, out: &mut Out<'_>) -> Re
         None => {
             out.send(header(MODE_FULL))?;
             let mut buf = vec![0u8; BLOCK];
+            let mut reader: Box<dyn std::io::Read> = if part.count > 1 {
+                file.seek(SeekFrom::Start(part.offset))?;
+                Box::new(std::io::Read::take(&mut file, part.len))
+            } else {
+                Box::new(&mut file)
+            };
             loop {
-                let n = chunk::read_full(&mut file, &mut buf)?;
+                let n = chunk::read_full(&mut reader, &mut buf)?;
                 if n == 0 {
                     break;
                 }

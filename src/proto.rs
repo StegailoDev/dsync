@@ -26,6 +26,8 @@ pub const T_WANT: u8 = 7;
 pub const T_DONE: u8 = 8;
 pub const T_BYE: u8 = 9;
 pub const T_WARN: u8 = 10;
+/// First frame of an extra connection joining a running session.
+pub const T_JOIN: u8 = 11;
 
 pub const T_FILE: u8 = 20;
 pub const T_DATA: u8 = 21;
@@ -141,7 +143,7 @@ impl Default for Options {
             dry_run: false,
             fsync: false,
             preserve_perms: true,
-            jobs: 4,
+            jobs: 8,
             excludes: Vec::new(),
         }
     }

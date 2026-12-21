@@ -2,7 +2,9 @@
 //! runs the local half of a transfer.
 
 use crate::error::{Context, Result};
+use crate::lanes::{self, Lanes, SessionId};
 use crate::proto::*;
+use crate::relay::PipeSocket;
 use crate::receiver::run_receiver;
 use crate::scan::join_safe;
 use crate::sender::run_sender;
@@ -15,9 +17,16 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 7444;
+const PIPE_CLIENT: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)), 1);
+const PIPE_SERVER: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3)), 1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const READY: &str = "DSYNC-READY";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +101,20 @@ pub struct Config {
     pub fingerprint: Option<Fingerprint>,
     pub progress: bool,
     pub verbose: bool,
+    pub transport: TransportMode,
+    /// Connections per session (separate UDP flows or SSH sessions).
+    pub connections: usize,
+}
+
+/// How to reach an SSH remote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportMode {
+    /// Direct QUIC over UDP, falling back to the SSH tunnel when UDP is blocked.
+    Auto,
+    /// Direct QUIC over UDP only.
+    Direct,
+    /// QUIC tunnelled through the SSH session (no extra open ports needed).
+    Ssh,
 }
 
 impl Default for Config {
@@ -106,6 +129,8 @@ impl Default for Config {
             fingerprint: None,
             progress: false,
             verbose: false,
+            transport: TransportMode::Auto,
+            connections: 4,
         }
     }
 }
@@ -123,6 +148,8 @@ pub struct Report {
     pub udp_rx: u64,
     pub rtt: Duration,
     pub lost_packets: u64,
+    /// Connections the session ended up using.
+    pub connections: usize,
     pub push: bool,
 }
 
@@ -134,7 +161,7 @@ impl Report {
                 "{{\"files\":{},\"dirs\":{},\"bytes\":{},\"files_transferred\":{},",
                 "\"files_unchanged\":{},\"files_deleted\":{},\"literal_bytes\":{},",
                 "\"matched_bytes\":{},\"payload_bytes\":{},\"errors\":{},",
-                "\"udp_tx\":{},\"udp_rx\":{},\"rtt_ms\":{:.1},\"lost_packets\":{},",
+                "\"udp_tx\":{},\"udp_rx\":{},\"rtt_ms\":{:.1},\"lost_packets\":{},\"connections\":{},",
                 "\"elapsed_s\":{:.3},\"direction\":\"{}\"}}"
             ),
             t.files,
@@ -151,6 +178,7 @@ impl Report {
             self.udp_rx,
             self.rtt.as_secs_f64() * 1000.0,
             self.lost_packets,
+            self.connections,
             self.elapsed.as_secs_f64(),
             if self.push { "push" } else { "pull" },
         )
@@ -193,6 +221,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
 
     let mut child = None;
     let mut local_server = None;
+    let mut routes = Vec::new();
     let (endpoint, conn, token, remote_path) = match remote {
         None => {
             let Location::Local(src_path) = &src else {
@@ -200,7 +229,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             };
             let identity = Identity::generate()?;
             let token = transport::random_bytes::<32>()?;
-            let server = transport::server_config(&identity, cfg.congestion)?;
+            let server = transport::server_config(&identity, cfg.congestion, false)?;
             let ep = transport::endpoint("127.0.0.1:0".parse()?, Some(server))?;
             let addr = ep.local_addr()?;
             let fp = identity.fingerprint();
@@ -209,13 +238,57 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
                 let conn = incoming.await?;
                 serve_connection(conn, &token, None, false, false).await
             }));
-            let (ep, conn, _) = transport::connect(addr, Some(fp), cfg.congestion).await?;
+            let (ep, conn, _) =
+                transport::connect(addr, Some(fp), cfg.congestion, CONNECT_TIMEOUT).await?;
             (ep, conn, token.to_vec(), src_path.clone())
         }
         Some(Location::Ssh { target, path }) => {
-            let boot = ssh_bootstrap(cfg, &target)?;
-            let (ep, conn, _) =
-                transport::connect(boot.addr, Some(boot.fingerprint), cfg.congestion).await?;
+            let mut boot = ssh_bootstrap(cfg, &target)?;
+            let fp = Some(boot.fingerprint);
+            let cc = cfg.congestion;
+            let (ep, conn, direct) = if cfg.transport == TransportMode::Direct {
+                let (ep, conn, _) = transport::connect(boot.addr, fp, cc, CONNECT_TIMEOUT).await?;
+                (ep, conn, true)
+            } else {
+                // Start the tunnel right away; in auto mode race it against
+                // a direct UDP connection and prefer the direct one.
+                let mut stdin = boot.child.stdin.take().expect("piped stdin");
+                stdin.write_all(b"RELAY\n")?;
+                stdin.flush()?;
+                let reader = boot.stdout.take().expect("bootstrap stdout");
+                let pipe = PipeSocket::new(reader, stdin, PIPE_CLIENT, PIPE_SERVER)?;
+                let pipe_ep = transport::pipe_endpoint(pipe, None)?;
+                let tunnel = tokio::spawn(transport::connect_on(
+                    pipe_ep,
+                    PIPE_SERVER,
+                    fp,
+                    cc,
+                    true,
+                    CONNECT_TIMEOUT,
+                ));
+                let direct = (cfg.transport == TransportMode::Auto)
+                    .then(|| tokio::spawn(transport::connect(boot.addr, fp, cc, PROBE_TIMEOUT)));
+                let (ep, conn, via) = race_connections(tunnel, direct).await?;
+                if cfg.verbose {
+                    eprintln!("dsync: connected via {via}");
+                }
+                (ep, conn, via == VIA_DIRECT)
+            };
+            let udp = LaneRoute::Udp {
+                addr: boot.addr,
+                fingerprint: fp,
+            };
+            let ssh = boot.attach_port.map(|port| LaneRoute::Ssh {
+                target: target.clone(),
+                port,
+                fingerprint: fp,
+            });
+            let extra = cfg.connections.saturating_sub(1);
+            routes = match (direct, ssh) {
+                (true, _) => vec![udp; extra],
+                (false, Some(ssh)) => vec![ssh; extra],
+                (false, None) => Vec::new(),
+            };
             child = Some(boot.child);
             (ep, conn, boot.token, path)
         }
@@ -223,7 +296,8 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             let addr = resolve(&host, port)?;
             let key = format!("{host}:{port}");
             let pinned = cfg.fingerprint.or_else(|| known_host(&key));
-            let (ep, conn, seen) = transport::connect(addr, pinned, cfg.congestion).await?;
+            let (ep, conn, seen) =
+                transport::connect(addr, pinned, cfg.congestion, CONNECT_TIMEOUT).await?;
             if pinned.is_none() {
                 if let Some(fp) = seen {
                     eprintln!(
@@ -233,6 +307,13 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
                     remember_host(&key, &fp);
                 }
             }
+            routes = vec![
+                LaneRoute::Udp {
+                    addr,
+                    fingerprint: pinned.or(seen),
+                };
+                cfg.connections.saturating_sub(1)
+            ];
             let token = cfg
                 .token
                 .clone()
@@ -243,26 +324,49 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
         Some(Location::Local(_)) => unreachable!(),
     };
 
+    // Extra connections start now, in parallel with the handshake, and join
+    // the session as soon as its id is known.
+    let lanes = Lanes::new(conn.clone());
+    let extra = Arc::new(ExtraLanes::default());
+    let stats = Arc::new(Stats::default());
+    let (id_tx, id_rx) = tokio::sync::watch::channel(None);
+    let joiner = (!routes.is_empty()).then(|| {
+        tokio::spawn(open_lanes(
+            routes,
+            cfg.clone(),
+            token.clone(),
+            id_rx,
+            lanes.clone(),
+            extra.clone(),
+            stats.clone(),
+        ))
+    });
+
     let (mut cs, mut cr) = conn.open_bi().await?;
     let hello = Hello {
-        token,
+        token: token.clone(),
         server_role,
         path: remote_path,
         options: cfg.options.clone(),
     };
     wire::write(&mut cs, hello.encode().finish()).await?;
     let mut buf = Vec::new();
-    match read_frame(&mut cr, &mut buf).await? {
-        Some(T_HELLO_OK) => {}
+    let session_id: SessionId = match read_frame(&mut cr, &mut buf).await? {
+        Some(T_HELLO_OK) => {
+            let mut d = Dec::new(&buf);
+            d.var()?;
+            d.raw(16)?.try_into()?
+        }
         Some(T_ERROR) => bail!("server refused the session: {}", Dec::new(&buf).str()?),
         _ => bail!("unexpected handshake reply"),
-    }
+    };
 
-    let stats = Arc::new(Stats::default());
+    let _ = id_tx.send(Some(session_id));
+
     let progress = cfg.progress.then(|| Progress::start(stats.clone()));
     let result = match server_role {
         Role::Sender => run_receiver(
-            conn.clone(),
+            lanes.clone(),
             cs,
             cr,
             local_path,
@@ -273,7 +377,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
         .await
         .map(|o| (stats.totals(), o.sender)),
         Role::Receiver => run_sender(
-            conn.clone(),
+            lanes.clone(),
             cs,
             cr,
             local_path,
@@ -285,46 +389,293 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
         .map(|o| (o.receiver, stats.totals())),
     };
     drop(progress);
-    let net = conn.stats();
-    conn.close(quinn::VarInt::from_u32(0), b"done");
-    let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
+    if let Some(joiner) = joiner {
+        joiner.abort();
+    }
+    let conns = lanes.connections();
+    let net = NetStats::of(&conns);
+    if std::env::var_os("DSYNC_STATS").is_some() {
+        for (i, c) in conns.iter().enumerate() {
+            let s = c.stats();
+            eprintln!(
+                "dsync client lane {i}: rtt {:?} cwnd {} sent {} lost {} congestion_events {} udp_tx {} udp_rx {}",
+                s.path.rtt, s.path.cwnd, s.path.sent_packets, s.path.lost_packets,
+                s.path.congestion_events, s.udp_tx.bytes, s.udp_rx.bytes
+            );
+        }
+    }
+    lanes.close_all(b"done");
+    let mut endpoints = std::mem::take(&mut *extra.endpoints.lock().expect("lanes lock"));
+    endpoints.push(endpoint);
+    let idle = endpoints.iter().map(|e| e.wait_idle());
+    let _ = tokio::time::timeout(Duration::from_secs(3), join_all(idle)).await;
     if let Some(server) = local_server {
         if let Ok(Err(e)) = server.await {
             eprintln!("dsync: local peer: {e}");
         }
     }
-    if let Some(child) = child {
-        finish_child(child);
-    }
+    let mut children = std::mem::take(&mut *extra.children.lock().expect("lanes lock"));
+    children.extend(child);
+    finish_children(children);
     let (receiver, sender) = result?;
     Ok(Report {
         receiver,
         sender,
         elapsed: started.elapsed(),
-        udp_tx: net.udp_tx.bytes,
-        udp_rx: net.udp_rx.bytes,
-        rtt: net.path.rtt,
-        lost_packets: net.path.lost_packets,
+        udp_tx: net.udp_tx,
+        udp_rx: net.udp_rx,
+        rtt: net.rtt,
+        lost_packets: net.lost,
+        connections: conns.len(),
         push: server_role == Role::Receiver,
     })
 }
+
+/// Waits for all futures (sequentially polled; they run concurrently).
+async fn join_all<F: std::future::Future>(futures: impl Iterator<Item = F>) {
+    for f in futures {
+        f.await;
+    }
+}
+
+struct NetStats {
+    udp_tx: u64,
+    udp_rx: u64,
+    rtt: Duration,
+    lost: u64,
+}
+
+impl NetStats {
+    fn of(conns: &[quinn::Connection]) -> Self {
+        let mut n = NetStats {
+            udp_tx: 0,
+            udp_rx: 0,
+            rtt: conns.first().map(|c| c.rtt()).unwrap_or_default(),
+            lost: 0,
+        };
+        for c in conns {
+            let s = c.stats();
+            n.udp_tx += s.udp_tx.bytes;
+            n.udp_rx += s.udp_rx.bytes;
+            n.lost += s.path.lost_packets;
+        }
+        n
+    }
+}
+
+/// How extra connections reach the server.
+#[derive(Clone)]
+enum LaneRoute {
+    Udp {
+        addr: SocketAddr,
+        fingerprint: Option<Fingerprint>,
+    },
+    /// One more SSH session per connection, attached to the running server.
+    Ssh {
+        target: String,
+        port: u16,
+        fingerprint: Option<Fingerprint>,
+    },
+}
+
+/// Endpoints and SSH processes of the extra connections, for cleanup.
+#[derive(Default)]
+struct ExtraLanes {
+    endpoints: std::sync::Mutex<Vec<quinn::Endpoint>>,
+    children: std::sync::Mutex<Vec<Child>>,
+}
+
+async fn open_lanes(
+    routes: Vec<LaneRoute>,
+    cfg: Config,
+    token: Vec<u8>,
+    id: tokio::sync::watch::Receiver<Option<SessionId>>,
+    lanes: Arc<Lanes>,
+    extra: Arc<ExtraLanes>,
+    stats: Arc<Stats>,
+) {
+    let cfg = Arc::new(cfg);
+    let token = Arc::new(token);
+    let mut tasks = tokio::task::JoinSet::new();
+    for route in routes {
+        let (cfg, token, lanes, extra, id, stats) =
+            (cfg.clone(), token.clone(), lanes.clone(), extra.clone(), id.clone(), stats.clone());
+        tasks.spawn(async move {
+            // SSH sessions are costly to start: only for real data to move.
+            if matches!(route, LaneRoute::Ssh { .. }) {
+                while stats.bytes_planned.load(Ordering::Relaxed) < SSH_LANES_AFTER {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            match open_lane(&route, &cfg, &token, id, &extra).await {
+                Ok(conn) => lanes.add(conn),
+                Err(e) => {
+                    if cfg.verbose {
+                        eprintln!("dsync: extra connection failed: {e}");
+                    }
+                }
+            }
+        });
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn open_lane(
+    route: &LaneRoute,
+    cfg: &Config,
+    token: &[u8],
+    mut id: tokio::sync::watch::Receiver<Option<SessionId>>,
+    extra: &ExtraLanes,
+) -> Result<quinn::Connection> {
+    let conn = match route {
+        LaneRoute::Udp { addr, fingerprint } => {
+            let (ep, conn, _) =
+                transport::connect(*addr, *fingerprint, cfg.congestion, CONNECT_TIMEOUT).await?;
+            extra.endpoints.lock().expect("lanes lock").push(ep);
+            conn
+        }
+        LaneRoute::Ssh {
+            target,
+            port,
+            fingerprint,
+        } => {
+            let (program, base_args) = cfg.ssh.split_first().ok_or_else(|| err!("empty ssh command"))?;
+            // Never prompt: extra sessions only exist when keys (or a
+            // control master) let them log in silently.
+            let mut child = Command::new(program)
+                .args(base_args)
+                .args(["-o", "BatchMode=yes"])
+                .arg(target)
+                .arg(format!("{} --attach {port} {}", cfg.remote_dsync, hex(token)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .with_ctx(|| format!("cannot run {program}"))?;
+            let stdin = child.stdin.take().expect("piped stdin");
+            let stdout = child.stdout.take().expect("piped stdout");
+            extra.children.lock().expect("lanes lock").push(child);
+            let pipe = PipeSocket::new(stdout, stdin, PIPE_CLIENT, PIPE_SERVER)?;
+            let ep = transport::pipe_endpoint(pipe, None)?;
+            let (ep, conn, _) = transport::connect_on(
+                ep,
+                PIPE_SERVER,
+                *fingerprint,
+                cfg.congestion,
+                true,
+                CONNECT_TIMEOUT,
+            )
+            .await?;
+            extra.endpoints.lock().expect("lanes lock").push(ep);
+            conn
+        }
+    };
+    let id = id
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| err!("session ended"))?
+        .expect("session id");
+    let (mut cs, mut cr) = conn.open_bi().await?;
+    let mut join = Frame::new(T_JOIN);
+    join.raw(MAGIC).var(VERSION).bytes(token).raw(&id);
+    wire::write(&mut cs, join.finish()).await?;
+    let mut buf = Vec::new();
+    match read_frame(&mut cr, &mut buf).await? {
+        Some(T_HELLO_OK) => Ok(conn),
+        Some(T_ERROR) => bail!("server refused the connection: {}", Dec::new(&buf).str()?),
+        _ => bail!("unexpected reply to join"),
+    }
+}
+
+type ConnectTask =
+    tokio::task::JoinHandle<Result<(quinn::Endpoint, quinn::Connection, Option<Fingerprint>)>>;
+
+/// Picks the direct connection when it succeeds within a short grace period
+/// after the tunnel is up; otherwise the tunnel.
+async fn race_connections(
+    tunnel: ConnectTask,
+    direct: Option<ConnectTask>,
+) -> Result<(quinn::Endpoint, quinn::Connection, &'static str)> {
+    let Some(direct) = direct else {
+        let (ep, conn, _) = tunnel.await??;
+        return Ok((ep, conn, "ssh tunnel"));
+    };
+    let mut tunnel = Some(tunnel);
+    let mut tunnel_result = None;
+    let mut grace_until = None;
+    loop {
+        if direct.is_finished() {
+            match direct.await? {
+                Ok((ep, conn, _)) => {
+                    if let Some(t) = tunnel.take() {
+                        t.abort();
+                    }
+                    if let Some(Ok((tep, tconn, _))) = tunnel_result.take() {
+                        let (tep, tconn): (quinn::Endpoint, quinn::Connection) = (tep, tconn);
+                        tconn.close(quinn::VarInt::from_u32(0), b"unused");
+                        drop(tep);
+                    }
+                    return Ok((ep, conn, VIA_DIRECT));
+                }
+                Err(_) => {
+                    let result = match tunnel_result.take() {
+                        Some(r) => r,
+                        None => tunnel.take().expect("tunnel task").await?,
+                    };
+                    let (ep, conn, _) = result?;
+                    return Ok((ep, conn, "ssh tunnel (UDP blocked)"));
+                }
+            }
+        }
+        if let Some(t) = tunnel.as_ref().filter(|t| t.is_finished()) {
+            let _ = t;
+            let result = tunnel.take().expect("tunnel task").await?;
+            if result.is_ok() {
+                grace_until = Some(Instant::now() + Duration::from_millis(300));
+            }
+            tunnel_result = Some(result);
+        }
+        if let Some(deadline) = grace_until.filter(|d| Instant::now() >= *d) {
+            let _ = deadline;
+            direct.abort();
+            let (ep, conn, _) = tunnel_result.take().expect("tunnel result")?;
+            return Ok((ep, conn, "ssh tunnel (UDP blocked)"));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+const VIA_DIRECT: &str = "direct UDP";
+/// Bytes to transfer before a tunnelled session starts extra SSH sessions.
+const SSH_LANES_AFTER: u64 = 16 << 20;
+const ABANDONED: &str = "session abandoned before the handshake";
 
 /// Handles one incoming session on the server side.
 ///
 /// `root` confines paths for the daemon; SSH-started servers use paths as
 /// given (they run with the SSH user's own permissions).
+///
+/// Returns `false` when the connection only was an extra lane of a session
+/// handled by another call.
 pub async fn serve_connection(
     conn: quinn::Connection,
     token: &[u8],
     root: Option<&Path>,
     read_only: bool,
     verbose: bool,
-) -> Result<()> {
-    let (mut cs, mut cr) = conn.accept_bi().await?;
-    let mut buf = Vec::new();
-    let Some(T_HELLO) = read_frame(&mut cr, &mut buf).await? else {
-        bail!("peer did not send a hello");
+) -> Result<bool> {
+    let Ok((mut cs, mut cr)) = conn.accept_bi().await else {
+        bail!("{ABANDONED}");
     };
+    let mut buf = Vec::new();
+    match read_frame(&mut cr, &mut buf).await {
+        Ok(Some(T_HELLO)) => {}
+        Ok(Some(T_JOIN)) => {
+            join_lane(conn, cs, &buf, token).await?;
+            return Ok(false);
+        }
+        _ => bail!("{ABANDONED}"),
+    }
     let hello = match Hello::decode(&buf) {
         Ok(h) => h,
         Err(e) => return refuse(&conn, &mut cs, &e.to_string()).await,
@@ -346,25 +697,75 @@ pub async fn serve_connection(
         let msg = format!("source does not exist: {}", hello.path);
         return refuse(&conn, &mut cs, &msg).await;
     }
+    // Joinable by extra connections from here on.
+    let id: SessionId = transport::random_bytes::<16>()?;
+    let lanes = Lanes::new(conn);
+    let _registration = lanes::register(id, &lanes);
+    let mut ok = Frame::new(T_HELLO_OK);
+    ok.var(VERSION).raw(&id);
+    wire::write(&mut cs, ok.finish()).await?;
+    let mut options = hello.options;
+    options.jobs = options.jobs.clamp(1, 64);
+    let opts = Arc::new(options);
+    let stats = Arc::new(Stats::default());
+    let result = match hello.server_role {
+        Role::Sender => run_sender(lanes.clone(), cs, cr, path, opts, stats, verbose).await.map(drop),
+        Role::Receiver => run_receiver(lanes.clone(), cs, cr, path, opts, stats, verbose).await.map(drop),
+    };
+    if std::env::var_os("DSYNC_STATS").is_some() {
+        for (i, c) in lanes.connections().iter().enumerate() {
+            let s = c.stats();
+            eprintln!(
+                "dsync server lane {i}: rtt {:?} cwnd {} sent {} lost {} lost_bytes {} congestion_events {} udp_tx {} udp_rx {}",
+                s.path.rtt,
+                s.path.cwnd,
+                s.path.sent_packets,
+                s.path.lost_packets,
+                s.path.lost_bytes,
+                s.path.congestion_events,
+                s.udp_tx.bytes,
+                s.udp_rx.bytes
+            );
+        }
+    }
+    result.map(|()| true)
+}
+
+/// Adds a connection to a running session (`T_JOIN`) and keeps it until it
+/// closes.
+async fn join_lane(
+    conn: quinn::Connection,
+    mut cs: quinn::SendStream,
+    payload: &[u8],
+    token: &[u8],
+) -> Result<()> {
+    let parse = || -> Result<(Vec<u8>, SessionId)> {
+        let mut d = Dec::new(payload);
+        if d.raw(4)? != MAGIC || d.var()? != VERSION {
+            bail!("bad join");
+        }
+        let presented = d.bytes()?.to_vec();
+        Ok((presented, d.raw(16)?.try_into()?))
+    };
+    let lanes = match parse() {
+        Ok((presented, id)) if transport::constant_time_eq(&presented, token) => lanes::lookup(&id),
+        _ => None,
+    };
+    let Some(lanes) = lanes else {
+        wire::write(&mut cs, error_frame("unknown session").finish()).await?;
+        let _ = cs.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        return Ok(());
+    };
     let mut ok = Frame::new(T_HELLO_OK);
     ok.var(VERSION);
     wire::write(&mut cs, ok.finish()).await?;
-    let mut options = hello.options;
-    options.jobs = options.jobs.clamp(1, 16);
-    let opts = Arc::new(options);
-    let stats = Arc::new(Stats::default());
-    match hello.server_role {
-        Role::Sender => {
-            run_sender(conn, cs, cr, path, opts, stats, verbose).await?;
-        }
-        Role::Receiver => {
-            run_receiver(conn, cs, cr, path, opts, stats, verbose).await?;
-        }
-    }
+    lanes.add(conn.clone());
+    conn.closed().await;
     Ok(())
 }
 
-async fn refuse(conn: &quinn::Connection, cs: &mut quinn::SendStream, msg: &str) -> Result<()> {
+async fn refuse(conn: &quinn::Connection, cs: &mut quinn::SendStream, msg: &str) -> Result<bool> {
     wire::write(cs, error_frame(msg).finish()).await?;
     let _ = cs.finish();
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
@@ -391,6 +792,8 @@ fn confine(root: &Path, path: &str) -> Result<String> {
 
 struct Bootstrap {
     child: Child,
+    attach_port: Option<u16>,
+    stdout: Option<BufReader<std::process::ChildStdout>>,
     addr: SocketAddr,
     fingerprint: Fingerprint,
     token: Vec<u8>,
@@ -401,7 +804,9 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
         .ssh
         .split_first()
         .ok_or_else(|| err!("empty --ssh command"))?;
-    let mut remote_cmd = format!("{} --server", shell_quote(&cfg.remote_dsync));
+    // Like rsync's --rsync-path, the program is interpreted by the remote
+    // shell, so wrappers such as `nice dsync` work.
+    let mut remote_cmd = format!("{} --server", cfg.remote_dsync);
     if let Some((a, b)) = cfg.ports {
         remote_cmd.push_str(&format!(" --port {a}-{b}"));
     }
@@ -430,18 +835,15 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
                     return;
                 }
                 Ok(_) if line.starts_with(READY) => {
-                    let _ = tx.send(Some(line.trim().to_string()));
-                    // Keep draining so the remote never blocks on stdout.
-                    let mut sink = Vec::new();
-                    let _ = std::io::Read::read_to_end(&mut reader, &mut sink);
+                    let _ = tx.send(Some((line.trim().to_string(), reader)));
                     return;
                 }
                 Ok(_) => {}
             }
         }
     });
-    let line = match rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(Some(line)) => line,
+    let (line, reader) = match rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(Some(v)) => v,
         _ => {
             let _ = child.kill();
             let status = child.wait().ok();
@@ -452,7 +854,7 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
             );
         }
     };
-    // DSYNC-READY <version> <port> <fingerprint> <token> [<server-ip>]
+    // DSYNC-READY <version> <port> <fingerprint> <token> <server-ip|-> [<attach-port>]
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 5 || parts[1] != "1" {
         bail!("unexpected bootstrap line from remote: {line}");
@@ -473,10 +875,44 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
     };
     Ok(Bootstrap {
         child,
+        attach_port: parts.get(6).and_then(|p| p.parse().ok()),
+        stdout: Some(reader),
         addr,
         fingerprint,
         token,
     })
+}
+
+/// `dsync --attach PORT TOKEN`: joins an existing `dsync --server` as one
+/// more tunnel pipe by relaying stdin/stdout to its loopback listener.
+pub fn run_attach(port: u16, token: &str) -> Result<()> {
+    let token = wire::unhex(token)?;
+    // The server may already be gone when a short session ends first.
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return Ok(());
+    };
+    stream.set_nodelay(true)?;
+    stream.write_all(&token)?;
+    let mut upstream = stream.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut upstream);
+        let _ = upstream.shutdown(std::net::Shutdown::Write);
+    });
+    // Not io::copy: stdout is line-buffered and must be flushed after every
+    // read, or the tail of a datagram would wait for the next one.
+    let mut out = std::io::stdout().lock();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match std::io::Read::read(&mut stream, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.write_all(&buf[..n]).and_then(|()| out.flush()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Asks ssh which host name it really connects to (honours ~/.ssh/config).
@@ -498,26 +934,22 @@ fn ssh_hostname(cfg: &Config, target: &str) -> Option<String> {
         .find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_string()))
 }
 
-fn finish_child(mut child: Child) {
-    drop(child.stdin.take());
+/// Lets SSH processes exit on their own (stdin closed), killing stragglers.
+fn finish_children(mut children: Vec<Child>) {
+    for child in &mut children {
+        drop(child.stdin.take());
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
+        children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+        if children.is_empty() {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn shell_quote(s: &str) -> String {
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._-+=:,@".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+    for mut child in children {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -531,53 +963,146 @@ fn resolve(host: &str, port: u16) -> Result<SocketAddr> {
 
 /// Entry point of `dsync --server`, started over SSH: prints one bootstrap
 /// line, serves exactly one authenticated session, then exits.
-pub fn run_ssh_server(ports: (u16, u16), cc: Congestion) -> Result<()> {
+pub fn run_ssh_server(ports: Option<(u16, u16)>, cc: Congestion) -> Result<()> {
     let rt = runtime()?;
     rt.block_on(async move {
         let identity = Identity::generate()?;
         let token = transport::random_bytes::<32>()?;
-        let endpoint = transport::bind_server(ports, transport::server_config(&identity, cc)?)?;
+        let server = transport::server_config(&identity, cc, false)?;
+        let endpoint = match ports {
+            Some(range) => transport::bind_server(range, server)?,
+            // Prefer the well-known range so a single firewall rule suffices.
+            None => transport::bind_server((DEFAULT_PORT, DEFAULT_PORT + 15), server.clone())
+                .or_else(|_| transport::bind_server((0, 0), server))?,
+        };
         let port = endpoint.local_addr()?.port();
         let server_ip = std::env::var("SSH_CONNECTION")
             .ok()
             .and_then(|v| v.split_whitespace().nth(2).map(str::to_string))
-            .unwrap_or_default();
+            .unwrap_or_else(|| "-".into());
+        // Extra SSH sessions join the tunnel through this loopback listener.
+        let attach = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let attach_port = attach.local_addr()?.port();
         {
             let mut out = std::io::stdout().lock();
             writeln!(
                 out,
-                "{READY} 1 {port} {} {} {server_ip}",
+                "{READY} 1 {port} {} {} {server_ip} {attach_port}",
                 hex(&identity.fingerprint()),
                 hex(&token)
             )?;
             out.flush()?;
         }
-        // Exit if the SSH session goes away.
-        std::thread::spawn(|| {
-            let mut sink = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
-            std::process::exit(0);
+        // Several connections may arrive (direct and tunnelled); the first
+        // one that completes a session decides the exit status.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<()>>();
+        let token = Arc::new(token);
+        let active = Arc::new(AtomicUsize::new(0));
+        spawn_acceptor(endpoint.clone(), token.clone(), tx.clone(), active.clone());
+        let tunnel_config = transport::server_config(&identity, cc, true)?;
+        let handle = tokio::runtime::Handle::current();
+        let start_tunnel = {
+            let (token, tx, active) = (token.clone(), tx.clone(), active.clone());
+            move |reader: Box<dyn std::io::Read + Send>, writer: Box<dyn Write + Send>| {
+                let _guard = handle.enter();
+                let started = PipeSocket::new(reader, writer, PIPE_SERVER, PIPE_CLIENT)
+                    .map_err(crate::error::Error::from)
+                    .and_then(|pipe| transport::pipe_endpoint(pipe, Some(tunnel_config.clone())));
+                match started {
+                    Ok(ep) => {
+                        spawn_acceptor(ep, token.clone(), tx.clone(), active.clone());
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("dsync: cannot start tunnel: {e}");
+                        false
+                    }
+                }
+            }
+        };
+        // Extra connections of a tunnelled session come through more SSH
+        // sessions running `dsync --attach`, which connect here.
+        {
+            let start_tunnel = start_tunnel.clone();
+            let token = token.clone();
+            std::thread::spawn(move || {
+                for stream in attach.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut presented = [0u8; 32];
+                    if std::io::Read::read_exact(&mut stream, &mut presented).is_err()
+                        || !transport::constant_time_eq(&presented, &token[..])
+                    {
+                        continue;
+                    }
+                    let _ = stream.set_nodelay(true);
+                    if let Ok(reader) = stream.try_clone() {
+                        start_tunnel(Box::new(reader), Box::new(stream));
+                    }
+                }
+            });
+        }
+        // The client asks for the SSH tunnel with a `RELAY` line, or keeps
+        // stdin open until it is done; exit when the SSH session goes away.
+        std::thread::spawn(move || {
+            let mut stdin = BufReader::new(std::io::stdin());
+            let mut line = String::new();
+            if matches!(stdin.read_line(&mut line), Ok(n) if n > 0) && line.trim() == "RELAY" {
+                if !start_tunnel(Box::new(stdin), Box::new(std::io::stdout())) {
+                    std::process::exit(1);
+                }
+            } else {
+                let mut sink = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut stdin, &mut sink);
+                std::process::exit(0);
+            }
         });
-        let deadline = Duration::from_secs(60);
+        let started = Instant::now();
         loop {
-            let incoming = match tokio::time::timeout(deadline, endpoint.accept()).await {
-                Ok(Some(i)) => i,
-                Ok(None) => bail!("endpoint closed"),
-                Err(_) => bail!("no client connected within {}s", deadline.as_secs()),
-            };
-            let conn = match incoming.await {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            match serve_connection(conn, &token, None, false, false).await {
-                Err(e) if e.message() == "authentication failed" => continue,
-                result => {
+            match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                Ok(Some(result)) => {
                     let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
                     return result;
+                }
+                Ok(None) => bail!("endpoint closed"),
+                Err(_) => {
+                    if active.load(Ordering::Relaxed) == 0 && started.elapsed() > Duration::from_secs(60) {
+                        bail!("no client connected within 60s");
+                    }
                 }
             }
         }
     })
+}
+
+fn spawn_acceptor(
+    endpoint: quinn::Endpoint,
+    token: Arc<[u8; 32]>,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<()>>,
+    active: Arc<AtomicUsize>,
+) {
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let tx = tx.clone();
+            let token = token.clone();
+            let active = active.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                active.fetch_add(1, Ordering::Relaxed);
+                let result = serve_connection(conn, &token[..], None, false, false).await;
+                active.fetch_sub(1, Ordering::Relaxed);
+                match result {
+                    // Extra lanes and stray or unauthenticated connections
+                    // don't end the server.
+                    Ok(false) => {}
+                    Err(e)
+                        if e.message() == ABANDONED || e.message() == "authentication failed" => {}
+                    result => {
+                        let _ = tx.send(result.map(drop));
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// Configuration of the long-running daemon (`dsync serve`).
@@ -604,7 +1129,7 @@ pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
     let identity = Identity::load_or_create(&cfg.cert_dir)?;
     let endpoint = transport::endpoint(
         cfg.listen,
-        Some(transport::server_config(&identity, cfg.congestion)?),
+        Some(transport::server_config(&identity, cfg.congestion, false)?),
     )?;
     eprintln!(
         "dsync serving {} on quic://{} fingerprint {}",

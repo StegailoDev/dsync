@@ -98,7 +98,9 @@ pub enum Congestion {
     Bbr,
 }
 
-pub fn transport_config(cc: Congestion) -> quinn::TransportConfig {
+/// `tunnel` selects settings for QUIC carried inside the SSH session: large
+/// datagrams and no path MTU discovery (the pipe has no MTU and never drops).
+pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     // Windows sized for ~100 ms RTT at several hundred Mbit/s. Memory is only
     // used for data actually in flight, not reserved up front.
@@ -112,6 +114,14 @@ pub fn transport_config(cc: Congestion) -> quinn::TransportConfig {
         quinn::IdleTimeout::try_from(Duration::from_secs(60)).expect("valid idle timeout"),
     ));
     t.initial_rtt(Duration::from_millis(100));
+    if tunnel {
+        t.initial_mtu(crate::relay::TUNNEL_MTU);
+        t.mtu_discovery_config(None);
+        // The pipe never drops packets and its backpressure sets the rate;
+        // the window only bounds how much is queued inside it.
+        t.congestion_controller_factory(Arc::new(FixedWindow(8 << 20)));
+        return t;
+    }
     match cc {
         Congestion::Cubic => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
@@ -123,7 +133,38 @@ pub fn transport_config(cc: Congestion) -> quinn::TransportConfig {
     t
 }
 
-pub fn server_config(identity: &Identity, cc: Congestion) -> Result<quinn::ServerConfig> {
+/// Congestion "controller" with a constant window, for reliable pipes.
+#[derive(Clone, Debug)]
+struct FixedWindow(u64);
+
+impl quinn::congestion::ControllerFactory for FixedWindow {
+    fn build(
+        self: Arc<Self>,
+        _now: std::time::Instant,
+        _mtu: u16,
+    ) -> Box<dyn quinn::congestion::Controller> {
+        Box::new((*self).clone())
+    }
+}
+
+impl quinn::congestion::Controller for FixedWindow {
+    fn on_congestion_event(&mut self, _: std::time::Instant, _: std::time::Instant, _: bool, _: u64) {}
+    fn on_mtu_update(&mut self, _: u16) {}
+    fn window(&self) -> u64 {
+        self.0
+    }
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(self.clone())
+    }
+    fn initial_window(&self) -> u64 {
+        self.0
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+pub fn server_config(identity: &Identity, cc: Congestion, tunnel: bool) -> Result<quinn::ServerConfig> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key.clone()));
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -133,7 +174,7 @@ pub fn server_config(identity: &Identity, cc: Congestion) -> Result<quinn::Serve
     tls.max_early_data_size = 0;
     let quic = QuicServerConfig::try_from(tls)?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
-    cfg.transport_config(Arc::new(transport_config(cc)));
+    cfg.transport_config(Arc::new(transport_config(cc, tunnel)));
     Ok(cfg)
 }
 
@@ -211,7 +252,11 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
-pub fn client_config(verifier: Arc<PinnedVerifier>, cc: Congestion) -> Result<quinn::ClientConfig> {
+pub fn client_config(
+    verifier: Arc<PinnedVerifier>,
+    cc: Congestion,
+    tunnel: bool,
+) -> Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -220,8 +265,23 @@ pub fn client_config(verifier: Arc<PinnedVerifier>, cc: Congestion) -> Result<qu
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let quic = QuicClientConfig::try_from(tls)?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic));
-    cfg.transport_config(Arc::new(transport_config(cc)));
+    cfg.transport_config(Arc::new(transport_config(cc, tunnel)));
     Ok(cfg)
+}
+
+/// Endpoint on top of an SSH pipe (see `relay`).
+pub fn pipe_endpoint(
+    socket: Arc<crate::relay::PipeSocket>,
+    server: Option<quinn::ServerConfig>,
+) -> Result<quinn::Endpoint> {
+    let mut cfg = quinn::EndpointConfig::default();
+    cfg.max_udp_payload_size(65_527)?;
+    Ok(quinn::Endpoint::new_with_abstract_socket(
+        cfg,
+        server,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?)
 }
 
 /// Creates a UDP socket with enlarged kernel buffers (best effort).
@@ -241,8 +301,32 @@ fn udp_socket(addr: SocketAddr) -> Result<UdpSocket> {
             break;
         }
     }
+    #[cfg(target_os = "linux")]
+    force_buffers(&socket);
     socket.bind(&addr.into())?;
     Ok(socket.into())
+}
+
+/// Linux caps socket buffers at net.core.{r,w}mem_max (often 208 KiB), which
+/// is too small for fast long-distance links. Processes with CAP_NET_ADMIN
+/// (e.g. root) may exceed the cap for their own socket; others keep the
+/// capped size.
+#[cfg(target_os = "linux")]
+fn force_buffers(socket: &socket2::Socket) {
+    use std::os::fd::AsRawFd;
+    let size: libc::c_int = 8 << 20;
+    for opt in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+        // SAFETY: valid fd and a properly sized c_int option value.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
 }
 
 pub fn endpoint(
@@ -260,6 +344,7 @@ pub fn endpoint(
 
 /// Binds a server endpoint on the first free port of `ports` (dual-stack when
 /// possible).
+/// Binds the first free port of `ports` (dual-stack where possible).
 pub fn bind_server(
     ports: (u16, u16),
     server: quinn::ServerConfig,
@@ -276,10 +361,12 @@ pub fn bind_server(
     Err(last.unwrap_or_else(|| err!("empty port range")))
 }
 
+/// Connects from a fresh UDP socket (each connection is its own flow).
 pub async fn connect(
     addr: SocketAddr,
     expected: Option<Fingerprint>,
     cc: Congestion,
+    timeout: Duration,
 ) -> Result<(quinn::Endpoint, quinn::Connection, Option<Fingerprint>)> {
     let bind: SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse()?
@@ -287,10 +374,21 @@ pub async fn connect(
         "0.0.0.0:0".parse()?
     };
     let endpoint = endpoint(bind, None)?;
+    connect_on(endpoint, addr, expected, cc, false, timeout).await
+}
+
+pub async fn connect_on(
+    endpoint: quinn::Endpoint,
+    addr: SocketAddr,
+    expected: Option<Fingerprint>,
+    cc: Congestion,
+    tunnel: bool,
+    timeout: Duration,
+) -> Result<(quinn::Endpoint, quinn::Connection, Option<Fingerprint>)> {
     let verifier = PinnedVerifier::new(expected);
-    let cfg = client_config(verifier.clone(), cc)?;
+    let cfg = client_config(verifier.clone(), cc, tunnel)?;
     let connecting = endpoint.connect_with(cfg, addr, SERVER_NAME)?;
-    let conn = match tokio::time::timeout(Duration::from_secs(15), connecting).await {
+    let conn = match tokio::time::timeout(timeout, connecting).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(e)) => bail!("QUIC connection to {addr} failed: {e}"),
         Err(_) => bail!(

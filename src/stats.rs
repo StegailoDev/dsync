@@ -1,7 +1,7 @@
 //! Live counters shared between transfer tasks and the progress printer.
 
 use crate::proto::Totals;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -77,8 +77,14 @@ impl Progress {
                 let mut last_t = started;
                 let mut rate = 0.0f64;
                 let mut width = 0usize;
+                let tty = std::io::stderr().is_terminal();
+                let mut ticks = 0u32;
                 while !flag.load(Relaxed) {
                     std::thread::sleep(Duration::from_millis(250));
+                    ticks += 1;
+                    if !tty && ticks % 8 != 0 {
+                        continue;
+                    }
                     let now = Instant::now();
                     let done = stats.literal_bytes.load(Relaxed) + stats.matched_bytes.load(Relaxed);
                     let dt = now.duration_since(last_t).as_secs_f64();
@@ -106,15 +112,21 @@ impl Progress {
                         if stats.list_done.load(Relaxed) { "" } else { "+" },
                         started.elapsed().as_secs_f64()
                     );
-                    let pad = width.saturating_sub(line.len());
-                    width = line.len();
                     let mut err = std::io::stderr().lock();
-                    let _ = write!(err, "\r{line}{}", " ".repeat(pad));
+                    if tty {
+                        let pad = width.saturating_sub(line.len());
+                        width = line.len();
+                        let _ = write!(err, "\r{line}{}", " ".repeat(pad));
+                    } else {
+                        let _ = writeln!(err, "{line}");
+                    }
                     let _ = err.flush();
                 }
-                let mut err = std::io::stderr().lock();
-                let _ = write!(err, "\r{}\r", " ".repeat(width));
-                let _ = err.flush();
+                if tty {
+                    let mut err = std::io::stderr().lock();
+                    let _ = write!(err, "\r{}\r", " ".repeat(width));
+                    let _ = err.flush();
+                }
             })
             .ok();
         Self { stop, handle }
