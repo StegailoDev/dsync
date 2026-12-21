@@ -4,7 +4,7 @@
 //! * control stream (bidirectional, opened by the client):
 //!   - client -> server: `HELLO`; server -> client: `HELLO_OK` or `ERROR`;
 //!   - sender -> receiver: `LIST_BEGIN`, `ENTRIES`*, `WARN`*, `LIST_END`, `BYE`;
-//!   - receiver -> sender: `WANT`*, `DONE`.
+//!   - receiver -> sender: `WANT`*, `WARN`*, `NOTE`*, `DONE`.
 //! * one unidirectional stream per transferred file, opened by the sender:
 //!   `FILE`, then `DATA` / `DATA_Z` / `COPY` frames, then `END` or `FAIL`.
 
@@ -28,6 +28,10 @@ pub const T_BYE: u8 = 9;
 pub const T_WARN: u8 = 10;
 /// First frame of an extra connection joining a running session.
 pub const T_JOIN: u8 = 11;
+/// Receiver -> sender: a path that was (or, in a dry run, would be) changed.
+pub const T_NOTE: u8 = 12;
+pub const NOTE_FILE: u8 = 0;
+pub const NOTE_DELETED: u8 = 1;
 
 pub const T_FILE: u8 = 20;
 pub const T_DATA: u8 = 21;
@@ -117,19 +121,26 @@ pub enum Role {
     Receiver = 1,
 }
 
-/// Behavior switches shared by both peers.
+/// What to transfer and how; both peers follow it.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// zstd level; 0 disables compression.
     pub compress_level: i32,
+    /// Compare file contents instead of size and modification time.
     pub checksum: bool,
+    /// Delete destination entries missing from the source.
     pub delete: bool,
+    /// Never use delta transfer.
     pub whole_file: bool,
+    /// Change nothing, only report what would be done.
     pub dry_run: bool,
+    /// Flush every file to disk before installing it.
     pub fsync: bool,
+    /// Copy permission bits (Unix).
     pub preserve_perms: bool,
-    /// Files transferred concurrently.
+    /// Files (and segments of large files) transferred concurrently.
     pub jobs: usize,
+    /// Patterns of paths to leave alone on both sides.
     pub excludes: Vec<String>,
 }
 
@@ -237,17 +248,23 @@ impl Hello {
     }
 }
 
-/// Per-session counters exchanged at the end (`DONE` / `BYE`).
+/// What one side of a transfer counted.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Totals {
+    /// Files in the source tree.
     pub files: u64,
     pub dirs: u64,
+    /// Size of all files in the source tree.
     pub bytes: u64,
     pub files_transferred: u64,
     pub files_unchanged: u64,
     pub files_deleted: u64,
+    /// File bytes that had to be sent.
     pub literal_bytes: u64,
+    /// File bytes reused from the old version at the destination.
     pub matched_bytes: u64,
+    /// Bytes sent for file contents after compression.
     pub payload_bytes: u64,
     pub errors: u64,
 }

@@ -1,0 +1,61 @@
+//! Live counters shared between transfer tasks and progress events.
+
+use crate::event::{Event, Events, Progress};
+use crate::proto::Totals;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct Stats {
+    pub files: AtomicU64,
+    pub dirs: AtomicU64,
+    pub bytes: AtomicU64,
+    pub files_planned: AtomicU64,
+    pub bytes_planned: AtomicU64,
+    pub files_transferred: AtomicU64,
+    pub files_unchanged: AtomicU64,
+    pub files_deleted: AtomicU64,
+    pub literal_bytes: AtomicU64,
+    pub matched_bytes: AtomicU64,
+    pub payload_bytes: AtomicU64,
+    pub errors: AtomicU64,
+    pub list_done: AtomicBool,
+}
+
+impl Stats {
+    pub fn add(counter: &AtomicU64, v: u64) {
+        counter.fetch_add(v, Relaxed);
+    }
+
+    pub fn totals(&self) -> Totals {
+        Totals {
+            files: self.files.load(Relaxed),
+            dirs: self.dirs.load(Relaxed),
+            bytes: self.bytes.load(Relaxed),
+            files_transferred: self.files_transferred.load(Relaxed),
+            files_unchanged: self.files_unchanged.load(Relaxed),
+            files_deleted: self.files_deleted.load(Relaxed),
+            literal_bytes: self.literal_bytes.load(Relaxed),
+            matched_bytes: self.matched_bytes.load(Relaxed),
+            payload_bytes: self.payload_bytes.load(Relaxed),
+            errors: self.errors.load(Relaxed),
+        }
+    }
+}
+
+/// Emits [`Event::Progress`] a few times per second until aborted.
+pub async fn report_progress(stats: Arc<Stats>, events: Events) {
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        events.emit(Event::Progress(Progress {
+            bytes_done: stats.literal_bytes.load(Relaxed) + stats.matched_bytes.load(Relaxed),
+            bytes_total: stats.bytes_planned.load(Relaxed),
+            files_done: stats.files_transferred.load(Relaxed),
+            files_total: stats.files_planned.load(Relaxed),
+            list_complete: stats.list_done.load(Relaxed),
+            elapsed: started.elapsed(),
+        }));
+    }
+}

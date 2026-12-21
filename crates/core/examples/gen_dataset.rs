@@ -67,14 +67,20 @@ fn video(out: &Path, bytes: u64, seed: u64) -> std::io::Result<()> {
 }
 
 const LEVELS: &[&[&str]] = &[
-    &["nyse", "nasdaq", "lse", "xetra", "tse", "hkex", "cme", "binance"],
-    &["2019", "2020", "2021", "2022", "2023", "2024", "2025", "2026"],
+    &[
+        "nyse", "nasdaq", "lse", "xetra", "tse", "hkex", "cme", "binance",
+    ],
+    &[
+        "2019", "2020", "2021", "2022", "2023", "2024", "2025", "2026",
+    ],
     &["q1", "q2", "q3", "q4"],
     &["desk-a", "desk-b", "desk-c", "desk-d", "desk-e", "desk-f"],
     &["momentum", "carry", "meanrev", "arb", "mm", "stat"],
     &["run-0", "run-1", "run-2", "run-3", "run-4"],
 ];
-const SYMBOLS: &[&str] = &["AAPL", "MSFT", "NVDA", "BTCUSD", "ETHUSD", "EURUSD", "ES", "NQ", "TSLA", "AMZN"];
+const SYMBOLS: &[&str] = &[
+    "AAPL", "MSFT", "NVDA", "BTCUSD", "ETHUSD", "EURUSD", "ES", "NQ", "TSLA", "AMZN",
+];
 const VENUES: &[&str] = &["XNAS", "XNYS", "ARCX", "BATS", "IEXG", "EDGX"];
 
 fn csv_tree(root: &Path, total: u64, files: usize, seed: u64) -> std::io::Result<()> {

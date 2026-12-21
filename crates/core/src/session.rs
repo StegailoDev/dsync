@@ -2,13 +2,14 @@
 //! runs the local half of a transfer.
 
 use crate::error::{Context, Result};
+use crate::event::Events;
 use crate::lanes::{self, Lanes, SessionId};
 use crate::proto::*;
-use crate::relay::PipeSocket;
 use crate::receiver::run_receiver;
+use crate::relay::PipeSocket;
 use crate::scan::join_safe;
 use crate::sender::run_sender;
-use crate::stats::{Progress, Stats};
+use crate::stats::{Stats, report_progress};
 use crate::transport::{self, Congestion, Fingerprint, Identity};
 use crate::wire::{self, Dec, Frame, hex, read_frame};
 use crate::{bail, err};
@@ -20,26 +21,39 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// Default UDP port of the daemon, and the first one tried by servers
+/// started over SSH.
 pub const DEFAULT_PORT: u16 = 7444;
-const PIPE_CLIENT: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)), 1);
-const PIPE_SERVER: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3)), 1);
+const PIPE_CLIENT: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)),
+    1,
+);
+const PIPE_SERVER: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3)),
+    1,
+);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const CLOSE_GRACE: Duration = Duration::from_millis(300);
 const READY: &str = "DSYNC-READY";
 
+/// One end of a transfer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Location {
+    /// A path on this machine.
     Local(String),
     /// `[user@]host:path`, reached by starting `dsync --server` over SSH.
     Ssh { target: String, path: String },
     /// `dsync://host[:port]/path`, served by `dsync serve`.
-    Daemon { host: String, port: u16, path: String },
+    Daemon {
+        host: String,
+        port: u16,
+        path: String,
+    },
 }
 
 impl Location {
-    pub fn parse(s: &str) -> Result<Self> {
+    pub(crate) fn parse_inner(s: &str) -> Result<Self> {
         if let Some(rest) = s.strip_prefix("dsync://") {
             let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
             let (host, port) = split_host_port(authority)?;
@@ -66,12 +80,13 @@ impl Location {
         }
         Ok(Location::Local(s.to_string()))
     }
-
 }
 
 fn split_host_port(s: &str) -> Result<(String, Option<u16>)> {
     if let Some(rest) = s.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']').ok_or_else(|| err!("bad address {s}"))?;
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| err!("bad address {s}"))?;
         let port = match tail.strip_prefix(':') {
             Some(p) => Some(p.parse()?),
             None => None,
@@ -84,11 +99,14 @@ fn split_host_port(s: &str) -> Result<(String, Option<u16>)> {
     }
 }
 
-/// Client-side configuration of one transfer.
+/// Client-side configuration of one transfer. Start from
+/// [`Config::default`] and change what you need.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
     pub options: Options,
-    /// SSH command and leading arguments, e.g. `["ssh", "-p", "2222"]`.
+    /// SSH command and leading arguments, e.g. `["ssh", "-p", "2222"]`. It
+    /// inherits stderr, and may ask for a password on the terminal.
     pub ssh: Vec<String>,
     /// Program to start on the remote side.
     pub remote_dsync: String,
@@ -99,8 +117,10 @@ pub struct Config {
     pub token: Option<String>,
     /// Expected daemon certificate fingerprint.
     pub fingerprint: Option<Fingerprint>,
+    /// Receives warnings, transferred paths and progress.
+    pub events: Events,
+    /// Emit [`Event::Progress`](crate::Event::Progress).
     pub progress: bool,
-    pub verbose: bool,
     pub transport: TransportMode,
     /// Connections per session (separate UDP flows or SSH sessions).
     pub connections: usize,
@@ -127,20 +147,109 @@ impl Default for Config {
             congestion: Congestion::Cubic,
             token: None,
             fingerprint: None,
+            events: Events::default(),
             progress: false,
-            verbose: false,
             transport: TransportMode::Auto,
             connections: 4,
         }
     }
 }
 
+impl Config {
+    pub(crate) fn set_inner(&mut self, name: &str, value: &str) -> Result<()> {
+        let flag = || match value {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(err!("expected true or false, got {value:?}")),
+        };
+        let mut apply = || -> Result<()> {
+            let o = &mut self.options;
+            match name {
+                "dry-run" => o.dry_run = flag()?,
+                "checksum" => o.checksum = flag()?,
+                "delete" => o.delete = flag()?,
+                "whole-file" => o.whole_file = flag()?,
+                "fsync" => o.fsync = flag()?,
+                "perms" => o.preserve_perms = flag()?,
+                "compress-level" => {
+                    let level: i32 = value.parse()?;
+                    if !zstd::compression_level_range().contains(&level) {
+                        bail!("level out of range");
+                    }
+                    o.compress_level = level;
+                }
+                "jobs" => o.jobs = value.parse::<usize>()?.clamp(1, 64),
+                "exclude" => o.excludes.push(value.to_string()),
+                "ssh" => self.ssh = split_command(value),
+                "remote-dsync" => self.remote_dsync = value.to_string(),
+                "port" => self.ports = Some(parse_ports(value)?),
+                "connections" => self.connections = value.parse::<usize>()?.clamp(1, 16),
+                "transport" => {
+                    self.transport = match value {
+                        "auto" => TransportMode::Auto,
+                        "direct" => TransportMode::Direct,
+                        "ssh" => TransportMode::Ssh,
+                        _ => bail!("expected auto, direct or ssh, got {value:?}"),
+                    }
+                }
+                "cc" => {
+                    self.congestion = match value {
+                        "cubic" => Congestion::Cubic,
+                        "bbr" => Congestion::Bbr,
+                        _ => bail!("expected cubic or bbr, got {value:?}"),
+                    }
+                }
+                "token" => self.token = Some(value.to_string()),
+                "fingerprint" => self.fingerprint = Some(transport::parse_fingerprint(value)?),
+                "progress" => self.progress = flag()?,
+                _ => bail!("unknown option"),
+            }
+            Ok(())
+        };
+        apply().with_ctx(|| format!("option {name}"))
+    }
+}
+
+fn parse_ports(s: &str) -> Result<(u16, u16)> {
+    let (a, b) = s.split_once('-').unwrap_or((s, s));
+    let (a, b): (u16, u16) = (a.parse()?, b.parse()?);
+    if a > b {
+        bail!("invalid port range {s}");
+    }
+    Ok((a, b))
+}
+
+/// Splits a command line into words, honouring quotes.
+fn split_command(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            (_, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// Outcome of a transfer.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Report {
     /// Counters reported by the receiving side (authoritative for what was
     /// written).
     pub receiver: Totals,
+    /// Counters of the sending side.
     pub sender: Totals,
     pub elapsed: Duration,
     /// UDP bytes sent / received by this process.
@@ -150,10 +259,18 @@ pub struct Report {
     pub lost_packets: u64,
     /// Connections the session ended up using.
     pub connections: usize,
+    /// The source was local and the destination remote (or both local).
     pub push: bool,
 }
 
 impl Report {
+    /// Files that could not be read, transferred, written or deleted. The
+    /// rest of the transfer is complete.
+    pub fn errors(&self) -> u64 {
+        self.receiver.errors + self.sender.errors
+    }
+
+    /// The report as one line of JSON.
     pub fn to_json(&self) -> String {
         let t = &self.receiver;
         format!(
@@ -173,7 +290,7 @@ impl Report {
             t.literal_bytes,
             t.matched_bytes,
             t.payload_bytes,
-            t.errors + self.sender.errors,
+            self.errors(),
             self.udp_tx,
             self.udp_rx,
             self.rtt.as_secs_f64() * 1000.0,
@@ -185,7 +302,7 @@ impl Report {
     }
 }
 
-pub fn runtime() -> Result<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
@@ -198,15 +315,13 @@ pub fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// Synchronizes `src` into `dst` (each a local path, `[user@]host:path`, or
-/// `dsync://host[:port]/path`). Blocking.
 pub fn sync(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     runtime()?.block_on(sync_async(src, dst, cfg))
 }
 
 pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    let src = Location::parse(src)?;
-    let dst = Location::parse(dst)?;
+    let src = Location::parse_inner(src)?;
+    let dst = Location::parse_inner(dst)?;
     let started = Instant::now();
     let (remote, server_role, local_path) = match (&src, &dst) {
         (Location::Local(_), Location::Local(_)) => (None, Role::Sender, dst.clone()),
@@ -236,14 +351,17 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             local_server = Some(tokio::spawn(async move {
                 let incoming = ep.accept().await.ok_or_else(|| err!("endpoint closed"))?;
                 let conn = incoming.await?;
-                serve_connection(conn, &token, None, false, false).await
+                serve_connection(conn, &token, None, false, Events::default()).await
             }));
             let (ep, conn, _) =
                 transport::connect(addr, Some(fp), cfg.congestion, CONNECT_TIMEOUT).await?;
             (ep, conn, token.to_vec(), src_path.clone())
         }
         Some(Location::Ssh { target, path }) => {
-            let mut boot = ssh_bootstrap(cfg, &target)?;
+            let mut boot = {
+                let (cfg, target) = (cfg.clone(), target.clone());
+                tokio::task::spawn_blocking(move || ssh_bootstrap(&cfg, &target)).await??
+            };
             let fp = Some(boot.fingerprint);
             let cc = cfg.congestion;
             let (ep, conn, direct) = if cfg.transport == TransportMode::Direct {
@@ -269,9 +387,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
                 let direct = (cfg.transport == TransportMode::Auto)
                     .then(|| tokio::spawn(transport::connect(boot.addr, fp, cc, PROBE_TIMEOUT)));
                 let (ep, conn, via) = race_connections(tunnel, direct).await?;
-                if cfg.verbose {
-                    eprintln!("dsync: connected via {via}");
-                }
+                cfg.events.info(format!("connected via {via}"));
                 (ep, conn, via == VIA_DIRECT)
             };
             let udp = LaneRoute::Udp {
@@ -300,10 +416,10 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
                 transport::connect(addr, pinned, cfg.congestion, CONNECT_TIMEOUT).await?;
             if pinned.is_none() {
                 if let Some(fp) = seen {
-                    eprintln!(
-                        "dsync: trusting new server {key} with fingerprint {}",
+                    cfg.events.warn(format!(
+                        "trusting new server {key} with fingerprint {}",
                         hex(&fp)
-                    );
+                    ));
                     remember_host(&key, &fp);
                 }
             }
@@ -363,7 +479,9 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
 
     let _ = id_tx.send(Some(session_id));
 
-    let progress = cfg.progress.then(|| Progress::start(stats.clone()));
+    let progress = cfg
+        .progress
+        .then(|| tokio::spawn(report_progress(stats.clone(), cfg.events.clone())));
     let result = match server_role {
         Role::Sender => run_receiver(
             lanes.clone(),
@@ -372,7 +490,8 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             local_path,
             opts,
             stats.clone(),
-            cfg.verbose,
+            cfg.events.clone(),
+            false,
         )
         .await
         .map(|o| (stats.totals(), o.sender)),
@@ -383,40 +502,36 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             local_path,
             opts,
             stats.clone(),
-            cfg.verbose,
+            cfg.events.clone(),
         )
         .await
         .map(|o| (o.receiver, stats.totals())),
     };
-    drop(progress);
+    if let Some(progress) = progress {
+        progress.abort();
+        // Nothing may be reported after the final result.
+        let _ = progress.await;
+    }
     if let Some(joiner) = joiner {
         joiner.abort();
     }
     let conns = lanes.connections();
     let net = NetStats::of(&conns);
-    if std::env::var_os("DSYNC_STATS").is_some() {
-        for (i, c) in conns.iter().enumerate() {
-            let s = c.stats();
-            eprintln!(
-                "dsync client lane {i}: rtt {:?} cwnd {} sent {} lost {} congestion_events {} udp_tx {} udp_rx {}",
-                s.path.rtt, s.path.cwnd, s.path.sent_packets, s.path.lost_packets,
-                s.path.congestion_events, s.udp_tx.bytes, s.udp_rx.bytes
-            );
-        }
-    }
     lanes.close_all(b"done");
     let mut endpoints = std::mem::take(&mut *extra.endpoints.lock().expect("lanes lock"));
     endpoints.push(endpoint);
     let idle = endpoints.iter().map(|e| e.wait_idle());
-    let _ = tokio::time::timeout(Duration::from_secs(3), join_all(idle)).await;
+    // CONNECTION_CLOSE goes out at once; the draining period need not be
+    // waited out in full.
+    let _ = tokio::time::timeout(CLOSE_GRACE, join_all(idle)).await;
     if let Some(server) = local_server {
         if let Ok(Err(e)) = server.await {
-            eprintln!("dsync: local peer: {e}");
+            cfg.events.warn(format!("local peer: {e}"));
         }
     }
     let mut children = std::mem::take(&mut *extra.children.lock().expect("lanes lock"));
     children.extend(child);
-    finish_children(children);
+    let _ = tokio::task::spawn_blocking(move || finish_children(children)).await;
     let (receiver, sender) = result?;
     Ok(Report {
         receiver,
@@ -498,8 +613,14 @@ async fn open_lanes(
     let token = Arc::new(token);
     let mut tasks = tokio::task::JoinSet::new();
     for route in routes {
-        let (cfg, token, lanes, extra, id, stats) =
-            (cfg.clone(), token.clone(), lanes.clone(), extra.clone(), id.clone(), stats.clone());
+        let (cfg, token, lanes, extra, id, stats) = (
+            cfg.clone(),
+            token.clone(),
+            lanes.clone(),
+            extra.clone(),
+            id.clone(),
+            stats.clone(),
+        );
         tasks.spawn(async move {
             // SSH sessions are costly to start: only for real data to move.
             if matches!(route, LaneRoute::Ssh { .. }) {
@@ -510,9 +631,7 @@ async fn open_lanes(
             match open_lane(&route, &cfg, &token, id, &extra).await {
                 Ok(conn) => lanes.add(conn),
                 Err(e) => {
-                    if cfg.verbose {
-                        eprintln!("dsync: extra connection failed: {e}");
-                    }
+                    cfg.events.info(format!("extra connection failed: {e}"));
                 }
             }
         });
@@ -539,14 +658,21 @@ async fn open_lane(
             port,
             fingerprint,
         } => {
-            let (program, base_args) = cfg.ssh.split_first().ok_or_else(|| err!("empty ssh command"))?;
+            let (program, base_args) = cfg
+                .ssh
+                .split_first()
+                .ok_or_else(|| err!("empty ssh command"))?;
             // Never prompt: extra sessions only exist when keys (or a
             // control master) let them log in silently.
             let mut child = Command::new(program)
                 .args(base_args)
                 .args(["-o", "BatchMode=yes"])
                 .arg(target)
-                .arg(format!("{} --attach {port} {}", cfg.remote_dsync, hex(token)))
+                .arg(format!(
+                    "{} --attach {port} {}",
+                    cfg.remote_dsync,
+                    hex(token)
+                ))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -662,7 +788,7 @@ pub async fn serve_connection(
     token: &[u8],
     root: Option<&Path>,
     read_only: bool,
-    verbose: bool,
+    events: Events,
 ) -> Result<bool> {
     let Ok((mut cs, mut cr)) = conn.accept_bi().await else {
         bail!("{ABANDONED}");
@@ -709,25 +835,13 @@ pub async fn serve_connection(
     let opts = Arc::new(options);
     let stats = Arc::new(Stats::default());
     let result = match hello.server_role {
-        Role::Sender => run_sender(lanes.clone(), cs, cr, path, opts, stats, verbose).await.map(drop),
-        Role::Receiver => run_receiver(lanes.clone(), cs, cr, path, opts, stats, verbose).await.map(drop),
+        Role::Sender => run_sender(lanes.clone(), cs, cr, path, opts, stats, events)
+            .await
+            .map(drop),
+        Role::Receiver => run_receiver(lanes.clone(), cs, cr, path, opts, stats, events, true)
+            .await
+            .map(drop),
     };
-    if std::env::var_os("DSYNC_STATS").is_some() {
-        for (i, c) in lanes.connections().iter().enumerate() {
-            let s = c.stats();
-            eprintln!(
-                "dsync server lane {i}: rtt {:?} cwnd {} sent {} lost {} lost_bytes {} congestion_events {} udp_tx {} udp_rx {}",
-                s.path.rtt,
-                s.path.cwnd,
-                s.path.sent_packets,
-                s.path.lost_packets,
-                s.path.lost_bytes,
-                s.path.congestion_events,
-                s.udp_tx.bytes,
-                s.udp_rx.bytes
-            );
-        }
-    }
     result.map(|()| true)
 }
 
@@ -850,7 +964,9 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
             bail!(
                 "could not start `{}` on {target} via ssh (exit status: {}); is dsync installed there? (see --remote-dsync)",
                 cfg.remote_dsync,
-                status.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into())
+                status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "unknown".into())
             );
         }
     };
@@ -1060,12 +1176,14 @@ pub fn run_ssh_server(ports: Option<(u16, u16)>, cc: Congestion) -> Result<()> {
         loop {
             match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
                 Ok(Some(result)) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
+                    let _ = tokio::time::timeout(CLOSE_GRACE, endpoint.wait_idle()).await;
                     return result;
                 }
                 Ok(None) => bail!("endpoint closed"),
                 Err(_) => {
-                    if active.load(Ordering::Relaxed) == 0 && started.elapsed() > Duration::from_secs(60) {
+                    if active.load(Ordering::Relaxed) == 0
+                        && started.elapsed() > Duration::from_secs(60)
+                    {
                         bail!("no client connected within 60s");
                     }
                 }
@@ -1088,7 +1206,8 @@ fn spawn_acceptor(
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
                 active.fetch_add(1, Ordering::Relaxed);
-                let result = serve_connection(conn, &token[..], None, false, false).await;
+                let result =
+                    serve_connection(conn, &token[..], None, false, Events::default()).await;
                 active.fetch_sub(1, Ordering::Relaxed);
                 match result {
                     // Extra lanes and stray or unauthenticated connections
@@ -1105,16 +1224,37 @@ fn spawn_acceptor(
     });
 }
 
-/// Configuration of the long-running daemon (`dsync serve`).
+/// Configuration of the daemon.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ServeConfig {
+    /// Clients only see paths under this directory.
     pub root: PathBuf,
     pub listen: SocketAddr,
+    /// Shared secret that clients must present.
     pub token: String,
+    /// Refuse uploads.
     pub read_only: bool,
+    /// Where the server keeps its certificate; created on first use.
     pub cert_dir: PathBuf,
     pub congestion: Congestion,
-    pub verbose: bool,
+    /// Receives the listening address, failed sessions and changed paths.
+    pub events: Events,
+}
+
+impl ServeConfig {
+    /// Serves `root` on UDP port 7444 of all IPv4 interfaces.
+    pub fn new(root: impl Into<PathBuf>, token: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
+            token: token.into(),
+            read_only: false,
+            cert_dir: config_dir().join("server"),
+            congestion: Congestion::Cubic,
+            events: Events::default(),
+        }
+    }
 }
 
 pub fn serve(cfg: ServeConfig) -> Result<()> {
@@ -1123,7 +1263,7 @@ pub fn serve(cfg: ServeConfig) -> Result<()> {
 
 pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
     if cfg.token.is_empty() {
-        bail!("a token is required (--token or DSYNC_TOKEN)");
+        bail!("a token is required");
     }
     std::fs::create_dir_all(&cfg.root)?;
     let identity = Identity::load_or_create(&cfg.cert_dir)?;
@@ -1131,12 +1271,12 @@ pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
         cfg.listen,
         Some(transport::server_config(&identity, cfg.congestion, false)?),
     )?;
-    eprintln!(
-        "dsync serving {} on quic://{} fingerprint {}",
+    cfg.events.info(format!(
+        "serving {} on {}, fingerprint {}",
         cfg.root.display(),
         endpoint.local_addr()?,
         hex(&identity.fingerprint())
-    );
+    ));
     let cfg = Arc::new(cfg);
     while let Some(incoming) = endpoint.accept().await {
         let cfg = cfg.clone();
@@ -1145,7 +1285,8 @@ pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
             let conn = match incoming.await {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("dsync: handshake with {remote} failed: {e}");
+                    cfg.events
+                        .warn(format!("handshake with {remote} failed: {e}"));
                     return;
                 }
             };
@@ -1154,11 +1295,11 @@ pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
                 cfg.token.as_bytes(),
                 Some(&cfg.root),
                 cfg.read_only,
-                cfg.verbose,
+                cfg.events.clone(),
             )
             .await
             {
-                eprintln!("dsync: session with {remote}: {e}");
+                cfg.events.warn(format!("session with {remote}: {e}"));
             }
         });
     }
@@ -1207,22 +1348,22 @@ mod tests {
     #[test]
     fn parse_locations() {
         assert_eq!(
-            Location::parse("user@host:/data/x").unwrap(),
+            Location::parse_inner("user@host:/data/x").unwrap(),
             Location::Ssh {
                 target: "user@host".into(),
                 path: "/data/x".into()
             }
         );
         assert_eq!(
-            Location::parse("C:\\data").unwrap(),
+            Location::parse_inner("C:\\data").unwrap(),
             Location::Local("C:\\data".into())
         );
         assert_eq!(
-            Location::parse("./a:b").unwrap(),
+            Location::parse_inner("./a:b").unwrap(),
             Location::Local("./a:b".into())
         );
         assert_eq!(
-            Location::parse("dsync://[::1]:9000/sub/dir/").unwrap(),
+            Location::parse_inner("dsync://[::1]:9000/sub/dir/").unwrap(),
             Location::Daemon {
                 host: "::1".into(),
                 port: 9000,
@@ -1230,7 +1371,7 @@ mod tests {
             }
         );
         assert_eq!(
-            Location::parse("dsync://example.org/x").unwrap(),
+            Location::parse_inner("dsync://example.org/x").unwrap(),
             Location::Daemon {
                 host: "example.org".into(),
                 port: DEFAULT_PORT,
@@ -1244,7 +1385,15 @@ mod tests {
         let root = Path::new("/srv/data");
         assert!(confine(root, "../etc").is_err());
         assert!(confine(root, "a/../../b").is_err());
-        assert!(confine(root, "/").unwrap().ends_with(std::path::MAIN_SEPARATOR));
-        assert!(confine(root, "sub/dir/").unwrap().ends_with(std::path::MAIN_SEPARATOR));
+        assert!(
+            confine(root, "/")
+                .unwrap()
+                .ends_with(std::path::MAIN_SEPARATOR)
+        );
+        assert!(
+            confine(root, "sub/dir/")
+                .unwrap()
+                .ends_with(std::path::MAIN_SEPARATOR)
+        );
     }
 }

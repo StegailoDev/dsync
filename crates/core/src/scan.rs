@@ -15,6 +15,9 @@ pub struct SourceTree {
     /// The source is a single regular file (`entries` has exactly one item).
     pub single_file: bool,
     pub warnings: Vec<String>,
+    /// How many of the warnings are read errors, which leave the listing
+    /// incomplete. Deleting by an incomplete listing would destroy data.
+    pub read_errors: u64,
 }
 
 /// `true` when the user-supplied path ends with a separator (rsync semantics:
@@ -27,7 +30,6 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
     let trailing = has_trailing_separator(path);
     let root = PathBuf::from(if path.is_empty() { "." } else { path });
     let meta = fs::metadata(&root).with_ctx(|| format!("cannot read source {}", root.display()))?;
-    let mut warnings = Vec::new();
     if meta.is_file() {
         let name = root
             .file_name()
@@ -40,13 +42,19 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
             base,
             entries: vec![entry],
             single_file: true,
-            warnings,
+            warnings: Vec::new(),
+            read_errors: 0,
         });
     }
     if !meta.is_dir() {
-        bail!("source is neither a file nor a directory: {}", root.display());
+        bail!(
+            "source is neither a file nor a directory: {}",
+            root.display()
+        );
     }
     let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+    let mut read_errors = 0;
     let (base, prefix) = if trailing || is_dot_path(&root) {
         (root.clone(), String::new())
     } else {
@@ -54,16 +62,36 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
             .ok()
             .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .ok_or_else(|| err!("cannot determine source directory name: {}", root.display()))?;
-        entries.push(entry_from_meta(Kind::Dir, name.clone(), &meta, String::new()));
-        (root.parent().map(Path::to_path_buf).unwrap_or_default(), name)
+        entries.push(entry_from_meta(
+            Kind::Dir,
+            name.clone(),
+            &meta,
+            String::new(),
+        ));
+        (
+            root.parent().map(Path::to_path_buf).unwrap_or_default(),
+            name,
+        )
     };
-    let walk_root = if prefix.is_empty() { base.clone() } else { base.join(&prefix) };
-    walk(&walk_root, &prefix, excludes, &mut entries, &mut warnings);
+    let walk_root = if prefix.is_empty() {
+        base.clone()
+    } else {
+        base.join(&prefix)
+    };
+    walk(
+        &walk_root,
+        &prefix,
+        excludes,
+        &mut entries,
+        &mut warnings,
+        &mut read_errors,
+    );
     Ok(SourceTree {
         base,
         entries,
         single_file: false,
         warnings,
+        read_errors,
     })
 }
 
@@ -77,6 +105,7 @@ fn walk(
     excludes: &Excludes,
     out: &mut Vec<Entry>,
     warnings: &mut Vec<String>,
+    read_errors: &mut u64,
 ) {
     let mut stack = vec![(dir.to_path_buf(), prefix.to_string())];
     while let Some((dir, prefix)) = stack.pop() {
@@ -84,6 +113,7 @@ fn walk(
             Ok(r) => r,
             Err(e) => {
                 warnings.push(format!("cannot read directory {}: {e}", dir.display()));
+                *read_errors += 1;
                 continue;
             }
         };
@@ -91,17 +121,18 @@ fn walk(
         for item in read {
             match item {
                 Ok(item) => items.push(item),
-                Err(e) => warnings.push(format!("cannot list {}: {e}", dir.display())),
+                Err(e) => {
+                    warnings.push(format!("cannot list {}: {e}", dir.display()));
+                    *read_errors += 1;
+                }
             }
         }
         items.sort_by_key(|i| i.file_name());
         let mut subdirs = Vec::new();
         for item in items {
             let Some(name) = item.file_name().to_str().map(str::to_string) else {
-                warnings.push(format!(
-                    "skipping non-UTF-8 name in {}",
-                    dir.display()
-                ));
+                warnings.push(format!("skipping non-UTF-8 name in {}", dir.display()));
+                *read_errors += 1;
                 continue;
             };
             let rel = if prefix.is_empty() {
@@ -113,6 +144,7 @@ fn walk(
                 Ok(m) => m,
                 Err(e) => {
                     warnings.push(format!("cannot stat {rel}: {e}"));
+                    *read_errors += 1;
                     continue;
                 }
             };
@@ -128,13 +160,23 @@ fn walk(
                 }
                 match fs::read_link(item.path()) {
                     Ok(target) => match target.to_str() {
-                        Some(t) => out.push(entry_from_meta(Kind::Symlink, rel, &meta, t.to_string())),
+                        Some(t) => {
+                            out.push(entry_from_meta(Kind::Symlink, rel, &meta, t.to_string()))
+                        }
                         None => warnings.push(format!("skipping symlink {rel}: target not UTF-8")),
                     },
-                    Err(e) => warnings.push(format!("cannot read symlink {rel}: {e}")),
+                    Err(e) => {
+                        warnings.push(format!("cannot read symlink {rel}: {e}"));
+                        *read_errors += 1;
+                    }
                 }
             } else if is_dir {
-                out.push(entry_from_meta(Kind::Dir, rel.clone(), &meta, String::new()));
+                out.push(entry_from_meta(
+                    Kind::Dir,
+                    rel.clone(),
+                    &meta,
+                    String::new(),
+                ));
                 subdirs.push((item.path(), rel));
             } else if ft.is_file() {
                 out.push(entry_from_meta(Kind::File, rel, &meta, String::new()));
@@ -232,13 +274,10 @@ impl Excludes {
         Self { patterns }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
-    }
-
     pub fn matches(&self, rel: &str, name: &str, is_dir: bool) -> bool {
         self.patterns.iter().any(|(p, dir_only, anchored)| {
-            (!dir_only || is_dir) && glob(p.as_bytes(), if *anchored { rel } else { name }.as_bytes())
+            (!dir_only || is_dir)
+                && glob(p.as_bytes(), if *anchored { rel } else { name }.as_bytes())
         })
     }
 }
@@ -275,11 +314,7 @@ mod tests {
 
     #[test]
     fn glob_rules() {
-        let ex = Excludes::new(&[
-            "*.tmp".into(),
-            "build/".into(),
-            "docs/**/draft?.md".into(),
-        ]);
+        let ex = Excludes::new(&["*.tmp".into(), "build/".into(), "docs/**/draft?.md".into()]);
         assert!(ex.matches("a/b/c.tmp", "c.tmp", false));
         assert!(!ex.matches("a/b/c.tmpx", "c.tmpx", false));
         assert!(ex.matches("x/build", "build", true));

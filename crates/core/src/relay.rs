@@ -33,7 +33,9 @@ pub struct PipeSocket {
 
 impl fmt::Debug for PipeSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PipeSocket").field("peer", &self.peer).finish()
+        f.debug_struct("PipeSocket")
+            .field("peer", &self.peer)
+            .finish()
     }
 }
 
@@ -68,7 +70,8 @@ fn pump_out(mut rx: mpsc::Receiver<Vec<u8>>, writer: impl Write) {
     while let Some(first) = rx.blocking_recv() {
         let mut next = Some(first);
         while let Some(d) = next {
-            if out.write_all(&(d.len() as u32).to_le_bytes()).is_err() || out.write_all(&d).is_err() {
+            if out.write_all(&(d.len() as u32).to_le_bytes()).is_err() || out.write_all(&d).is_err()
+            {
                 return;
             }
             next = rx.try_recv().ok();
@@ -180,7 +183,11 @@ impl UdpPoller for PipePoller {
             Poll::Ready(result) => {
                 *fut = None;
                 // Dropping the permit releases the slot for the actual send.
-                Poll::Ready(result.map(drop).map_err(|_| io::ErrorKind::BrokenPipe.into()))
+                Poll::Ready(
+                    result
+                        .map(drop)
+                        .map_err(|_| io::ErrorKind::BrokenPipe.into()),
+                )
             }
             Poll::Pending => Poll::Pending,
         }
@@ -195,7 +202,9 @@ mod tests {
     struct ChanWriter(smpsc::Sender<Vec<u8>>);
     impl Write for ChanWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.send(buf.to_vec()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+            self.0
+                .send(buf.to_vec())
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -229,11 +238,14 @@ mod tests {
             let b: SocketAddr = "127.0.0.3:1".parse().unwrap();
             let (atx, arx) = smpsc::channel();
             let (btx, brx) = smpsc::channel();
-            let client = PipeSocket::new(ChanReader(brx, Vec::new(), 0), ChanWriter(atx), a, b).unwrap();
-            let server = PipeSocket::new(ChanReader(arx, Vec::new(), 0), ChanWriter(btx), b, a).unwrap();
+            let client =
+                PipeSocket::new(ChanReader(brx, Vec::new(), 0), ChanWriter(atx), a, b).unwrap();
+            let server =
+                PipeSocket::new(ChanReader(arx, Vec::new(), 0), ChanWriter(btx), b, a).unwrap();
             let id = crate::transport::Identity::generate().unwrap();
             let fp = id.fingerprint();
-            let scfg = crate::transport::server_config(&id, crate::Congestion::Cubic, true).unwrap();
+            let scfg =
+                crate::transport::server_config(&id, crate::Congestion::Cubic, true).unwrap();
             let sep = crate::transport::pipe_endpoint(server, Some(scfg)).unwrap();
             let cep = crate::transport::pipe_endpoint(client, None).unwrap();
             let accept = tokio::spawn(async move {

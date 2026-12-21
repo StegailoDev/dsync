@@ -1,0 +1,18 @@
+[package]
+name = "dsync-ffi"
+description = "C API of dsync"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "dsync_c"
+crate-type = ["cdylib", "staticlib"]
+doc = false
+
+[dependencies]
+dsync-core.workspace = true

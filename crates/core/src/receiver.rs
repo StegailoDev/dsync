@@ -4,6 +4,7 @@
 
 use crate::chunk;
 use crate::error::{Context, Result};
+use crate::event::{Event, Events};
 use crate::lanes::Lanes;
 use crate::proto::*;
 use crate::scan::{Excludes, has_trailing_separator, join_safe, ns_to_system_time};
@@ -18,11 +19,13 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Files smaller than this are always sent whole.
 const DELTA_MIN_SIZE: u64 = 64 * 1024;
 const MAX_DECOMPRESSED: usize = 8 * 1024 * 1024;
+/// Threads hashing local files to plan delta transfers.
+const PLANNERS: usize = 4;
 
 struct Planned {
     target: PathBuf,
@@ -37,7 +40,7 @@ struct Shared {
     plans: Mutex<HashMap<u64, Planned>>,
     /// Files arriving in several segments, by list index.
     assemblies: Mutex<HashMap<u64, Arc<Mutex<Assembly>>>>,
-    verbose: bool,
+    events: Events,
 }
 
 /// A file being written by several segment streams at once.
@@ -90,6 +93,17 @@ pub struct ReceiverOutcome {
     pub sender: Totals,
 }
 
+/// Events of a receiver that runs on the server, on their way to the client.
+enum Note {
+    Frame(Bytes),
+    Flush(oneshot::Sender<()>),
+}
+
+/// Runs the receiving half of a session.
+///
+/// With `forward`, warnings, deletions and dry-run results are also sent to
+/// the peer: that is where the user is when the receiver runs on a server.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_receiver(
     lanes: Arc<Lanes>,
     cs: quinn::SendStream,
@@ -97,14 +111,45 @@ pub async fn run_receiver(
     dest: String,
     opts: Arc<Options>,
     stats: Arc<Stats>,
-    verbose: bool,
+    events: Events,
+    forward: bool,
 ) -> Result<ReceiverOutcome> {
+    let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<Note>();
+    let events = if forward {
+        let notes = notes_tx.clone();
+        let dry_run = opts.dry_run;
+        Events::new(move |event| {
+            events.emit(event);
+            let frame = match event {
+                Event::Warning(text) => {
+                    let mut f = Frame::new(T_WARN);
+                    f.str(text);
+                    f
+                }
+                // The sender knows which files it sent.
+                Event::File(path) if dry_run => {
+                    let mut f = Frame::new(T_NOTE);
+                    f.u8(NOTE_FILE).str(path);
+                    f
+                }
+                Event::Deleted(path) => {
+                    let mut f = Frame::new(T_NOTE);
+                    f.u8(NOTE_DELETED).str(path);
+                    f
+                }
+                _ => return,
+            };
+            let _ = notes.send(Note::Frame(frame.finish()));
+        })
+    } else {
+        events
+    };
     let shared = Arc::new(Shared {
         opts: opts.clone(),
         stats: stats.clone(),
         plans: Mutex::new(HashMap::new()),
         assemblies: Mutex::new(HashMap::new()),
-        verbose,
+        events: events.clone(),
     });
     let excludes = Excludes::new(&opts.excludes);
 
@@ -118,6 +163,25 @@ pub async fn run_receiver(
         cs.finish()?;
         Result::<()>::Ok(())
     });
+    let forwarder = {
+        let ctrl_tx = ctrl_tx.clone();
+        tokio::spawn(async move {
+            while let Some(note) = notes_rx.recv().await {
+                match note {
+                    Note::Frame(frame) => {
+                        if ctrl_tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    // Nothing may follow DONE on the control stream.
+                    Note::Flush(done) => {
+                        let _ = done.send(());
+                        return;
+                    }
+                }
+            }
+        })
+    };
 
     // Data streams, from every lane of the session.
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Completion>();
@@ -164,7 +228,10 @@ pub async fn run_receiver(
                 }
             }
             Dest {
-                root: dest_path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                root: dest_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default(),
                 single: Some(dest_path),
             }
         }
@@ -179,19 +246,23 @@ pub async fn run_receiver(
         }
     };
 
-    // Planner: hashes / signatures of local basis files, then WANT frames.
+    // Planners: hash / sign local basis files in parallel, then send WANTs.
     let (plan_tx, plan_rx) = mpsc::channel::<PlanItem>(256);
-    let planner = {
-        let shared = shared.clone();
-        let ctrl_tx = ctrl_tx.clone();
-        tokio::task::spawn_blocking(move || planner(plan_rx, &shared, &ctrl_tx))
-    };
+    let plan_rx = Arc::new(Mutex::new(plan_rx));
+    let planners: Vec<_> = (0..PLANNERS)
+        .map(|_| {
+            let shared = shared.clone();
+            let ctrl_tx = ctrl_tx.clone();
+            let plan_rx = plan_rx.clone();
+            tokio::task::spawn_blocking(move || planner(&plan_rx, &shared, &ctrl_tx))
+        })
+        .collect();
 
     let mut keep = HashSet::<String>::new();
     let mut dirs = Vec::<(PathBuf, i64, u32)>::new();
     let mut safe_dirs = HashSet::<PathBuf>::new();
     let mut index = 0u64;
-    loop {
+    let list_incomplete = loop {
         let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
             bail!("sender closed the control stream before the end of the list");
         };
@@ -222,7 +293,7 @@ pub async fn run_receiver(
                             if !opts.dry_run {
                                 if let Err(e) = make_symlink(&target, &entry.link) {
                                     Stats::add(&stats.errors, 1);
-                                    eprintln!("dsync: {}: {e}", entry.path);
+                                    events.warn(format!("{}: {e}", entry.path));
                                 }
                             }
                         }
@@ -231,7 +302,7 @@ pub async fn run_receiver(
                             Stats::add(&stats.bytes, entry.size);
                             if let Some(item) = plan_file(i, &entry, target, &shared)? {
                                 if opts.dry_run {
-                                    println!("{}", entry.path);
+                                    events.emit(Event::File(&entry.path));
                                     continue;
                                 }
                                 Stats::add(&stats.files_planned, 1);
@@ -245,15 +316,18 @@ pub async fn run_receiver(
                     }
                 }
             }
-            T_WARN => eprintln!("dsync: sender: {}", Dec::new(&buf).str()?),
-            T_LIST_END => break,
+            T_WARN => shared.events.warn(Dec::new(&buf).str()?),
+            T_LIST_END => break Dec::new(&buf).u8()? != 0,
             T_ERROR => bail!("sender error: {}", Dec::new(&buf).str()?),
             other => bail!("unexpected frame {other} from sender"),
         }
-    }
+    };
     stats.list_done.store(true, Relaxed);
     drop(plan_tx);
-    let mut expected = planner.await??;
+    let mut expected = 0;
+    for planner in planners {
+        expected += planner.await??;
+    }
 
     let mut completed = 0u64;
     while completed < expected {
@@ -284,11 +358,20 @@ pub async fn run_receiver(
             }
             let _ = set_dir_mtime(dir, *mtime);
         }
-        if opts.delete && dest_map.single.is_none() {
-            let deleted = delete_extraneous(&dest_map.root, &keep, &excludes, verbose)?;
-            Stats::add(&stats.files_deleted, deleted);
+    }
+    if opts.delete && dest_map.single.is_none() {
+        if list_incomplete {
+            // What could not be read at the source is not gone from it.
+            events.warn("the source could not be read completely, nothing was deleted");
+        } else {
+            delete_extraneous(&dest_map.root, &keep, &excludes, &shared);
         }
     }
+    let (flush_tx, flushed) = oneshot::channel();
+    if notes_tx.send(Note::Flush(flush_tx)).is_ok() {
+        let _ = flushed.await;
+    }
+    let _ = forwarder.await;
 
     let mut done = Frame::new(T_DONE);
     stats.totals().encode(&mut done);
@@ -305,7 +388,7 @@ pub async fn run_receiver(
         };
         match ty {
             T_BYE => break Totals::decode(&mut Dec::new(&buf))?,
-            T_WARN => eprintln!("dsync: sender: {}", Dec::new(&buf).str()?),
+            T_WARN => shared.events.warn(Dec::new(&buf).str()?),
             T_ERROR => bail!("sender error: {}", Dec::new(&buf).str()?),
             other => bail!("unexpected frame {other} from sender"),
         }
@@ -332,7 +415,7 @@ async fn accept_streams(
                         Ok(c) => c,
                         Err(e) => {
                             Stats::add(&shared.stats.errors, 1);
-                            eprintln!("dsync: {e}");
+                            shared.events.warn(e.to_string());
                             Completion::Failed
                         }
                     };
@@ -352,7 +435,12 @@ async fn accept_streams(
 
 /// Decides what to do with one file of the list. Returns `None` when the
 /// local copy is already current.
-fn plan_file(index: u64, entry: &Entry, target: PathBuf, shared: &Shared) -> Result<Option<PlanItem>> {
+fn plan_file(
+    index: u64,
+    entry: &Entry,
+    target: PathBuf,
+    shared: &Shared,
+) -> Result<Option<PlanItem>> {
     let opts = &shared.opts;
     let local = fs::symlink_metadata(&target).ok();
     let mut basis = false;
@@ -373,7 +461,8 @@ fn plan_file(index: u64, entry: &Entry, target: PathBuf, shared: &Shared) -> Res
                 return Ok(None);
             }
             check = opts.checksum && meta.len() == entry.size;
-            basis = !opts.whole_file && entry.size >= DELTA_MIN_SIZE && meta.len() >= DELTA_MIN_SIZE;
+            basis =
+                !opts.whole_file && entry.size >= DELTA_MIN_SIZE && meta.len() >= DELTA_MIN_SIZE;
         }
         Some(meta) => {
             if opts.dry_run {
@@ -414,12 +503,15 @@ fn dummy(index: u64, entry: &Entry, target: PathBuf) -> PlanItem {
 }
 
 fn planner(
-    mut rx: mpsc::Receiver<PlanItem>,
+    rx: &Mutex<mpsc::Receiver<PlanItem>>,
     shared: &Shared,
     ctrl_tx: &mpsc::Sender<Bytes>,
 ) -> Result<u64> {
     let mut sent = 0u64;
-    while let Some(item) = rx.blocking_recv() {
+    loop {
+        let Some(item) = rx.lock().expect("plan lock").blocking_recv() else {
+            break;
+        };
         let mut f = Frame::new(T_WANT);
         let mut flags = 0u8;
         let mut check_hash = None;
@@ -438,7 +530,9 @@ fn planner(
                         flags |= WANT_SIG;
                     }
                 }
-                Err(e) => eprintln!("dsync: cannot read basis {}: {e}", item.path),
+                Err(e) => shared
+                    .events
+                    .warn(format!("cannot read old version of {}: {e}", item.path)),
             }
         }
         f.var(item.index).u8(flags);
@@ -481,7 +575,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     let index = d.var()?;
     let rel = d.str()?.to_string();
     let mode = d.u8()?;
-    let _size = d.var()?;
+    let size = d.var()?;
     let mtime = d.i64()?;
     let btime = d.i64()?;
     let perm = d.var()? as u32;
@@ -493,7 +587,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
             index,
             rel,
             mode,
-            size: _size,
+            size,
             offset,
             len,
             count,
@@ -510,7 +604,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
         .remove(&index)
         .ok_or_else(|| err!("sender sent an unrequested file: {rel}"))?;
 
-    let (tx, rx) = mpsc::channel::<Msg>(3);
+    let (tx, rx) = mpsc::channel::<Msg>(2);
     let writer = {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
@@ -537,7 +631,9 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     drop(tx);
     let (completion, planned) = writer.await?.with_ctx(|| rel.clone())?;
     if let Completion::Retry(_) = completion {
-        eprintln!("dsync: {rel}: delta verification failed, retrying whole file");
+        shared.events.warn(format!(
+            "{rel}: delta verification failed, retrying whole file"
+        ));
         shared.plans.lock().expect("plans lock").insert(
             index,
             Planned {
@@ -547,8 +643,8 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
         );
         return Ok(Completion::Retry(index));
     }
-    if shared.verbose {
-        eprintln!("{rel}");
+    if matches!(completion, Completion::Done) && mode != MODE_UNCHANGED {
+        shared.events.emit(Event::File(&rel));
     }
     Ok(completion)
 }
@@ -593,7 +689,9 @@ fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Arc<Mutex<Assembly>>> 
     if failed {
         let _ = fs::remove_file(&tmp);
         Stats::add(&shared.stats.errors, 1);
-        eprintln!("dsync: {}: cannot create {}", seg.rel, tmp.display());
+        shared
+            .events
+            .warn(format!("{}: cannot create {}", seg.rel, tmp.display()));
     }
     let a = Arc::new(Mutex::new(Assembly {
         planned,
@@ -618,7 +716,10 @@ async fn receive_segment(
     let asm = assembly_for(&seg, shared)?;
     let in_range = seg.len > 0
         && seg.offset % crate::sender::SEGMENT == 0
-        && seg.offset.checked_add(seg.len).is_some_and(|end| end <= seg.size);
+        && seg
+            .offset
+            .checked_add(seg.len)
+            .is_some_and(|end| end <= seg.size);
     let file = {
         let a = asm.lock().expect("assembly lock");
         if a.failed || !in_range {
@@ -630,11 +731,13 @@ async fn receive_segment(
     let result = match file {
         None => Err(err!("skipped")),
         Some(file) => {
-            let (tx, rx) = mpsc::channel::<Msg>(3);
+            let (tx, rx) = mpsc::channel::<Msg>(2);
             let writer = {
                 let shared = shared.clone();
                 let (offset, len) = (seg.offset, seg.len);
-                tokio::task::spawn_blocking(move || write_segment(rx, &file, offset, len, &shared.stats))
+                tokio::task::spawn_blocking(move || {
+                    write_segment(rx, &file, offset, len, &shared.stats)
+                })
             };
             let mut result = Ok(());
             loop {
@@ -664,7 +767,7 @@ async fn receive_segment(
             if !a.failed {
                 a.failed = true;
                 Stats::add(&shared.stats.errors, 1);
-                eprintln!("dsync: {}: {e}", a.rel);
+                shared.events.warn(format!("{}: {e}", a.rel));
             }
         }
         a.remaining -= 1;
@@ -673,7 +776,11 @@ async fn receive_segment(
     if !finished {
         return Ok(Completion::Partial);
     }
-    shared.assemblies.lock().expect("assemblies lock").remove(&seg.index);
+    shared
+        .assemblies
+        .lock()
+        .expect("assemblies lock")
+        .remove(&seg.index);
     let shared = shared.clone();
     tokio::task::spawn_blocking(move || {
         let mut a = asm.lock().expect("assembly lock");
@@ -698,15 +805,13 @@ async fn receive_segment(
         match finish() {
             Ok(()) => {
                 Stats::add(&shared.stats.files_transferred, 1);
-                if shared.verbose {
-                    eprintln!("{}", a.rel);
-                }
+                shared.events.emit(Event::File(&a.rel));
                 Completion::Done
             }
             Err(e) => {
                 let _ = fs::remove_file(&a.tmp);
                 Stats::add(&shared.stats.errors, 1);
-                eprintln!("dsync: {}: {e}", a.rel);
+                shared.events.warn(format!("{}: {e}", a.rel));
                 Completion::Failed
             }
         }
@@ -1058,12 +1163,19 @@ fn make_symlink(target: &Path, link: &str) -> Result<()> {
 
 #[cfg(not(unix))]
 fn make_symlink(target: &Path, _link: &str) -> Result<()> {
-    bail!("symlinks are not supported on this platform, skipped {}", target.display())
+    bail!(
+        "symlinks are not supported on this platform, skipped {}",
+        target.display()
+    )
 }
 
 /// Refuses to write through a symlinked directory inside the destination,
 /// which a hostile or confused peer could otherwise use to escape it.
-fn ensure_no_symlink_parents(root: &Path, target: &Path, safe: &mut HashSet<PathBuf>) -> Result<()> {
+fn ensure_no_symlink_parents(
+    root: &Path,
+    target: &Path,
+    safe: &mut HashSet<PathBuf>,
+) -> Result<()> {
     let Ok(rel) = target.strip_prefix(root) else {
         return Ok(());
     };
@@ -1087,13 +1199,7 @@ fn ensure_no_symlink_parents(root: &Path, target: &Path, safe: &mut HashSet<Path
     Ok(())
 }
 
-fn delete_extraneous(
-    root: &Path,
-    keep: &HashSet<String>,
-    excludes: &Excludes,
-    verbose: bool,
-) -> Result<u64> {
-    let mut deleted = 0u64;
+fn delete_extraneous(root: &Path, keep: &HashSet<String>, excludes: &Excludes, shared: &Shared) {
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let Ok(read) = fs::read_dir(&dir) else {
@@ -1117,21 +1223,23 @@ fn delete_extraneous(
                 }
                 continue;
             }
-            let result = if is_dir {
+            let result = if shared.opts.dry_run {
+                Ok(())
+            } else if is_dir {
                 fs::remove_dir_all(item.path())
             } else {
                 fs::remove_file(item.path())
             };
             match result {
                 Ok(()) => {
-                    deleted += 1;
-                    if verbose {
-                        eprintln!("deleting {rel}");
-                    }
+                    Stats::add(&shared.stats.files_deleted, 1);
+                    shared.events.emit(Event::Deleted(&rel));
                 }
-                Err(e) => eprintln!("dsync: cannot delete {rel}: {e}"),
+                Err(e) => {
+                    Stats::add(&shared.stats.errors, 1);
+                    shared.events.warn(format!("cannot delete {rel}: {e}"));
+                }
             }
         }
     }
-    Ok(deleted)
 }

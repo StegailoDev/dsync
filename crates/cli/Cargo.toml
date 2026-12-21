@@ -1,0 +1,19 @@
+[package]
+name = "dsync-cli"
+description = "rsync-like command for fast, verified, delta-capable file synchronization over QUIC"
+keywords = ["sync", "rsync", "quic", "delta", "backup"]
+categories = ["command-line-utilities", "filesystem"]
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "dsync"
+path = "src/main.rs"
+
+[dependencies]
+dsync-core.workspace = true

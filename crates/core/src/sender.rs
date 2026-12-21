@@ -2,6 +2,7 @@
 
 use crate::chunk::{self, ChunkHash, Chunker};
 use crate::error::{Context, Result};
+use crate::event::{Event, Events};
 use crate::lanes::Lanes;
 use crate::proto::*;
 use crate::scan::{Excludes, SourceTree, join_safe, scan_source, system_time_ns};
@@ -12,7 +13,7 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
@@ -70,7 +71,7 @@ pub async fn run_sender(
     path: String,
     opts: Arc<Options>,
     stats: Arc<Stats>,
-    verbose: bool,
+    events: Events,
 ) -> Result<SenderOutcome> {
     let excludes = Excludes::new(&opts.excludes);
     let tree = tokio::task::spawn_blocking(move || scan_source(&path, &excludes)).await??;
@@ -83,6 +84,10 @@ pub async fn run_sender(
             Kind::Dir => Stats::add(&stats.dirs, 1),
             Kind::Symlink => {}
         }
+    }
+    Stats::add(&stats.errors, tree.read_errors);
+    for warning in &tree.warnings {
+        events.warn(warning);
     }
     let tree = Arc::new(tree);
     let list_task = tokio::spawn(send_list(cs, tree.clone()));
@@ -134,13 +139,15 @@ pub async fn run_sender(
                     let want = want.clone();
                     let rel = entry.path.clone();
                     let abs = abs.clone();
+                    let events = events.clone();
                     tasks.spawn(async move {
-                        let result = send_file(&lanes, want, part, rel.clone(), abs, opts, stats).await;
+                        let result =
+                            send_file(&lanes, want, part, rel.clone(), abs, opts, stats).await;
                         drop(permit);
-                        if verbose && result.is_ok() && part.offset == 0 {
-                            eprintln!("{rel}");
+                        if matches!(result, Ok(true)) && part.offset == 0 {
+                            events.emit(Event::File(&rel));
                         }
-                        result
+                        result.map(drop)
                     });
                 }
                 while let Some(done) = tasks.try_join_next() {
@@ -149,7 +156,15 @@ pub async fn run_sender(
             }
             T_DONE => break Totals::decode(&mut Dec::new(&buf))?,
             T_ERROR => bail!("receiver error: {}", Dec::new(&buf).str()?),
-            T_WARN => eprintln!("dsync: receiver: {}", Dec::new(&buf).str()?),
+            T_WARN => events.warn(Dec::new(&buf).str()?),
+            T_NOTE => {
+                let mut d = Dec::new(&buf);
+                match d.u8()? {
+                    NOTE_FILE => events.emit(Event::File(d.str()?)),
+                    NOTE_DELETED => events.emit(Event::Deleted(d.str()?)),
+                    _ => {}
+                }
+            }
             other => bail!("unexpected frame {other} from receiver"),
         }
     };
@@ -169,15 +184,13 @@ pub async fn run_sender(
     })
 }
 
-async fn send_list(
-    mut cs: quinn::SendStream,
-    tree: Arc<SourceTree>,
-) -> Result<quinn::SendStream> {
+async fn send_list(mut cs: quinn::SendStream, tree: Arc<SourceTree>) -> Result<quinn::SendStream> {
     let mut begin = Frame::new(T_LIST_BEGIN);
-    begin.u8(u8::from(tree.single_file)).var(tree.entries.len() as u64);
+    begin
+        .u8(u8::from(tree.single_file))
+        .var(tree.entries.len() as u64);
     wire::write(&mut cs, begin.finish()).await?;
     for warning in &tree.warnings {
-        eprintln!("dsync: {warning}");
         let mut f = Frame::new(T_WARN);
         f.str(warning);
         wire::write(&mut cs, f.finish()).await?;
@@ -200,7 +213,9 @@ async fn send_list(
         frame.var(count).raw(&body.finish()[5..]);
         wire::write(&mut cs, frame.finish()).await?;
     }
-    wire::write(&mut cs, Frame::new(T_LIST_END).finish()).await?;
+    let mut end = Frame::new(T_LIST_END);
+    end.u8(u8::from(tree.read_errors > 0));
+    wire::write(&mut cs, end.finish()).await?;
     Ok(cs)
 }
 
@@ -214,6 +229,8 @@ struct Part {
     size: u64,
 }
 
+/// Returns `false` when nothing was sent: the file could not be read (the
+/// receiver is told) or is the same at the receiver.
 async fn send_file(
     lanes: &Lanes,
     want: Arc<Want>,
@@ -222,18 +239,18 @@ async fn send_file(
     abs: PathBuf,
     opts: Arc<Options>,
     stats: Arc<Stats>,
-) -> Result<()> {
+) -> Result<bool> {
     let (conn, _lane) = lanes.pick();
     let mut stream = conn.open_uni().await?;
-    let (tx, mut rx) = mpsc::channel::<Bytes>(3);
+    let (tx, mut rx) = mpsc::channel::<Bytes>(2);
     let producer =
         tokio::task::spawn_blocking(move || produce(&want, part, rel, abs, &opts, &stats, &tx));
     while let Some(frame) = rx.recv().await {
         stream.write_chunk(frame).await?;
     }
-    producer.await??;
+    let sent = producer.await??;
     stream.finish()?;
-    Ok(())
+    Ok(sent)
 }
 
 struct Out<'a> {
@@ -243,10 +260,13 @@ struct Out<'a> {
     zbuf: Vec<u8>,
     /// Blocks left to send uncompressed after an incompressible block.
     skip: u32,
+    /// The `FILE` header is out.
+    started: bool,
 }
 
 impl Out<'_> {
-    fn send(&self, f: Frame) -> Result<()> {
+    fn send(&mut self, f: Frame) -> Result<()> {
+        self.started = true;
         self.tx
             .blocking_send(f.finish())
             .map_err(|_| err!("connection closed"))
@@ -254,9 +274,14 @@ impl Out<'_> {
 
     fn data(&mut self, data: &[u8]) -> Result<()> {
         Stats::add(&self.stats.literal_bytes, data.len() as u64);
-        if let Some(z) = self.zstd.as_mut().filter(|_| self.skip == 0 && data.len() >= 1024) {
+        if let Some(z) = self
+            .zstd
+            .as_mut()
+            .filter(|_| self.skip == 0 && data.len() >= 1024)
+        {
             self.zbuf.clear();
-            self.zbuf.reserve(zstd::zstd_safe::compress_bound(data.len()));
+            self.zbuf
+                .reserve(zstd::zstd_safe::compress_bound(data.len()));
             let n = z.compress_to_buffer(data, &mut self.zbuf)?;
             if n < data.len() - data.len() / 32 {
                 let mut f = Frame::with_capacity(T_DATA_Z, n + 10);
@@ -284,58 +309,90 @@ fn produce(
     opts: &Options,
     stats: &Stats,
     tx: &mpsc::Sender<Bytes>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut out = Out {
         tx,
         stats,
         zstd: if opts.compress_level != 0 {
-            Some(zstd::bulk::Compressor::new(opts.compress_level)?)
+            let mut z = zstd::bulk::Compressor::new(opts.compress_level)?;
+            // Blocks are compressed independently: a window larger than a
+            // block only costs memory.
+            z.set_parameter(zstd::zstd_safe::CParameter::WindowLog(19))?;
+            Some(z)
         } else {
             None
         },
         zbuf: Vec::new(),
         skip: 0,
+        started: false,
     };
     let result = produce_inner(want, part, &rel, &abs, &mut out);
     match result {
-        Ok(()) => {
+        Ok(false) => {
+            Stats::add(&stats.files_unchanged, 1);
+            Ok(false)
+        }
+        Ok(true) => {
             if part.offset == 0 {
                 Stats::add(&stats.files_transferred, 1);
             }
-            Ok(())
+            Ok(true)
         }
         Err(e) if e.message() == "connection closed" => Err(e),
+        // The receiver counts and reports the error.
         Err(e) => {
-            Stats::add(&stats.errors, 1);
-            let msg = format!("{rel}: {e}");
-            eprintln!("dsync: {msg}");
+            if !out.started {
+                out.send(file_header(
+                    want.index, &rel, MODE_FULL, part, part.size, None,
+                ))?;
+            }
             let mut f = Frame::new(T_FAIL);
-            f.str(&msg);
-            out.send(f)
+            f.str(e.message());
+            out.send(f)?;
+            Ok(false)
         }
     }
 }
 
-fn produce_inner(want: &Want, part: Part, rel: &str, abs: &PathBuf, out: &mut Out<'_>) -> Result<()> {
+fn file_header(
+    index: u64,
+    rel: &str,
+    mode: u8,
+    part: Part,
+    size: u64,
+    meta: Option<&std::fs::Metadata>,
+) -> Frame {
+    let time = |t: Option<std::io::Result<std::time::SystemTime>>| {
+        t.and_then(|t| t.ok()).map(system_time_ns).unwrap_or(0)
+    };
+    let mut f = Frame::new(T_FILE);
+    f.var(index)
+        .str(rel)
+        .u8(mode)
+        .var(size)
+        .i64(time(meta.map(|m| m.modified())))
+        .i64(time(meta.map(|m| m.created())))
+        .var(u64::from(meta.map(crate::scan::mode_of).unwrap_or(0)))
+        .var(part.offset)
+        .var(if part.count > 1 { part.len } else { size })
+        .var(part.count);
+    f
+}
+
+/// Returns `false` when the receiver turned out to have the same contents.
+fn produce_inner(
+    want: &Want,
+    part: Part,
+    rel: &str,
+    abs: &Path,
+    out: &mut Out<'_>,
+) -> Result<bool> {
     let mut file = File::open(abs).with_ctx(|| format!("cannot open {}", abs.display()))?;
     let meta = file.metadata()?;
     if part.count > 1 && meta.len() != part.size {
         bail!("file changed while being sent");
     }
-    let header = |mode: u8| {
-        let mut f = Frame::new(T_FILE);
-        f.var(want.index)
-            .str(rel)
-            .u8(mode)
-            .var(meta.len())
-            .i64(meta.modified().map(system_time_ns).unwrap_or(0))
-            .i64(meta.created().map(system_time_ns).unwrap_or(0))
-            .var(u64::from(crate::scan::mode_of(&meta)))
-            .var(part.offset)
-            .var(if part.count > 1 { part.len } else { meta.len() })
-            .var(part.count);
-        f
-    };
+    let header = |mode: u8| file_header(want.index, rel, mode, part, meta.len(), Some(&meta));
     if let Some(expected) = want.check {
         let hash = hash_reader(&mut file)?;
         if hash == expected {
@@ -343,7 +400,8 @@ fn produce_inner(want: &Want, part: Part, rel: &str, abs: &PathBuf, out: &mut Ou
             let mut end = Frame::new(T_END);
             end.raw(&hash);
             Stats::add(&out.stats.matched_bytes, meta.len());
-            return out.send(end);
+            out.send(end)?;
+            return Ok(false);
         }
         file.seek(SeekFrom::Start(0))?;
     }
@@ -374,7 +432,8 @@ fn produce_inner(want: &Want, part: Part, rel: &str, abs: &PathBuf, out: &mut Ou
     }
     let mut end = Frame::new(T_END);
     end.raw(hasher.finalize().as_bytes());
-    out.send(end)
+    out.send(end)?;
+    Ok(true)
 }
 
 pub fn hash_reader(reader: &mut impl std::io::Read) -> Result<[u8; 32]> {

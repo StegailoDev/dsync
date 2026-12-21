@@ -1,4 +1,8 @@
 /target
-*.dsync-tmp
-/bench/data
-/bench/results/*.tmp
+/bench/results/*
+!/bench/results/2026-*.jsonl
+__pycache__/
+/site/node_modules
+/site/.svelte-kit
+/site/build
+/dist

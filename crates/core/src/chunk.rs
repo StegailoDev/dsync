@@ -207,7 +207,11 @@ mod tests {
         let sig2 = signature(&mut &edited[..], 13).unwrap();
         let known: std::collections::HashSet<_> = sig.hashes.iter().collect();
         let reused = sig2.hashes.iter().filter(|h| known.contains(h)).count();
-        assert!(reused + 3 >= sig2.hashes.len(), "reused {reused} of {}", sig2.hashes.len());
+        assert!(
+            reused + 3 >= sig2.hashes.len(),
+            "reused {reused} of {}",
+            sig2.hashes.len()
+        );
     }
 
     #[test]

@@ -102,11 +102,12 @@ pub enum Congestion {
 /// datagrams and no path MTU discovery (the pipe has no MTU and never drops).
 pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    // Windows sized for ~100 ms RTT at several hundred Mbit/s. Memory is only
-    // used for data actually in flight, not reserved up front.
-    t.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
-    t.receive_window(quinn::VarInt::from_u32(32 << 20));
-    t.send_window(32 << 20);
+    // Per connection, sized for ~100 ms RTT at ~600 Mbit/s; a session runs
+    // several connections, so the totals scale with them. Memory is only
+    // used for data actually buffered, not reserved up front.
+    t.stream_receive_window(quinn::VarInt::from_u32(8 << 20));
+    t.receive_window(quinn::VarInt::from_u32(16 << 20));
+    t.send_window(8 << 20);
     t.max_concurrent_uni_streams(quinn::VarInt::from_u32(256));
     t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(4));
     t.keep_alive_interval(Some(Duration::from_secs(5)));
@@ -148,7 +149,14 @@ impl quinn::congestion::ControllerFactory for FixedWindow {
 }
 
 impl quinn::congestion::Controller for FixedWindow {
-    fn on_congestion_event(&mut self, _: std::time::Instant, _: std::time::Instant, _: bool, _: u64) {}
+    fn on_congestion_event(
+        &mut self,
+        _: std::time::Instant,
+        _: std::time::Instant,
+        _: bool,
+        _: u64,
+    ) {
+    }
     fn on_mtu_update(&mut self, _: u16) {}
     fn window(&self) -> u64 {
         self.0
@@ -164,7 +172,11 @@ impl quinn::congestion::Controller for FixedWindow {
     }
 }
 
-pub fn server_config(identity: &Identity, cc: Congestion, tunnel: bool) -> Result<quinn::ServerConfig> {
+pub fn server_config(
+    identity: &Identity,
+    cc: Congestion,
+    tunnel: bool,
+) -> Result<quinn::ServerConfig> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key.clone()));
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -329,10 +341,7 @@ fn force_buffers(socket: &socket2::Socket) {
     }
 }
 
-pub fn endpoint(
-    bind: SocketAddr,
-    server: Option<quinn::ServerConfig>,
-) -> Result<quinn::Endpoint> {
+pub fn endpoint(bind: SocketAddr, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint> {
     let socket = udp_socket(bind).with_ctx(|| format!("cannot bind UDP {bind}"))?;
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -342,16 +351,14 @@ pub fn endpoint(
     )?)
 }
 
-/// Binds a server endpoint on the first free port of `ports` (dual-stack when
-/// possible).
 /// Binds the first free port of `ports` (dual-stack where possible).
-pub fn bind_server(
-    ports: (u16, u16),
-    server: quinn::ServerConfig,
-) -> Result<quinn::Endpoint> {
+pub fn bind_server(ports: (u16, u16), server: quinn::ServerConfig) -> Result<quinn::Endpoint> {
     let mut last = None;
     for port in ports.0..=ports.1 {
-        for ip in [IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::from([0, 0, 0, 0])] {
+        for ip in [
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::from([0, 0, 0, 0]),
+        ] {
             match endpoint(SocketAddr::new(ip, port), Some(server.clone())) {
                 Ok(e) => return Ok(e),
                 Err(e) => last = Some(e),
@@ -391,9 +398,9 @@ pub async fn connect_on(
     let conn = match tokio::time::timeout(timeout, connecting).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(e)) => bail!("QUIC connection to {addr} failed: {e}"),
-        Err(_) => bail!(
-            "QUIC connection to {addr} timed out (is UDP to that port allowed by firewalls?)"
-        ),
+        Err(_) => {
+            bail!("QUIC connection to {addr} timed out (is UDP to that port allowed by firewalls?)")
+        }
     };
     Ok((endpoint, conn, verifier.seen()))
 }
