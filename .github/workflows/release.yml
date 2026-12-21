@@ -1,0 +1,140 @@
+# Pushing a tag vX.Y.Z makes a release, see RELEASING.md. Started by hand, it
+# only builds the archives.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag, version and changelog agree
+        if: github.ref_type == 'tag'
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          ci/release-notes.sh "$version" >/dev/null
+          for package in dsync-core dsync-cli; do
+            cargo metadata --locked --no-deps --format-version 1 |
+              jq -e --arg n "$package" --arg v "$version" \
+                '.packages[] | select(.name == $n) | .version == $v' ||
+              { echo "::error::$package does not have version $version"; exit 1; }
+          done
+
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          # Static, so they run on any distribution.
+          - { kind: cli, target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { kind: cli, target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { kind: cli, target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { kind: cli, target: x86_64-apple-darwin, os: macos-latest }
+          - { kind: cli, target: aarch64-apple-darwin, os: macos-latest }
+          # An older distribution, for an older glibc.
+          - { kind: c, target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { kind: c, target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { kind: c, target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { kind: c, target: x86_64-apple-darwin, os: macos-latest }
+          - { kind: c, target: aarch64-apple-darwin, os: macos-latest }
+    name: ${{ matrix.kind }} ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - name: Build
+        shell: bash
+        run: ci/package.sh ${{ matrix.kind }} ${{ matrix.target }}
+      - name: Try the command
+        if: matrix.kind == 'cli' && matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          dist/dsync-*/dsync --version
+          dist/dsync-*/dsync docs/ copy
+          diff -r docs copy
+      - name: Try the C library
+        if: matrix.kind == 'c' && runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
+        run: ci/test-c.sh dist/libdsync-*/
+      - name: Try the C library
+        if: matrix.kind == 'c' && runner.os == 'Windows'
+        shell: cmd
+        run: for /d %%d in (dist\libdsync-*) do ci\test-c.bat %%d
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ci/release-notes.sh "${GITHUB_REF_NAME#v}" >notes.md
+          cd dist
+          sha256sum * >SHA256SUMS
+          case $GITHUB_REF_NAME in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$GITHUB_REF_NAME" * --verify-tag $pre \
+            --title "dsync ${GITHUB_REF_NAME#v}" --notes-file ../notes.md
+
+  crates:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish to crates.io
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::warning::CARGO_REGISTRY_TOKEN is not set, the crates were not published"
+            exit 0
+          fi
+          version=${GITHUB_REF_NAME#v}
+          # In dependency order. Published ones are skipped, so that this job
+          # can be run again after a failure.
+          for package in dsync-core dsync-cli; do
+            if curl -sf "https://index.crates.io/ds/yn/$package" | grep -q "\"vers\":\"$version\""; then
+              echo "$package $version is already published"
+            else
+              cargo publish --locked -p "$package"
+            fi
+          done
