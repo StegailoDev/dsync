@@ -57,6 +57,8 @@
 		font-size: clamp(12px, 3.3vw, 14.5px);
 		padding-right: 0;
 		white-space: pre-wrap;
+	}
+	pre code {
 		overflow-wrap: anywhere;
 	}
 	.command button {
