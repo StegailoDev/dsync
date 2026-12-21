@@ -1,0 +1,36 @@
+[package]
+name = "dsync"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Fast, verified, delta-capable file synchronization over QUIC with an rsync-like CLI"
+keywords = ["sync", "rsync", "quic", "delta", "transfer"]
+categories = ["command-line-utilities", "filesystem", "network-programming"]
+readme = "README.md"
+
+[lib]
+name = "dsync"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dsync"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1"
+bytes = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+socket2 = "0.5"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync"] }
+zstd = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

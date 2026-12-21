@@ -1,0 +1,291 @@
+//! Protocol messages.
+//!
+//! Session layout (one QUIC connection):
+//! * control stream (bidirectional, opened by the client):
+//!   - client -> server: `HELLO`; server -> client: `HELLO_OK` or `ERROR`;
+//!   - sender -> receiver: `LIST_BEGIN`, `ENTRIES`*, `WARN`*, `LIST_END`, `BYE`;
+//!   - receiver -> sender: `WANT`*, `DONE`.
+//! * one unidirectional stream per transferred file, opened by the sender:
+//!   `FILE`, then `DATA` / `DATA_Z` / `COPY` frames, then `END` or `FAIL`.
+
+use crate::error::Result;
+use crate::wire::{Dec, Frame};
+use crate::{bail, err};
+
+pub const VERSION: u64 = 1;
+pub const MAGIC: &[u8; 4] = b"DSYN";
+pub const ALPN: &[u8] = b"dsync/1";
+
+pub const T_HELLO: u8 = 1;
+pub const T_HELLO_OK: u8 = 2;
+pub const T_ERROR: u8 = 3;
+pub const T_LIST_BEGIN: u8 = 4;
+pub const T_ENTRIES: u8 = 5;
+pub const T_LIST_END: u8 = 6;
+pub const T_WANT: u8 = 7;
+pub const T_DONE: u8 = 8;
+pub const T_BYE: u8 = 9;
+pub const T_WARN: u8 = 10;
+
+pub const T_FILE: u8 = 20;
+pub const T_DATA: u8 = 21;
+pub const T_DATA_Z: u8 = 22;
+pub const T_COPY: u8 = 23;
+pub const T_END: u8 = 24;
+pub const T_FAIL: u8 = 25;
+
+/// Transfer mode announced in `FILE`.
+pub const MODE_FULL: u8 = 0;
+pub const MODE_DELTA: u8 = 1;
+pub const MODE_UNCHANGED: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File = 0,
+    Dir = 1,
+    Symlink = 2,
+}
+
+impl Kind {
+    fn from_u8(v: u8) -> Result<Self> {
+        Ok(match v {
+            0 => Kind::File,
+            1 => Kind::Dir,
+            2 => Kind::Symlink,
+            _ => bail!("unknown entry kind {v}"),
+        })
+    }
+}
+
+/// One item of the source tree. `path` is relative, `/`-separated.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub kind: Kind,
+    pub path: String,
+    pub size: u64,
+    /// Modification time, nanoseconds since the Unix epoch.
+    pub mtime: i64,
+    /// Creation time in nanoseconds, 0 when unknown.
+    pub btime: i64,
+    pub mode: u32,
+    pub link: String,
+}
+
+impl Entry {
+    pub fn encode(&self, f: &mut Frame) {
+        f.u8(self.kind as u8)
+            .str(&self.path)
+            .var(self.size)
+            .i64(self.mtime)
+            .i64(self.btime)
+            .var(u64::from(self.mode));
+        if self.kind == Kind::Symlink {
+            f.str(&self.link);
+        }
+    }
+
+    pub fn decode(d: &mut Dec<'_>) -> Result<Self> {
+        let kind = Kind::from_u8(d.u8()?)?;
+        let path = d.str()?.to_string();
+        let size = d.var()?;
+        let mtime = d.i64()?;
+        let btime = d.i64()?;
+        let mode = d.var()? as u32;
+        let link = if kind == Kind::Symlink {
+            d.str()?.to_string()
+        } else {
+            String::new()
+        };
+        Ok(Self {
+            kind,
+            path,
+            size,
+            mtime,
+            btime,
+            mode,
+            link,
+        })
+    }
+}
+
+/// Role the server plays in the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Sender = 0,
+    Receiver = 1,
+}
+
+/// Behavior switches shared by both peers.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// zstd level; 0 disables compression.
+    pub compress_level: i32,
+    pub checksum: bool,
+    pub delete: bool,
+    pub whole_file: bool,
+    pub dry_run: bool,
+    pub fsync: bool,
+    pub preserve_perms: bool,
+    /// Files transferred concurrently.
+    pub jobs: usize,
+    pub excludes: Vec<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            compress_level: 3,
+            checksum: false,
+            delete: false,
+            whole_file: false,
+            dry_run: false,
+            fsync: false,
+            preserve_perms: true,
+            jobs: 4,
+            excludes: Vec::new(),
+        }
+    }
+}
+
+impl Options {
+    pub fn encode(&self, f: &mut Frame) {
+        let flags = u64::from(self.checksum)
+            | u64::from(self.delete) << 1
+            | u64::from(self.whole_file) << 2
+            | u64::from(self.dry_run) << 3
+            | u64::from(self.fsync) << 4
+            | u64::from(self.preserve_perms) << 5;
+        f.var(flags)
+            .i64(i64::from(self.compress_level))
+            .var(self.jobs as u64)
+            .var(self.excludes.len() as u64);
+        for pattern in &self.excludes {
+            f.str(pattern);
+        }
+    }
+
+    pub fn decode(d: &mut Dec<'_>) -> Result<Self> {
+        let flags = d.var()?;
+        let compress_level = i32::try_from(d.i64()?).map_err(|_| err!("bad compress level"))?;
+        let jobs = d.usize()?.clamp(1, 64);
+        let n = d.usize()?;
+        if n > 10_000 {
+            bail!("too many exclude patterns");
+        }
+        let mut excludes = Vec::with_capacity(n);
+        for _ in 0..n {
+            excludes.push(d.str()?.to_string());
+        }
+        Ok(Self {
+            compress_level,
+            checksum: flags & 1 != 0,
+            delete: flags & 2 != 0,
+            whole_file: flags & 4 != 0,
+            dry_run: flags & 8 != 0,
+            fsync: flags & 16 != 0,
+            preserve_perms: flags & 32 != 0,
+            jobs,
+            excludes,
+        })
+    }
+}
+
+pub struct Hello {
+    pub token: Vec<u8>,
+    pub server_role: Role,
+    pub path: String,
+    pub options: Options,
+}
+
+impl Hello {
+    pub fn encode(&self) -> Frame {
+        let mut f = Frame::new(T_HELLO);
+        f.raw(MAGIC)
+            .var(VERSION)
+            .bytes(&self.token)
+            .u8(self.server_role as u8)
+            .str(&self.path);
+        self.options.encode(&mut f);
+        f
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        let mut d = Dec::new(payload);
+        if d.raw(4)? != MAGIC {
+            bail!("not a dsync peer");
+        }
+        let version = d.var()?;
+        if version != VERSION {
+            bail!("protocol version mismatch: peer {version}, local {VERSION}");
+        }
+        let token = d.bytes()?.to_vec();
+        let server_role = match d.u8()? {
+            0 => Role::Sender,
+            1 => Role::Receiver,
+            v => bail!("unknown role {v}"),
+        };
+        let path = d.str()?.to_string();
+        let options = Options::decode(&mut d)?;
+        Ok(Self {
+            token,
+            server_role,
+            path,
+            options,
+        })
+    }
+}
+
+/// Per-session counters exchanged at the end (`DONE` / `BYE`).
+#[derive(Clone, Debug, Default)]
+pub struct Totals {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    pub files_transferred: u64,
+    pub files_unchanged: u64,
+    pub files_deleted: u64,
+    pub literal_bytes: u64,
+    pub matched_bytes: u64,
+    pub payload_bytes: u64,
+    pub errors: u64,
+}
+
+impl Totals {
+    pub fn encode(&self, f: &mut Frame) {
+        for v in [
+            self.files,
+            self.dirs,
+            self.bytes,
+            self.files_transferred,
+            self.files_unchanged,
+            self.files_deleted,
+            self.literal_bytes,
+            self.matched_bytes,
+            self.payload_bytes,
+            self.errors,
+        ] {
+            f.var(v);
+        }
+    }
+
+    pub fn decode(d: &mut Dec<'_>) -> Result<Self> {
+        Ok(Self {
+            files: d.var()?,
+            dirs: d.var()?,
+            bytes: d.var()?,
+            files_transferred: d.var()?,
+            files_unchanged: d.var()?,
+            files_deleted: d.var()?,
+            literal_bytes: d.var()?,
+            matched_bytes: d.var()?,
+            payload_bytes: d.var()?,
+            errors: d.var()?,
+        })
+    }
+}
+
+pub fn error_frame(msg: &str) -> Frame {
+    let mut f = Frame::new(T_ERROR);
+    f.str(msg);
+    f
+}
