@@ -42,18 +42,12 @@ jobs:
           - { kind: cli, target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
           - { kind: cli, target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { kind: cli, target: x86_64-pc-windows-msvc, os: windows-latest }
-          - { kind: cli, target: x86_64-apple-darwin, os: macos-latest }
-          - { kind: cli, target: aarch64-apple-darwin, os: macos-latest }
           # An older distribution, for an older glibc.
           - { kind: c, target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
           - { kind: c, target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
           - { kind: c, target: x86_64-pc-windows-msvc, os: windows-latest }
-          - { kind: c, target: x86_64-apple-darwin, os: macos-latest }
-          - { kind: c, target: aarch64-apple-darwin, os: macos-latest }
     name: ${{ matrix.kind }} ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -71,14 +65,14 @@ jobs:
         shell: bash
         run: ci/package.sh ${{ matrix.kind }} ${{ matrix.target }}
       - name: Try the command
-        if: matrix.kind == 'cli' && matrix.target != 'x86_64-apple-darwin'
+        if: matrix.kind == 'cli'
         shell: bash
         run: |
           dist/dsync-*/dsync --version
           dist/dsync-*/dsync docs/ copy
           diff -r docs copy
       - name: Try the C library
-        if: matrix.kind == 'c' && runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
+        if: matrix.kind == 'c' && runner.os != 'Windows'
         run: ci/test-c.sh dist/libdsync-*/
       - name: Try the C library
         if: matrix.kind == 'c' && runner.os == 'Windows'

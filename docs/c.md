@@ -42,7 +42,7 @@ shows events and progress.
 | platform | shared | static |
 |---|---|---|
 | Linux | `cc app.c -ldsync_c` | `cc app.c libdsync_c.a -lpthread -ldl -lm` |
-| macOS | `cc app.c -ldsync_c` | `cc app.c libdsync_c.a` |
+| macOS (build it yourself) | `cc app.c -ldsync_c` | `cc app.c libdsync_c.a` |
 | Windows (MSVC) | `cl app.c dsync_c.lib` | `cl /MT app.c dsync_c_static.lib ws2_32.lib ntdll.lib bcrypt.lib advapi32.lib userenv.lib` |
 
 ## Other languages

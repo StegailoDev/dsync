@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/StegailoDev/dsync"
-homepage = "https://stegailodev.github.io/dsync/"
+homepage = "https://dsync.stegailo.com/"
 
 [workspace.dependencies]
 dsync-core = { path = "crates/core", version = "0.1.0" }

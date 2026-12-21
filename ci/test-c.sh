@@ -11,13 +11,8 @@ echo one >"$work/src/a"
 echo two >"$work/src/sub/b"
 
 flags="-std=c99 -pedantic -Wall -Wextra -Werror -I$pkg/include"
-if [ "$(uname)" = Darwin ]; then
-    static_libs=""
-else
-    static_libs="-lpthread -ldl -lm"
-fi
 cc $flags "$pkg/sync.c" -o "$work/shared" -L"$pkg/lib" -ldsync_c -Wl,-rpath,"$pkg/lib"
-cc $flags "$pkg/sync.c" -o "$work/static" "$pkg/lib/libdsync_c.a" $static_libs
+cc $flags "$pkg/sync.c" -o "$work/static" "$pkg/lib/libdsync_c.a" -lpthread -ldl -lm
 echo '#include "dsync.h"' >"$work/cxx.cpp"
 c++ -fsyntax-only -Wall -Werror -I"$pkg/include" "$work/cxx.cpp"
 

@@ -55,7 +55,6 @@ else
         cp "$lib/dsync_c.dll.lib" "$dir/lib/dsync_c.lib"
         cp "$lib/dsync_c.lib" "$dir/lib/dsync_c_static.lib"
         ;;
-    *-apple-*) cp "$lib/libdsync_c.dylib" "$lib/libdsync_c.a" "$dir/lib/" ;;
     *) cp "$lib/libdsync_c.so" "$lib/libdsync_c.a" "$dir/lib/" ;;
     esac
 fi

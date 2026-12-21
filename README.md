@@ -32,12 +32,12 @@ memory than rsync: see [all results](docs/benchmarks.md), including downloads.
 * **Verified.** Every file is checked with BLAKE3 before it replaces the old
   one, in a single step.
 * **Small changes stay small,** even when they shift the rest of a file.
-* **Native on Windows, Linux and macOS,** as one binary of about 3 MB.
+* **Native on Windows and Linux,** as one binary of about 3 MB.
 * **Embeddable**, as a [Rust crate](docs/rust.md) or a [C library](docs/c.md).
 
 ## Install
 
-Download a binary from the [releases page](https://github.com/StegailoDev/dsync/releases),
+Download a binary for Linux or Windows from the [releases page](https://github.com/StegailoDev/dsync/releases),
 or:
 
 ```sh
@@ -55,7 +55,7 @@ Install it on the remote machine as well.
 * [How it works](docs/how-it-works.md)
 * [Benchmarks](docs/benchmarks.md)
 
-The same pages are on the [website](https://stegailodev.github.io/dsync/).
+The same pages are on the [website](https://dsync.stegailo.com/).
 
 dsync copies one way, and does not preserve owners, ACLs, extended attributes
 or hard links. It is young: until 1.0, use the same version on both ends.

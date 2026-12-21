@@ -30,4 +30,10 @@ with a release, publish a new patch version.
 * **Secret `CARGO_REGISTRY_TOKEN`** (Settings → Secrets and variables →
   Actions): a crates.io API token allowed to publish new crates and updates.
   Without it the release is made but the crates are not published.
-* **Website**: Settings → Pages → Source: *GitHub Actions*.
+* **Secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`**: the account
+  that holds `stegailo.com`, and a token with the permission *Account →
+  Cloudflare Pages → Edit*. The *Website* workflow creates the Pages project
+  `dsync` and deploys to it on every change of the site or the documentation.
+  Without them it only builds.
+* **Domain**: after the first deployment, in the Cloudflare dashboard, Pages →
+  `dsync` → Custom domains → add `dsync.stegailo.com`.

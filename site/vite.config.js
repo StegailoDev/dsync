@@ -5,9 +5,7 @@ import { defineConfig } from 'vite';
 export default defineConfig({
 	plugins: [
 		sveltekit({
-			adapter: adapter({ fallback: '404.html' }),
-			// GitHub Pages serves the site below /<repository>.
-			paths: { base: process.env.BASE_PATH ?? '' }
+			adapter: adapter({ fallback: '404.html' })
 		})
 	],
 	// docs/ and bench/results/ live outside the site.

@@ -2,7 +2,7 @@
 
 ## Install
 
-Download an archive for your system from the
+Download an archive for Linux or Windows from the
 [releases page](https://github.com/StegailoDev/dsync/releases) and put `dsync` in
 your `PATH`, or build it with Rust 1.85 or newer and a C compiler:
 
