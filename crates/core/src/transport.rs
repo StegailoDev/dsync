@@ -356,8 +356,13 @@ pub fn endpoint(bind: SocketAddr, server: Option<quinn::ServerConfig>) -> Result
     )?)
 }
 
-/// Binds the first free port of `ports` (dual-stack where possible).
-pub fn bind_server(ports: (u16, u16), server: quinn::ServerConfig) -> Result<quinn::Endpoint> {
+/// Binds a free port of `ports` (dual-stack where possible), if possible one
+/// that is also free for TCP.
+pub fn bind_server(
+    ports: (u16, u16),
+    server: quinn::ServerConfig,
+) -> Result<(quinn::Endpoint, Option<TcpListener>)> {
+    let mut udp_only = None;
     let mut last = None;
     for port in ports.0..=ports.1 {
         for ip in [
@@ -365,16 +370,25 @@ pub fn bind_server(ports: (u16, u16), server: quinn::ServerConfig) -> Result<qui
             IpAddr::from([0, 0, 0, 0]),
         ] {
             match endpoint(SocketAddr::new(ip, port), Some(server.clone())) {
-                Ok(e) => return Ok(e),
+                Ok(e) => {
+                    if let Ok(tcp) = tcp_listener(e.local_addr()?.port()) {
+                        return Ok((e, Some(tcp)));
+                    }
+                    udp_only.get_or_insert(e);
+                    break;
+                }
                 Err(e) => last = Some(e),
             }
         }
     }
-    Err(last.unwrap_or_else(|| err!("empty port range")))
+    match (udp_only, last) {
+        (Some(e), _) => Ok((e, None)),
+        (None, e) => Err(e.unwrap_or_else(|| err!("empty port range"))),
+    }
 }
 
 /// Listens for TCP connections, dual-stack where possible.
-pub fn tcp_listener(port: u16) -> Result<TcpListener> {
+fn tcp_listener(port: u16) -> Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let bind = |ip: IpAddr| -> std::io::Result<TcpListener> {
         let addr = SocketAddr::new(ip, port);

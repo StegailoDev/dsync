@@ -5,6 +5,7 @@
 
 use crate::bail;
 use crate::error::Result;
+use crate::proto::{MOVED, T_MOVED};
 use bytes::Bytes;
 
 pub const MAX_FRAME: usize = 32 * 1024 * 1024;
@@ -168,7 +169,7 @@ pub async fn read_frame(r: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Result<
         Ok(()) => {}
         Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
         Err(quinn::ReadExactError::FinishedEarly(_)) => bail!("stream ended inside a frame"),
-        Err(quinn::ReadExactError::ReadError(e)) => return Err(e.into()),
+        Err(quinn::ReadExactError::ReadError(e)) => return moved(e, buf),
     }
     let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
     if len == 0 || len > MAX_FRAME {
@@ -179,7 +180,17 @@ pub async fn read_frame(r: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Result<
     match r.read_exact(buf).await {
         Ok(()) => Ok(Some(header[4])),
         Err(quinn::ReadExactError::FinishedEarly(_)) => bail!("stream ended inside a frame"),
-        Err(quinn::ReadExactError::ReadError(e)) => Err(e.into()),
+        Err(quinn::ReadExactError::ReadError(e)) => moved(e, buf),
+    }
+}
+
+fn moved(e: quinn::ReadError, buf: &mut Vec<u8>) -> Result<Option<u8>> {
+    match e {
+        quinn::ReadError::Reset(code) if code == quinn::VarInt::from_u32(MOVED) => {
+            buf.clear();
+            Ok(Some(T_MOVED))
+        }
+        e => Err(e.into()),
     }
 }
 

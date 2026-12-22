@@ -12,10 +12,10 @@
 //! both at once: on a shared link, the UDP flows would leave little to TCP.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 pub type SessionId = [u8; 16];
 
@@ -23,6 +23,8 @@ pub type SessionId = [u8; 16];
 /// speed is then measured.
 const WARM_UP: Duration = Duration::from_secs(4);
 const TRIAL: Duration = Duration::from_secs(2);
+/// How long streams may take to finish on lanes that are no longer used.
+const FINISH: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 3000 });
 
 const TICK: Duration = Duration::from_millis(100);
 
@@ -46,7 +48,14 @@ impl Speed {
 struct Lane {
     conn: quinn::Connection,
     tunnel: bool,
-    active: AtomicUsize,
+    streams: Mutex<Streams>,
+}
+
+#[derive(Default)]
+struct Streams {
+    active: usize,
+    /// How many of them had their slot given to other lanes.
+    replaced: usize,
 }
 
 #[derive(Default)]
@@ -59,14 +68,38 @@ struct Inner {
 
 pub struct Lanes {
     inner: Mutex<Inner>,
+    /// Limits the number of streams at a time. Empty until permits are added.
+    pub slots: Arc<Semaphore>,
+    /// The kind of lanes (`Inner::tunnels`) that streams have to move to.
+    move_to: watch::Sender<Option<bool>>,
 }
 
 /// Counts a stream as active on its lane until dropped.
-pub struct LaneGuard(Arc<Lane>);
+pub struct LaneGuard {
+    lane: Arc<Lane>,
+    slot: Option<OwnedSemaphorePermit>,
+}
+
+impl LaneGuard {
+    pub fn conn(&self) -> &quinn::Connection {
+        &self.lane.conn
+    }
+
+    pub fn tunnel(&self) -> bool {
+        self.lane.tunnel
+    }
+}
 
 impl Drop for LaneGuard {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Relaxed);
+        let mut streams = self.lane.streams.lock().expect("streams lock");
+        streams.active -= 1;
+        if streams.replaced > 0 {
+            streams.replaced -= 1;
+            if let Some(slot) = self.slot.take() {
+                slot.forget();
+            }
+        }
     }
 }
 
@@ -74,6 +107,8 @@ impl Lanes {
     pub fn new(primary: quinn::Connection) -> Arc<Self> {
         let lanes = Arc::new(Self {
             inner: Mutex::new(Inner::default()),
+            slots: Arc::new(Semaphore::new(0)),
+            move_to: watch::Sender::new(None),
         });
         lanes.add(primary);
         lanes
@@ -85,12 +120,12 @@ impl Lanes {
         inner.lanes.push(Arc::new(Lane {
             tunnel: crate::relay::is_pipe(&conn),
             conn,
-            active: AtomicUsize::new(0),
+            streams: Mutex::default(),
         }));
     }
 
-    /// The open lane with the fewest active streams.
-    pub fn pick(&self) -> (quinn::Connection, LaneGuard) {
+    /// The open lane with the fewest active streams, for one more.
+    pub fn pick(&self, slot: OwnedSemaphorePermit) -> LaneGuard {
         let inner = self.inner.lock().expect("lanes lock");
         let lane = inner
             .lanes
@@ -99,16 +134,33 @@ impl Lanes {
             // Any other open lane is still better than none.
             .min_by_key(|l| {
                 let avoid = inner.tunnels.is_some_and(|t| t != l.tunnel);
-                (avoid, l.active.load(Relaxed))
+                (avoid, l.streams.lock().expect("streams lock").active)
             })
             .unwrap_or(&inner.lanes[0])
             .clone();
-        lane.active.fetch_add(1, Relaxed);
-        (lane.conn.clone(), LaneGuard(lane))
+        lane.streams.lock().expect("streams lock").active += 1;
+        LaneGuard {
+            lane,
+            slot: Some(slot),
+        }
+    }
+
+    /// Returns when streams have to leave this kind of lane.
+    pub async fn left(&self, tunnel: bool) {
+        let mut move_to = self.move_to.subscribe();
+        let _ = move_to.wait_for(|to| *to == Some(!tunnel)).await;
+        let there = {
+            let inner = self.inner.lock().expect("lanes lock");
+            let mut lanes = inner.lanes.iter();
+            lanes.any(|l| l.tunnel != tunnel && l.conn.close_reason().is_none())
+        };
+        if !there {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Bytes sent so far through tunnels or through the other lanes.
-    fn sent(&self, tunnels: bool) -> u64 {
+    pub fn sent(&self, tunnels: bool) -> u64 {
         let inner = self.inner.lock().expect("lanes lock");
         let lanes = inner.lanes.iter().filter(|l| l.tunnel == tunnels);
         lanes.map(|l| l.conn.stats().udp_tx.bytes).sum()
@@ -119,8 +171,22 @@ impl Lanes {
         inner.lanes.iter().filter(|l| l.tunnel).count()
     }
 
-    fn use_tunnels(&self, tunnels: bool) {
-        self.inner.lock().expect("lanes lock").tunnels = Some(tunnels);
+    /// Starts new streams only on tunnels, or only on the other lanes. Those
+    /// that are active elsewhere no longer count against the limit, and have to
+    /// move if they do not finish soon.
+    pub async fn change_to(&self, tunnels: bool) {
+        self.move_to.send_replace(None);
+        {
+            let mut inner = self.inner.lock().expect("lanes lock");
+            inner.tunnels = Some(tunnels);
+            for lane in inner.lanes.iter().filter(|l| l.tunnel != tunnels) {
+                let mut streams = lane.streams.lock().expect("streams lock");
+                self.slots.add_permits(streams.active - streams.replaced);
+                streams.replaced = streams.active;
+            }
+        }
+        tokio::time::sleep(FINISH).await;
+        self.move_to.send_replace(Some(tunnels));
     }
 
     /// On a session over UDP: waits for tunnels, tries them, and decides which
@@ -129,7 +195,7 @@ impl Lanes {
         if self.tunnels() > 0 {
             return;
         }
-        self.use_tunnels(false);
+        self.inner.lock().expect("lanes lock").tunnels = Some(false);
         let mut over_udp = Speed::default();
         // Tunnels open at about the same time, so wait for all of them.
         let (mut tunnels, mut ticks) = (0, 0);
@@ -141,15 +207,17 @@ impl Lanes {
                 (tunnels, ticks) = (self.tunnels(), 0);
             }
         }
-        self.use_tunnels(true);
-        tokio::time::sleep(WARM_UP).await;
+        self.change_to(true).await;
+        tokio::time::sleep(WARM_UP - FINISH).await;
         let mut over_tunnels = Speed::default();
         let end = Instant::now() + TRIAL;
         while Instant::now() < end {
             over_tunnels.sample(self.sent(true));
             tokio::time::sleep(TICK).await;
         }
-        self.use_tunnels(over_tunnels.best > over_udp.best);
+        if over_tunnels.best <= over_udp.best {
+            self.change_to(false).await;
+        }
     }
 
     /// Every lane, present and future.
@@ -175,6 +243,16 @@ impl Lanes {
         // No more lanes will be accepted or watched.
         self.inner.lock().expect("lanes lock").watchers.clear();
     }
+}
+
+/// The result of whichever ends first.
+pub async fn first<T>(a: impl Future<Output = T>, b: impl Future<Output = T>) -> T {
+    let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
+    std::future::poll_fn(|cx| match a.as_mut().poll(cx) {
+        Poll::Ready(v) => Poll::Ready(v),
+        Poll::Pending => b.as_mut().poll(cx),
+    })
+    .await
 }
 
 fn registry() -> &'static Mutex<HashMap<SessionId, Weak<Lanes>>> {

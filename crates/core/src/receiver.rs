@@ -93,7 +93,8 @@ struct Shared {
     stats: Arc<Stats>,
     plans: Mutex<HashMap<u64, Planned>>,
     /// Files arriving in several segments, by list index.
-    assemblies: Mutex<HashMap<u64, Arc<Mutex<Assembly>>>>,
+    /// `None` when complete.
+    assemblies: Mutex<HashMap<u64, Option<Arc<Mutex<Assembly>>>>>,
     large: Arc<Semaphore>,
     events: Events,
 }
@@ -104,6 +105,9 @@ struct Assembly {
     rel: String,
     /// `None` once finished, or if it could not be created.
     tmp: Option<Temp>,
+    /// Which segments are complete. Locked while one is written to: the same
+    /// segment may arrive again on another connection.
+    done: Arc<[Mutex<bool>]>,
     remaining: u64,
     failed: bool,
     mtime: i64,
@@ -666,9 +670,11 @@ enum Msg {
 
 async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Result<Completion> {
     let mut buf = Vec::new();
-    let Some(T_FILE) = read_frame(&mut stream, &mut buf).await? else {
-        bail!("data stream without a file header");
-    };
+    match read_frame(&mut stream, &mut buf).await? {
+        Some(T_FILE) => {}
+        Some(T_MOVED) => return Ok(Completion::Partial),
+        _ => bail!("data stream without a file header"),
+    }
     let mut d = Dec::new(&buf);
     let index = d.var()?;
     let rel = d.str()?.to_string();
@@ -762,7 +768,8 @@ struct Segment {
 
 /// Finds or starts the assembly a segment belongs to. Every segment of a
 /// file gets the same assembly, so exactly one of them completes the file.
-fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Arc<Mutex<Assembly>>> {
+/// Returns `None` if that has happened.
+fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Option<Arc<Mutex<Assembly>>>> {
     let mut plans = shared.plans.lock().expect("plans lock");
     let mut assemblies = shared.assemblies.lock().expect("assemblies lock");
     if let Some(a) = assemblies.get(&seg.index) {
@@ -796,13 +803,16 @@ fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Arc<Mutex<Assembly>>> 
         rel: seg.rel.clone(),
         failed: tmp.is_none(),
         tmp,
+        done: (0..if valid { seg.count } else { 0 })
+            .map(|_| Mutex::new(false))
+            .collect(),
         remaining: seg.count,
         mtime: seg.mtime,
         btime: seg.btime,
         perm: seg.perm,
     }));
-    assemblies.insert(seg.index, a.clone());
-    Ok(a)
+    assemblies.insert(seg.index, Some(a.clone()));
+    Ok(Some(a))
 }
 
 async fn receive_segment(
@@ -810,7 +820,12 @@ async fn receive_segment(
     seg: Segment,
     shared: &Arc<Shared>,
 ) -> Result<Completion> {
-    let asm = assembly_for(&seg, shared)?;
+    let Some(asm) = assembly_for(&seg, shared)? else {
+        let _ = stream.stop(MOVED.into());
+        return Ok(Completion::Partial);
+    };
+    let done = asm.lock().expect("assembly lock").done.clone();
+    let segment = (seg.offset / crate::sender::SEGMENT) as usize;
     let in_range = seg.len > 0
         && seg.offset % crate::sender::SEGMENT == 0
         && seg
@@ -827,21 +842,25 @@ async fn receive_segment(
     };
     let result = match file {
         None => Err(err!("skipped")),
+        Some(_) if *done[segment].lock().expect("segment lock") => {
+            let _ = stream.stop(MOVED.into());
+            return Ok(Completion::Partial);
+        }
         Some(file) => {
             let (tx, rx) = mpsc::channel::<Msg>(2);
             let writer = {
                 let shared = shared.clone();
                 let (offset, len) = (seg.offset, seg.len);
                 tokio::task::spawn_blocking(move || {
-                    write_segment(rx, &file, offset, len, &shared.stats)
+                    write_segment(rx, &file, offset, len, &done[segment], &shared.stats)
                 })
             };
-            let mut result = Ok(());
+            let mut result = Ok(true);
             loop {
                 let mut frame = Vec::new();
                 match read_frame(&mut stream, &mut frame).await {
                     Ok(Some(ty)) => {
-                        let last = ty == T_END || ty == T_FAIL;
+                        let last = matches!(ty, T_END | T_FAIL | T_MOVED);
                         if tx.send(Msg::Frame(ty, frame)).await.is_err() || last {
                             break;
                         }
@@ -858,6 +877,10 @@ async fn receive_segment(
             result.and(written)
         }
     };
+    if let Ok(false) = result {
+        let _ = stream.stop(MOVED.into());
+        return Ok(Completion::Partial);
+    }
     let finished = {
         let mut a = asm.lock().expect("assembly lock");
         if let Err(e) = &result {
@@ -877,7 +900,7 @@ async fn receive_segment(
         .assemblies
         .lock()
         .expect("assemblies lock")
-        .remove(&seg.index);
+        .insert(seg.index, None);
     let shared = shared.clone();
     tokio::task::spawn_blocking(move || {
         let mut a = asm.lock().expect("assembly lock");
@@ -902,18 +925,26 @@ async fn receive_segment(
     .map_err(Into::into)
 }
 
-/// Writes one segment at its offset and checks its length and hash.
+/// Writes one segment at its offset and checks its length and hash. Returns
+/// `false` if it arrives, or has arrived, on another connection.
 fn write_segment(
     mut rx: mpsc::Receiver<Msg>,
     file: &File,
     offset: u64,
     len: u64,
+    done: &Mutex<bool>,
     stats: &Stats,
-) -> Result<()> {
+) -> Result<bool> {
     let mut hasher = blake3::Hasher::new();
     let mut inflater = Inflater::default();
-    let mut pos = 0u64;
+    let (mut pos, mut payload_bytes) = (0u64, 0u64);
     while let Some(Msg::Frame(ty, payload)) = rx.blocking_recv() {
+        let mut done = done.lock().expect("segment lock");
+        if ty == T_MOVED || *done {
+            stats.literal_bytes.fetch_sub(pos, Relaxed);
+            stats.payload_bytes.fetch_sub(payload_bytes, Relaxed);
+            return Ok(false);
+        }
         match ty {
             T_DATA | T_DATA_Z => {
                 let (data, wire_len) = inflater.data(ty, &payload)?;
@@ -923,6 +954,7 @@ fn write_segment(
                 write_at(file, data, offset + pos)?;
                 hasher.update(data);
                 pos += data.len() as u64;
+                payload_bytes += wire_len as u64;
                 Stats::add(&stats.literal_bytes, data.len() as u64);
                 Stats::add(&stats.payload_bytes, wire_len as u64);
             }
@@ -934,7 +966,8 @@ fn write_segment(
                 if *hasher.finalize().as_bytes() != expected {
                     bail!("content hash mismatch after transfer");
                 }
-                return Ok(());
+                *done = true;
+                return Ok(true);
             }
             T_FAIL => bail!("{}", Dec::new(&payload).str()?),
             other => bail!("unexpected frame {other} in file data"),

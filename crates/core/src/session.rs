@@ -3,7 +3,7 @@
 
 use crate::error::{Context, Result};
 use crate::event::Events;
-use crate::lanes::{self, Lanes, SessionId};
+use crate::lanes::{self, Lanes, SessionId, first};
 use crate::proto::*;
 use crate::receiver::run_receiver;
 use crate::relay::{self, PIPE_CLIENT, PIPE_SERVER, PipeSocket};
@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PORT: u16 = 7444;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shorter: a firewall that drops packets delays the use of SSH instead.
+const TCP_TIMEOUT: Duration = Duration::from_millis(1500);
 const CLOSE_GRACE: Duration = Duration::from_millis(300);
 const READY: &str = "DSYNC-READY";
 
@@ -547,19 +549,6 @@ async fn join_all<F: std::future::Future>(futures: impl Iterator<Item = F>) {
     }
 }
 
-/// Waits for whichever ends first.
-async fn first(a: impl Future<Output = ()>, b: impl Future<Output = ()>) {
-    let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
-    std::future::poll_fn(|cx| {
-        if a.as_mut().poll(cx).is_ready() || b.as_mut().poll(cx).is_ready() {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await
-}
-
 struct NetStats {
     udp_tx: u64,
     udp_rx: u64,
@@ -674,7 +663,7 @@ async fn open_lanes(
 }
 
 fn tcp_connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
-    TcpStream::connect_timeout(&addr, PROBE_TIMEOUT)
+    TcpStream::connect_timeout(&addr, TCP_TIMEOUT)
 }
 
 /// Returns once a transfer has run for a moment and has a good while to go.
@@ -695,7 +684,7 @@ async fn wait_until_long(stats: &Stats) {
         samples.push_back((Instant::now(), now));
         if samples.len() > 10 {
             let (since, before) = samples.pop_front().expect("samples");
-            let speed = (now - before) as f64 / since.elapsed().as_secs_f64();
+            let speed = now.saturating_sub(before) as f64 / since.elapsed().as_secs_f64();
             let planned = stats.bytes_planned.load(Ordering::Relaxed);
             if speed > 0.0 && planned.saturating_sub(now) as f64 / speed >= LONG {
                 return;
@@ -1185,7 +1174,7 @@ pub fn run_ssh_server(ports: Option<(u16, u16)>, cc: Congestion) -> Result<()> {
         let identity = Identity::generate()?;
         let token = transport::random_bytes::<32>()?;
         let server = transport::server_config(&identity, cc, false)?;
-        let endpoint = match ports {
+        let (endpoint, tcp) = match ports {
             Some(range) => transport::bind_server(range, server)?,
             // Prefer the well-known range so a single firewall rule suffices.
             None => transport::bind_server((DEFAULT_PORT, DEFAULT_PORT + 15), server.clone())
@@ -1199,7 +1188,6 @@ pub fn run_ssh_server(ports: Option<(u16, u16)>, cc: Congestion) -> Result<()> {
         // Extra SSH sessions join the tunnel through this loopback listener.
         let attach = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let attach_port = attach.local_addr()?.port();
-        let tcp = transport::tcp_listener(port).ok();
         let tcp_port = if tcp.is_some() { port } else { 0 };
         {
             let mut out = std::io::stdout().lock();
@@ -1493,6 +1481,93 @@ mod tests {
                 path: "x".into()
             }
         );
+    }
+
+    /// Changes between UDP and TCP in the middle of a transfer.
+    #[test]
+    fn segments_move_to_other_connections() {
+        let dir = std::env::temp_dir().join(format!("dsync-move-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let data: Vec<u8> = (0..60u32 << 20)
+            .flat_map(|i| i.wrapping_mul(0x9e37_79b1).to_le_bytes())
+            .collect();
+        std::fs::write(dir.join("src/big"), &data).unwrap();
+        let arg = |name: &str| format!("{}/{name}", dir.display());
+        let cc = Congestion::Cubic;
+        let (sent, received) = runtime().unwrap().block_on(async {
+            let id = Identity::generate().unwrap();
+            let fp = Some(id.fingerprint());
+            let token = [7; 32];
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let accept = |ep| spawn_acceptor(ep, token.into(), tx.clone(), Arc::default());
+            let any = "127.0.0.1:0";
+            let config = transport::server_config(&id, cc, false).unwrap();
+            let server = transport::endpoint(any.parse().unwrap(), Some(config)).unwrap();
+            accept(server.clone());
+            let listener = std::net::TcpListener::bind(any).unwrap();
+            let tcp = LaneRoute::Tcp(listener.local_addr().unwrap());
+
+            let udp = server.local_addr().unwrap();
+            let (_ep, conn, _) = transport::connect(udp, fp, cc, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            let (mut cs, mut cr) = conn.open_bi().await.unwrap();
+            let cfg = Config::default();
+            let options = Options {
+                compress_level: 0,
+                ..Options::default()
+            };
+            let hello = Hello {
+                token: token.to_vec(),
+                server_role: Role::Receiver,
+                path: arg("dst"),
+                options: options.clone(),
+            };
+            wire::write(&mut cs, hello.encode().finish()).await.unwrap();
+            let mut buf = Vec::new();
+            read_frame(&mut cr, &mut buf).await.unwrap();
+            let session: SessionId = buf[buf.len() - 16..].try_into().unwrap();
+
+            let lanes = Lanes::new(conn);
+            let extra = ExtraLanes::default();
+            let (_tx, session) = tokio::sync::watch::channel(Some(session));
+            let accepted = tokio::task::spawn_blocking(move || listener.accept().unwrap().0);
+            let open = open_lane(&tcp, fp, &cfg, &token, session, &extra);
+            let serve = async {
+                let pipe = relay::tcp_pipe(accepted.await.unwrap(), PIPE_SERVER, PIPE_CLIENT);
+                let config = transport::server_config(&id, cc, true).unwrap();
+                accept(transport::pipe_endpoint(pipe.unwrap(), Some(config)).unwrap());
+                std::future::pending().await
+            };
+            let lane = lanes::first(open, serve).await.unwrap();
+            lanes.add(lane);
+
+            let stats = Arc::new(Stats::default());
+            let send = tokio::spawn(run_sender(
+                lanes.clone(),
+                cs,
+                cr,
+                arg("src/"),
+                options.into(),
+                stats.clone(),
+                Events::default(),
+            ));
+            for (after, tunnels) in [(20 << 20, true), (120 << 20, false)] {
+                while stats.literal_bytes.load(Ordering::Relaxed) < after {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                lanes.change_to(tunnels).await;
+            }
+            let received = send.await.unwrap().unwrap().receiver;
+            rx.recv().await.unwrap().unwrap();
+            assert!(lanes.sent(true) > 0);
+            (stats.totals(), received)
+        });
+        assert_eq!((received.files_transferred, received.errors), (1, 0));
+        assert_eq!(received.literal_bytes, data.len() as u64);
+        assert_eq!(sent.files_transferred, 1);
+        assert!(std::fs::read(dir.join("dst/big")).unwrap() == data);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

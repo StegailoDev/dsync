@@ -7,6 +7,8 @@
 //!   - receiver -> sender: `PREPARE`*, `WANT`*, `WARN`*, `NOTE`*, `DONE`.
 //! * one unidirectional stream per transferred file, opened by the sender:
 //!   `FILE`, then `DATA` / `DATA_Z` / `COPY` frames, then `END` or `FAIL`.
+//!   Large files are split into segments with a stream each. Such a stream may
+//!   be reset (`MOVED`) and its segment sent again on another connection.
 
 use crate::error::Result;
 use crate::wire::{Dec, Frame};
@@ -43,6 +45,12 @@ pub const T_DATA_Z: u8 = 22;
 pub const T_COPY: u8 = 23;
 pub const T_END: u8 = 24;
 pub const T_FAIL: u8 = 25;
+
+/// Error code of a stream whose sender started again on another connection. The
+/// receiver uses it for data it already has.
+pub const MOVED: u32 = 1;
+/// Never sent: `read_frame` returns it for such a stream.
+pub const T_MOVED: u8 = 26;
 
 /// Transfer mode announced in `FILE`. `END` has the hash of the contents or,
 /// for a delta, the hash of the hashes of all copied chunks and `DATA` frames.

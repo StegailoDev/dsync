@@ -1,9 +1,9 @@
 //! Source side of a session: announces the file list and streams file data.
 
 use crate::chunk::{self, Chunk, ChunkHash};
-use crate::error::{Context, Result};
+use crate::error::{Context, Error, Result};
 use crate::event::{Event, Events};
-use crate::lanes::Lanes;
+use crate::lanes::{Lanes, first};
 use crate::proto::*;
 use crate::scan::{Excludes, SourceTree, join_safe, scan_source, system_time_ns};
 use crate::stats::Stats;
@@ -14,9 +14,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc::Receiver};
 use std::time::Duration;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// Raw bytes per data frame.
 pub const BLOCK: usize = 512 * 1024;
@@ -96,7 +97,7 @@ pub async fn run_sender(
         tokio::spawn(async move { lanes.choose_path().await })
     };
 
-    let semaphore = Arc::new(Semaphore::new(opts.jobs.max(1)));
+    lanes.slots.add_permits(opts.jobs.max(1));
     let mut tasks = tokio::task::JoinSet::new();
     let mut buf = Vec::new();
     let abs_path = |entry: &Entry| {
@@ -153,25 +154,17 @@ pub async fn run_sender(
                         count: segments,
                         size: entry.size,
                     };
-                    let permit = semaphore.clone().acquire_owned().await?;
-                    let lanes = lanes.clone();
-                    let opts = opts.clone();
-                    let stats = stats.clone();
-                    let want = want.clone();
-                    let rel = entry.path.clone();
-                    let abs = abs.clone();
-                    let events = events.clone();
-                    let scan = scan.take();
-                    tasks.spawn(async move {
-                        let result =
-                            send_file(&lanes, want, part, rel.clone(), abs, scan, opts, stats)
-                                .await;
-                        drop(permit);
-                        if matches!(result, Ok(true)) && part.offset == 0 {
-                            events.emit(Event::File(&rel));
-                        }
-                        result.map(drop)
-                    });
+                    let slot = lanes.slots.clone().acquire_owned().await?;
+                    let job = Job {
+                        want: want.clone(),
+                        part,
+                        rel: entry.path.clone(),
+                        abs: abs.clone(),
+                        opts: opts.clone(),
+                        stats: stats.clone(),
+                    };
+                    let scan = scan.take().flatten();
+                    tasks.spawn(send_file(lanes.clone(), slot, job, scan, events.clone()));
                 }
                 while let Some(done) = tasks.try_join_next() {
                     done??;
@@ -191,9 +184,8 @@ pub async fn run_sender(
             other => bail!("unexpected frame {other} from receiver"),
         }
     };
-    while let Some(done) = tasks.join_next().await {
-        done??;
-    }
+    // The receiver has everything, whatever they still wait for.
+    drop(tasks);
     path_choice.abort();
     let mut cs = list_task.await??;
     let mut bye = Frame::new(T_BYE);
@@ -280,36 +272,120 @@ fn scan_into(file: &File, size: u64, bits: u8, tx: &std::sync::mpsc::Sender<Resu
     }
 }
 
-/// Returns `false` when nothing was sent: the file could not be read (the
-/// receiver is told) or is the same at the receiver.
-#[allow(clippy::too_many_arguments)]
-async fn send_file(
-    lanes: &Lanes,
+/// What one data stream has to carry.
+struct Job {
     want: Arc<Want>,
     part: Part,
     rel: String,
     abs: PathBuf,
-    scan: Option<Option<Scan>>,
     opts: Arc<Options>,
     stats: Arc<Stats>,
-) -> Result<bool> {
-    let (conn, _lane) = lanes.pick();
-    let mut stream = conn.open_uni().await?;
-    let (tx, mut rx) = mpsc::channel::<Bytes>(2);
-    let producer = tokio::task::spawn_blocking(move || {
-        produce(&want, part, rel, abs, scan.flatten(), &opts, &stats, &tx)
-    });
-    while let Some(frame) = rx.recv().await {
-        stream.write_chunk(frame).await?;
+}
+
+/// What a stream added to the statistics.
+#[derive(Default)]
+struct Sent {
+    literal: AtomicU64,
+    payload: AtomicU64,
+}
+
+/// How an attempt to send something ended.
+enum Attempt {
+    Sent,
+    /// The receiver has it already, or reports why it cannot take it.
+    Refused,
+    /// It has to be sent on another lane.
+    Moved,
+}
+
+async fn send_file(
+    lanes: Arc<Lanes>,
+    mut slot: OwnedSemaphorePermit,
+    job: Job,
+    mut scan: Option<Scan>,
+    events: Events,
+) -> Result<()> {
+    let job = Arc::new(job);
+    let mut counted = false;
+    loop {
+        let lane = lanes.pick(slot);
+        let mut stream = lane.conn().open_uni().await?;
+        // Others are small, or cannot be started again.
+        let movable = job.part.count > 1;
+        let tunnel = lane.tunnel();
+        let left = async || match movable {
+            true => lanes.left(tunnel).await,
+            false => std::future::pending().await,
+        };
+        let sent = Arc::new(Sent::default());
+        let (tx, mut rx) = mpsc::channel::<Bytes>(2);
+        let producer = {
+            let (job, sent, scan) = (job.clone(), sent.clone(), scan.take());
+            tokio::task::spawn_blocking(move || produce(&job, scan, &sent, &tx))
+        };
+        let copy = async {
+            while let Some(frame) = rx.recv().await {
+                match stream.write_chunk(frame).await {
+                    Ok(()) => {}
+                    Err(quinn::WriteError::Stopped(_)) => return Ok(Attempt::Refused),
+                    Err(e) => return Err(Error::from(e)),
+                }
+            }
+            Ok(Attempt::Sent)
+        };
+        let mut attempt = first(copy, async {
+            left().await;
+            Ok(Attempt::Moved)
+        })
+        .await?;
+        drop(rx);
+        let result = producer.await?;
+        if matches!(attempt, Attempt::Sent) {
+            let changed = result?;
+            stream.finish()?;
+            if !counted && changed && job.part.offset == 0 {
+                Stats::add(&job.stats.files_transferred, 1);
+                events.emit(Event::File(&job.rel));
+            }
+            counted = true;
+            drop(lane);
+            if !movable {
+                return Ok(());
+            }
+            // Much of it may still be on its way.
+            attempt = first(
+                async {
+                    let _ = stream.stopped().await;
+                    Attempt::Sent
+                },
+                async {
+                    left().await;
+                    Attempt::Moved
+                },
+            )
+            .await;
+        } else {
+            drop(lane);
+        }
+        if !matches!(attempt, Attempt::Moved) {
+            return Ok(());
+        }
+        let _ = stream.reset(MOVED.into());
+        let stats = &job.stats;
+        stats
+            .literal_bytes
+            .fetch_sub(sent.literal.load(Relaxed), Relaxed);
+        stats
+            .payload_bytes
+            .fetch_sub(sent.payload.load(Relaxed), Relaxed);
+        slot = lanes.slots.clone().acquire_owned().await?;
     }
-    let sent = producer.await??;
-    stream.finish()?;
-    Ok(sent)
 }
 
 struct Out<'a> {
     tx: &'a mpsc::Sender<Bytes>,
     stats: &'a Stats,
+    sent: &'a Sent,
     zstd: Option<zstd::bulk::Compressor<'static>>,
     zbuf: Vec<u8>,
     /// Blocks left to send uncompressed after an incompressible block.
@@ -326,8 +402,13 @@ impl Out<'_> {
             .map_err(|_| err!("connection closed"))
     }
 
+    fn count(&self, total: &AtomicU64, sent: &AtomicU64, n: usize) {
+        Stats::add(total, n as u64);
+        Stats::add(sent, n as u64);
+    }
+
     fn data(&mut self, data: &[u8]) -> Result<()> {
-        Stats::add(&self.stats.literal_bytes, data.len() as u64);
+        self.count(&self.stats.literal_bytes, &self.sent.literal, data.len());
         if let Some(z) = self
             .zstd
             .as_mut()
@@ -340,7 +421,7 @@ impl Out<'_> {
             if n < data.len() - data.len() / 32 {
                 let mut f = Frame::with_capacity(T_DATA_Z, n + 10);
                 f.var(data.len() as u64).raw(&self.zbuf[..n]);
-                Stats::add(&self.stats.payload_bytes, n as u64);
+                self.count(&self.stats.payload_bytes, &self.sent.payload, n);
                 return self.send(f);
             }
             // Incompressible (media, archives): stop trying for a while.
@@ -350,25 +431,27 @@ impl Out<'_> {
         }
         let mut f = Frame::with_capacity(T_DATA, data.len());
         f.raw(data);
-        Stats::add(&self.stats.payload_bytes, data.len() as u64);
+        self.count(&self.stats.payload_bytes, &self.sent.payload, data.len());
         self.send(f)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn produce(
-    want: &Want,
-    part: Part,
-    rel: String,
-    abs: PathBuf,
-    scan: Option<Scan>,
-    opts: &Options,
-    stats: &Stats,
-    tx: &mpsc::Sender<Bytes>,
-) -> Result<bool> {
+/// Returns `false` when nothing was sent: the file could not be read (the
+/// receiver is told) or is the same at the receiver.
+fn produce(job: &Job, scan: Option<Scan>, sent: &Sent, tx: &mpsc::Sender<Bytes>) -> Result<bool> {
+    let Job {
+        want,
+        part,
+        rel,
+        abs,
+        opts,
+        stats,
+    } = job;
+    let part = *part;
     let mut out = Out {
         tx,
         stats,
+        sent,
         zstd: if opts.compress_level != 0 {
             let mut z = zstd::bulk::Compressor::new(opts.compress_level)?;
             // Blocks are compressed independently: a window larger than a
@@ -382,24 +465,19 @@ fn produce(
         skip: 0,
         started: false,
     };
-    let result = produce_inner(want, part, &rel, &abs, scan, &mut out);
+    let result = produce_inner(want, part, rel, abs, scan, &mut out);
     match result {
         Ok(false) => {
             Stats::add(&stats.files_unchanged, 1);
             Ok(false)
         }
-        Ok(true) => {
-            if part.offset == 0 {
-                Stats::add(&stats.files_transferred, 1);
-            }
-            Ok(true)
-        }
+        Ok(true) => Ok(true),
         Err(e) if e.message() == "connection closed" => Err(e),
         // The receiver counts and reports the error.
         Err(e) => {
             if !out.started {
                 out.send(file_header(
-                    want.index, &rel, MODE_FULL, part, part.size, None,
+                    want.index, rel, MODE_FULL, part, part.size, None,
                 ))?;
             }
             let mut f = Frame::new(T_FAIL);
