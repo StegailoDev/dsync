@@ -14,18 +14,14 @@
 		['wire', 'On the wire', megabytes]
 	];
 	const CASES = [
-		['video/full', 'Video, new', 'One 5 GiB file that does not compress'],
-		['csv/full', 'CSV, new', '1000 files, 5 GiB, in nested directories'],
+		['video/full', 'Video, new', 'One 1 GiB file that does not compress'],
+		['csv/full', 'CSV, new', '1000 files, 1 GiB, in nested directories'],
 		['video/delta', 'Video, changed', 'The other side has a slightly older version'],
 		['csv/delta', 'CSV, changed', '120 of the 1000 files are slightly older']
 	];
 	const DIRECTIONS = [
-		['push', 'Upload', 'From the PC to the server, which had nothing else to do.'],
-		[
-			'pull',
-			'Download',
-			'From the server to the PC. The server had other work to do, so compare these with each other, not with the uploads. dsync over SSH was not run with the video here.'
-		]
+		['push', 'Upload', 'From the PC to the server.'],
+		['pull', 'Download', 'From the server to the PC.']
 	];
 	let metric = $state('time');
 	const format = $derived(METRICS.find(([id]) => id === metric)[2]);
@@ -42,7 +38,7 @@
 		<p class="lead">
 			dsync against rsync, rclone and mutagen between a Windows PC and a small Linux server, about 100 ms
 			apart over the internet. It is well ahead when much new data has to move. For small changes rsync
-			is as good, and two of the downloads were faster with other tools.
+			is about as good, and it needs less memory. Every bar is the median of three runs.
 		</p>
 		<nav aria-label="On this page">
 			<a href="#run-it-yourself">Run it yourself</a>
@@ -87,10 +83,6 @@
 				<li><a href={resolve('/bench/[file]', { file: f.name })} download>{f.name}</a>, {f.runs} runs</li>
 			{/each}
 		</ul>
-		<p>
-			The first file also holds eight dsync downloads from the idle server, measured before that series was
-			stopped. They are not in the charts.
-		</p>
 	</div>
 </main>
 

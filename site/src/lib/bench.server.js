@@ -1,18 +1,13 @@
 // All numbers on the site come straight from the benchmark's results.
-import quiet from '../../../bench/results/2026-12-21-quiet-server.jsonl?raw';
-import busy from '../../../bench/results/2026-12-21-busy-server-pull.jsonl?raw';
+import results from '../../../bench/results/2026-12-21-1gib.jsonl?raw';
 
 /** The published files, also served as they are. */
-export const files = {
-	'2026-12-21-quiet-server.jsonl': quiet,
-	'2026-12-21-busy-server-pull.jsonl': busy
-};
+export const files = { '2026-12-21-1gib.jsonl': results };
 
-const parse = (text) =>
-	text
-		.trim()
-		.split('\n')
-		.map((line) => JSON.parse(line));
+const rows = results
+	.trim()
+	.split('\n')
+	.map((line) => JSON.parse(line));
 
 const TOOLS = [
 	['dsync', 'dsync'],
@@ -24,26 +19,37 @@ const TOOLS = [
 ];
 const CASES = ['video/full', 'csv/full', 'video/delta', 'csv/delta'];
 
-function runs(rows, direction, which) {
+function median(values) {
+	const v = values.sort((a, b) => a - b);
+	const middle = v.length >> 1;
+	return v.length % 2 ? v[middle] : (v[middle - 1] + v[middle]) / 2;
+}
+
+/** The medians of every tool's runs. */
+function summary(direction, which) {
 	const [dataset, phase] = which.split('/');
 	return TOOLS.flatMap(([tool, label]) => {
-		const r = rows.find((r) => r.key === `${tool}/${dataset}/${direction}/${phase}`);
-		if (!r) return [];
-		if (!r.ok || r.exit !== 0) throw new Error(`failed run in results: ${r.key}`);
+		const runs = rows.filter(
+			(r) => r.tool === tool && r.dataset === dataset && r.direction === direction && r.phase === phase
+		);
+		if (!runs.length) return [];
+		const failed = runs.find((r) => !r.ok || r.exit !== 0);
+		if (failed) throw new Error(`failed run in results: ${failed.key}`);
+		const of = (value) => median(runs.map(value));
 		return [
 			{
 				label,
 				ours: tool.startsWith('dsync'),
-				time: r.wall_s,
-				clientMemory: r.client.peak_ws_mb ?? r.client.peak_rss_mb,
-				serverMemory: r.server.peak_rss_mb,
-				cpu: r.client.cpu_s + r.server.cpu_s,
-				wire: (direction === 'push' ? r.server.net_rx : r.server.net_tx) / 1e6
+				time: of((r) => r.wall_s),
+				clientMemory: of((r) => r.client.peak_ws_mb ?? r.client.peak_rss_mb),
+				serverMemory: of((r) => r.server.peak_rss_mb),
+				cpu: of((r) => r.client.cpu_s + r.server.cpu_s),
+				wire: of((r) => (direction === 'push' ? r.server.net_rx : r.server.net_tx) / 1e6)
 			}
 		];
 	});
 }
 
-const set = (rows, direction) => Object.fromEntries(CASES.map((c) => [c, runs(rows, direction, c)]));
+const set = (direction) => Object.fromEntries(CASES.map((c) => [c, summary(direction, c)]));
 
-export const bench = { push: set(parse(quiet), 'push'), pull: set(parse(busy), 'pull') };
+export const bench = { push: set('push'), pull: set('pull') };

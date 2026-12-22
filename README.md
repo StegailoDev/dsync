@@ -13,18 +13,19 @@ dsync user@server:/srv/logs/ ./logs/            # pull
 dsync --delete ./site/ user@server:/www/        # mirror
 ```
 
-Uploading 5 GiB from a Windows PC to a Linux server over the internet:
+Uploading 1 GiB from a Windows PC to a Linux server over the internet:
 
 | | one video file | the video, changed | 1000 CSV files | the CSVs, changed |
 |---|---|---|---|---|
-| **dsync** | **58 s** | **33 s** | **20 s** | **3.7 s** |
-| rsync | 313 s | 40 s | 258 s | 6.2 s |
-| rsync `-z` (zstd) | – | – | 88 s | 5.9 s |
-| mutagen | 261 s | 96 s | 246 s | 30 s |
-| rclone (sftp) | 278 s | 278 s | 450 s | 71 s |
+| **dsync** | **15 s** | 3.8 s | **6.8 s** | **2.3 s** |
+| rsync | 53 s | 3.9 s | 53 s | 2.9 s |
+| rsync `-z` (zstd) | 52 s | 3.8 s | 19 s | 2.7 s |
+| rclone (sftp) | 57 s | 55 s | 372 s | 72 s |
+| mutagen | 54 s | 13 s | 71 s | 5.2 s |
 
-One run each, on one network. dsync is not ahead everywhere, and uses more
-memory than rsync: see [all results](docs/benchmarks.md), including downloads.
+Medians of three runs, on one network. For small changes rsync is about as good,
+and it uses less memory: see [all results](docs/benchmarks.md), including
+downloads.
 
 * **No setup.** It starts its other half over SSH. If UDP is blocked or slow,
   it uses TCP or SSH connections instead.

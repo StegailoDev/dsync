@@ -29,7 +29,7 @@
 		['pull', 'Download']
 	];
 	const CASES = [
-		['video/full', '5 GiB video'],
+		['video/full', '1 GiB video'],
 		['csv/full', '1000 CSV files'],
 		['video/delta', 'Video, changed'],
 		['csv/delta', 'CSV, changed']
@@ -82,8 +82,7 @@
 			<div class="bars"><Bars runs={data.bench[direction][which]} format={seconds} /></div>
 			<figcaption>
 				<span>
-					Time between a Windows PC and a Linux server, 100 ms apart, one run each. Less is better.
-					{#if direction === 'pull'}The server was busy with other work.{/if}
+					Time between a Windows PC and a Linux server, 100 ms apart, median of three runs. Less is better.
 				</span>
 				<a href={benchmarks}>All results, and how to run them yourself</a>
 			</figcaption>
@@ -109,8 +108,8 @@
 			</svg>
 			<h3>Several connections</h3>
 			<p>
-				Over long distances one connection rarely fills the link. dsync opens four, and cuts large files
-				into segments that travel side by side.
+				Over long distances one connection rarely fills the link. dsync opens four or more, and cuts large
+				files into segments that travel side by side.
 			</p>
 		</article>
 		<article>
@@ -165,20 +164,17 @@
 			<div>
 				<dt>Nothing to configure</dt>
 				<dd>
-					dsync starts its other half over SSH, so it has to be installed there too. If UDP is blocked, it
-					goes through the SSH connection.
+					dsync starts its other half over SSH, so it has to be installed there too. If UDP is blocked or
+					slow, it uses TCP or SSH connections instead.
 				</dd>
 			</div>
 			<div>
-				<dt>Not always the fastest</dt>
-				<dd>
-					Where a network throttles UDP, <code>--transport ssh</code> can be quicker. For small changes
-					rsync is about as good.
-				</dd>
+				<dt>Fastest with new data</dt>
+				<dd>For small changes rsync is about as good, and takes less processor time.</dd>
 			</div>
 			<div>
 				<dt>More memory than rsync</dt>
-				<dd>30 to 220 MB on each side for new data in our runs, against 20 to 70 MB.</dd>
+				<dd>40 to 150 MB on each side for new data in our runs, against 20 to 60 MB.</dd>
 			</div>
 			<div>
 				<dt>One way, contents first</dt>

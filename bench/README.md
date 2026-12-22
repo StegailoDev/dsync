@@ -11,12 +11,12 @@ You need:
 * a client with Linux, or Windows with WSL (for rsync), on x64;
 * Python 3.8 or newer, Rust, a C compiler and `ssh` on the client;
 * a Linux server you can log in to with `ssh SERVER` without a password
-  prompt, with `python3`, `rsync` and `curl`, and UDP port 7444 open (otherwise dsync
-  goes through SSH in both of its rows);
+  prompt, with `python3`, `rsync` and `curl`, and port 7444 open for UDP
+  and TCP (otherwise dsync goes through SSH in both of its rows);
 * 6 GB of free disk space on the client and 3 GB on the server.
 
-The whole set moves about 100 GB and took 50 minutes of transfer time between
-our machines. `--size=200M` makes a quick trial.
+Three runs of everything move about 75 GB and took an hour and a half of transfer
+time between our machines. `--size=200M` makes a quick trial.
 
 ```sh
 git clone https://github.com/StegailoDev/dsync
