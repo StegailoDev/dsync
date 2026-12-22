@@ -37,4 +37,9 @@ jobs:
           if ! jq -e 'any(.[]; ."Project Name" == "dsync")' <<<"$projects" >/dev/null; then
             npx -y wrangler@4 pages project create dsync --production-branch master
           fi
-          npx -y wrangler@4 pages deploy site/build --project-name dsync --branch master
+          # Under any other branch name this would only be a preview. A project
+          # made in the dashboard calls its production branch "main".
+          project=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/dsync")
+          branch=$(jq -er .result.production_branch <<<"$project")
+          npx -y wrangler@4 pages deploy site/build --project-name dsync --branch "$branch"

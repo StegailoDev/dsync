@@ -97,6 +97,11 @@ def main():
     if size < 32 << 20:
         sys.exit("the size must be at least 32M")
 
+    step(f"checking {c.host()}")
+    missing = c.ssh("for p in python3 rsync curl tar; do command -v $p >/dev/null || echo $p; done").split()
+    if missing:
+        sys.exit(f"install these on the server first: {', '.join(missing)}")
+
     step("building dsync")
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "dsync-cli"], cwd=c.ROOT, check=True)
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "dsync-core", "--example", "gen_dataset"],
@@ -108,9 +113,6 @@ def main():
 
     step(f"preparing {c.host()}")
     server = c.server_dir()
-    missing = c.ssh("for p in python3 rsync curl tar; do command -v $p >/dev/null || echo $p; done").split()
-    if missing:
-        sys.exit(f"install these on the server first: {', '.join(missing)}")
     scripts = [os.path.join(c.HERE, s) for s in ("procmon.py", "treehash.py", "mutate.py")]
     c.sh(["scp", "-q", *scripts, f"{c.host()}:{server}/"])
     version = c.sh([c.DSYNC, "--version"]).split()[1]
