@@ -20,7 +20,7 @@ in `/usr/local/bin` (for root), `~/.local/bin` or `%LOCALAPPDATA%\Programs\dsync
 or directory:
 
 ```sh
-curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.1.0 sh
+curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.2.0 sh
 ```
 
 You can also download an archive from the
@@ -60,12 +60,14 @@ Run the same command again and only changes are sent.
 
 Nothing has to be opened. If one of the UDP ports 7444–7459 is reachable on
 the server, dsync uses it directly, otherwise it goes through the SSH
-connection. To allow the direct path with ufw:
+connection. Some networks slow UDP down; there long transfers move to TCP on the
+same port number if it is reachable, otherwise to several SSH sessions. To
+allow the direct paths with ufw:
 
 ```sh
-ufw allow 7444/udp
+ufw allow 7444
 ```
 
-`-v` prints which path was taken. Neither is faster everywhere: some networks
-throttle UDP, some throttle each TCP connection. Try `--transport ssh` if a
-transfer is slower than you expect.
+That opens the port for both UDP and TCP. TCP needs less memory than SSH
+sessions, and nothing listens on the port while dsync is not running. `-v`
+prints which path was taken.

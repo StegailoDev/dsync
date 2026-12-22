@@ -126,7 +126,9 @@ pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig 
     }
     match cc {
         Congestion::Cubic => {
-            t.congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+            let mut cubic = quinn::congestion::CubicConfig::default();
+            cubic.initial_window(INITIAL_WINDOW);
+            t.congestion_controller_factory(Arc::new(cubic));
         }
         Congestion::Bbr => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
@@ -138,6 +140,10 @@ pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig 
 /// Bytes on the way in one tunnel. Kept in memory until they arrive, so not
 /// more than a connection can use: OpenSSH has at most 2 MB on the way.
 const TUNNEL_WINDOW: u64 = 4 << 20;
+
+/// Bytes sent before the first answer, spread over a round trip. The usual 14 KB
+/// cost several more round trips until lists and signatures are through.
+const INITIAL_WINDOW: u64 = 64 << 10;
 
 /// Congestion "controller" with a constant window, for reliable pipes.
 #[derive(Clone, Debug)]

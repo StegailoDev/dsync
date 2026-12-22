@@ -8,7 +8,7 @@ use crate::event::{Event, Events};
 use crate::lanes::Lanes;
 use crate::proto::*;
 use crate::scan::{Excludes, has_trailing_separator, join_safe, ns_to_system_time};
-use crate::sender::{WANT_CHECK, WANT_SIG, hash_reader};
+use crate::sender::{WANT_CHECK, WANT_SIG, WANT_SIG_LATER, hash_reader};
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
 use crate::{bail, err};
@@ -17,7 +17,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -26,11 +29,17 @@ const DELTA_MIN_SIZE: u64 = 64 * 1024;
 const MAX_DECOMPRESSED: usize = 8 * 1024 * 1024;
 /// Threads hashing local files to plan delta transfers.
 const PLANNERS: usize = 4;
-/// From this size on, a file that gets a delta is copied while it is hashed,
-/// so that usually only the changes are left to write, and the sender is told
-/// to start reading.
+/// From this size on, the sender gets the signature of a file while the old
+/// version is still being read here, and answers what it can. If both versions
+/// have the same size, the old one is also copied at once: then little has moved,
+/// and only the changes are left to write.
 const LARGE: u64 = 32 << 20;
-/// Large files copied ahead. Each needs disk space for a second copy.
+/// Number of chunks in one `SIG` frame.
+const SIG_PART: usize = 256;
+/// Threads copying parts of an old version, and how much is worth one more.
+const COPIERS: usize = 8;
+const COPIER_BYTES: u64 = 8 << 20;
+/// Large files updated at the same time. Each needs disk space for a second copy.
 const LARGE_AT_ONCE: usize = 2;
 
 struct Planned {
@@ -42,16 +51,25 @@ struct Planned {
 
 /// The old version of a file.
 struct Basis {
-    chunks: Vec<Chunk>,
-    /// A copy of it, for large files.
+    old: Arc<Old>,
+    /// A copy of it, made while it is read.
     copy: Option<Temp>,
+    /// For large files.
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+#[derive(Default)]
+struct Old {
+    /// As far as it has been read.
+    chunks: Mutex<Vec<Chunk>>,
+    /// Neither it nor its copy is in use any more.
+    complete: AtomicBool,
 }
 
 /// A temporary file, deleted when dropped.
 struct Temp {
     path: PathBuf,
     file: Option<File>,
-    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Temp {
@@ -61,7 +79,6 @@ impl Temp {
         Ok(Self {
             path,
             file: Some(file),
-            _permit: None,
         })
     }
 
@@ -574,10 +591,17 @@ fn planner(
         let Some(item) = rx.lock().expect("plan lock").blocking_recv() else {
             break;
         };
-        let mut f = Frame::new(T_WANT);
         let bits = chunk::avg_bits_for(item.size);
         let mut flags = 0u8;
         let mut check_hash = None;
+        let want = |flags: u8, check: Option<[u8; 32]>| {
+            let mut f = Frame::new(T_WANT);
+            f.var(item.index).u8(flags);
+            if let Some(h) = check {
+                f.raw(&h);
+            }
+            f
+        };
         let mut basis = None;
         if item.check || item.basis {
             match File::open(&item.target) {
@@ -588,12 +612,18 @@ fn planner(
                         file.seek(SeekFrom::Start(0))?;
                     }
                     if item.basis {
-                        match read_basis(&item, &file, bits, shared, ctrl_tx) {
+                        let size = file.metadata()?.len();
+                        if size.min(item.size) >= LARGE {
+                            let f = want(flags | WANT_SIG | WANT_SIG_LATER, check_hash);
+                            want_large(item, &file, size, f, shared, ctrl_tx)?;
+                            sent += 1;
+                            continue;
+                        }
+                        match read_basis(&file, size, bits) {
                             Ok(b) => {
                                 basis = Some(b);
                                 flags |= WANT_SIG;
                             }
-                            Err(e) if shared.large.is_closed() => return Err(e),
                             // Then the whole file is sent.
                             Err(e) => shared
                                 .events
@@ -606,13 +636,10 @@ fn planner(
                     .warn(format!("cannot read old version of {}: {e}", item.path)),
             }
         }
-        f.var(item.index).u8(flags);
-        if let Some(h) = check_hash {
-            f.raw(&h);
-        }
+        let mut f = want(flags, check_hash);
         if let Some(basis) = &basis {
-            f.u8(bits).var(basis.chunks.len() as u64);
-            for chunk in &basis.chunks {
+            f.u8(bits);
+            for chunk in basis.old.chunks.lock().expect("chunks lock").iter() {
                 f.raw(&chunk.short_hash());
             }
         }
@@ -632,36 +659,93 @@ fn planner(
     Ok(sent)
 }
 
-/// Cuts the old version of a file into chunks.
-fn read_basis(
-    item: &PlanItem,
+/// Asks for a large file, and sends the signature of its old version while that
+/// is being read.
+fn want_large(
+    item: PlanItem,
     file: &File,
-    bits: u8,
+    old_size: u64,
+    mut want: Frame,
     shared: &Shared,
     ctrl_tx: &mpsc::Sender<Bytes>,
-) -> Result<Basis> {
-    let size = file.metadata()?.len();
-    let mut copy = None;
-    if size.min(item.size) >= LARGE {
-        let mut f = Frame::new(T_PREPARE);
-        f.var(item.index).u8(bits);
-        let permit = tokio::runtime::Handle::current()
-            .block_on(shared.large.clone().acquire_owned())
-            .map_err(|_| err!("session ended"))?;
+) -> Result<()> {
+    let bits = chunk::avg_bits_for(item.size);
+    let send = |f: Frame| {
         ctrl_tx
             .blocking_send(f.finish())
-            .map_err(|_| err!("control stream closed"))?;
-        let mut temp = Temp::new(&item.target)?;
-        temp._permit = Some(permit);
-        temp.file().set_len(size)?;
-        copy = Some(temp);
+            .map_err(|_| err!("control stream closed"))
+    };
+    let permit = tokio::runtime::Handle::current()
+        .block_on(shared.large.clone().acquire_owned())
+        .map_err(|_| err!("session ended"))?;
+    let copy = if old_size == item.size {
+        // Without it, the old version is copied later.
+        Temp::new(&item.target).ok()
+    } else {
+        None
+    };
+    let copy_to = copy.as_ref().and_then(|t| t.file().try_clone().ok());
+    let old = Arc::new(Old::default());
+    shared.plans.lock().expect("plans lock").insert(
+        item.index,
+        Planned {
+            target: item.target,
+            size: item.size,
+            basis: Some(Basis {
+                old: old.clone(),
+                copy: copy.filter(|_| copy_to.is_some()),
+                _permit: Some(permit),
+            }),
+        },
+    );
+    want.u8(bits);
+    send(want)?;
+    let part = |last: bool| {
+        let mut f = Frame::with_capacity(T_SIG, SIG_PART * 16 + 16);
+        f.var(item.index).u8(u8::from(last));
+        f
+    };
+    let (mut f, mut count) = (part(false), 0);
+    let result = chunk::scan(file, old_size, bits, copy_to.as_ref(), |c| {
+        old.chunks.lock().expect("chunks lock").push(c);
+        f.raw(&c.short_hash());
+        count += 1;
+        if count % SIG_PART == 0 {
+            send(std::mem::replace(&mut f, part(false)))?;
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        if ctrl_tx.is_closed() {
+            return Err(e);
+        }
+        // What was read so far can still be used.
+        shared.events.warn(format!(
+            "cannot use all of the old version of {}: {e}",
+            item.path
+        ));
     }
+    drop(copy_to);
+    old.complete.store(true, Release);
+    send(f)?;
+    send(part(true))
+}
+
+/// Cuts the old version of a file into chunks.
+fn read_basis(file: &File, size: u64, bits: u8) -> Result<Basis> {
     let mut chunks = Vec::new();
-    chunk::scan(file, size, bits, copy.as_ref().map(Temp::file), |c| {
+    chunk::scan(file, size, bits, None, |c| {
         chunks.push(c);
         Ok(())
     })?;
-    Ok(Basis { chunks, copy })
+    Ok(Basis {
+        old: Arc::new(Old {
+            chunks: Mutex::new(chunks),
+            complete: true.into(),
+        }),
+        copy: None,
+        _permit: None,
+    })
 }
 
 enum Msg {
@@ -1070,10 +1154,10 @@ fn write_temp(
     stats: &Stats,
 ) -> Result<(Temp, bool)> {
     let is_delta = mode == MODE_DELTA;
-    let (chunks, copy) = match basis {
-        Some(b) if is_delta => (b.chunks, b.copy),
+    let (known, copy, _permit) = match basis {
+        Some(b) if is_delta => (b.old, b.copy, b._permit),
         None if is_delta => bail!("delta data without a basis file"),
-        _ => (Vec::new(), None),
+        _ => Default::default(),
     };
     let copied = copy.is_some();
     let tmp = match copy {
@@ -1083,7 +1167,6 @@ fn write_temp(
     let old = is_delta.then(|| File::open(target)).transpose()?;
     let mut hasher = blake3::Hasher::new();
     let mut inflater = Inflater::default();
-    let mut buf = Vec::new();
     let mut pos = 0u64;
     while let Some(Msg::Frame(ty, payload)) = rx.blocking_recv() {
         match ty {
@@ -1106,30 +1189,35 @@ fn write_temp(
                 let mut d = Dec::new(&payload);
                 let start = d.usize()?;
                 let count = d.usize()?;
-                let range = start
-                    .checked_add(count)
-                    .and_then(|end| chunks.get(start..end))
-                    .filter(|r| !r.is_empty())
-                    .ok_or_else(|| err!("copy instruction out of range"))?;
-                let mut from = start.checked_sub(1).map_or(0, |i| chunks[i].end);
-                for chunk in range {
-                    let len = chunk.end - from;
-                    if copied && from == pos {
-                        // Hashed when it was copied here.
+                let (from, range) = {
+                    let chunks = known.chunks.lock().expect("chunks lock");
+                    let range = start
+                        .checked_add(count)
+                        .and_then(|end| chunks.get(start..end))
+                        .filter(|r| !r.is_empty())
+                        .ok_or_else(|| err!("copy instruction out of range"))?;
+                    let from = start.checked_sub(1).map_or(0, |i| chunks[i].end);
+                    (from, range.to_vec())
+                };
+                let len = range[range.len() - 1].end - from;
+                if copied && from == pos {
+                    // Hashed when it was copied here.
+                    for chunk in &range {
                         hasher.update(&chunk.hash);
-                    } else {
-                        buf.resize(len as usize, 0);
-                        read_at(old, &mut buf, from)?;
-                        write_at(tmp.file(), &buf, pos)?;
-                        hasher.update(blake3::hash(&buf).as_bytes());
                     }
-                    from = chunk.end;
-                    pos += len;
                     Stats::add(&stats.matched_bytes, len);
+                } else {
+                    for hash in copy_chunks(old, &range, from, tmp.file(), pos, stats)? {
+                        hasher.update(&hash);
+                    }
                 }
+                pos += len;
             }
             T_END => {
                 let expected = Dec::new(&payload).hash32()?;
+                if is_delta && !known.complete.load(Acquire) {
+                    bail!("the sender did not wait for the whole signature");
+                }
                 if copied {
                     tmp.file().set_len(pos)?;
                 }
@@ -1140,6 +1228,58 @@ fn write_temp(
         }
     }
     bail!("data stream ended before the end of the file")
+}
+
+/// Copies consecutive chunks of `old`, the first of which starts at `from`, to
+/// `pos` in `new`. Returns the hashes of what was copied.
+fn copy_chunks(
+    old: &File,
+    chunks: &[Chunk],
+    from: u64,
+    new: &File,
+    pos: u64,
+    stats: &Stats,
+) -> Result<Vec<chunk::Hash>> {
+    let copy = |chunks: &[Chunk], mut from: u64, mut pos: u64| -> Result<Vec<chunk::Hash>> {
+        let mut buf = Vec::new();
+        let mut hashes = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let len = chunk.end - from;
+            buf.resize(len as usize, 0);
+            read_at(old, &mut buf, from)?;
+            write_at(new, &buf, pos)?;
+            hashes.push(*blake3::hash(&buf).as_bytes());
+            from = chunk.end;
+            pos += len;
+            Stats::add(&stats.matched_bytes, len);
+        }
+        Ok(hashes)
+    };
+    let bytes = chunks.last().map_or(0, |c| c.end - from);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(COPIERS)
+        .min((bytes / COPIER_BYTES) as usize);
+    if threads < 2 {
+        return copy(chunks, from, pos);
+    }
+    let copy = &copy;
+    std::thread::scope(|s| {
+        let mut start = from;
+        let parts: Vec<_> = chunks
+            .chunks(chunks.len().div_ceil(threads))
+            .map(|part| {
+                let (at, to) = (start, pos + (start - from));
+                start = part[part.len() - 1].end;
+                s.spawn(move || copy(part, at, to))
+            })
+            .collect();
+        let mut hashes = Vec::with_capacity(chunks.len());
+        for part in parts {
+            hashes.extend(part.join().map_err(|_| err!("copying stopped"))??);
+        }
+        Ok(hashes)
+    })
 }
 
 /// Puts a finished file in its place.

@@ -26,8 +26,8 @@ Uploading 5 GiB from a Windows PC to a Linux server over the internet:
 One run each, on one network. dsync is not ahead everywhere, and uses more
 memory than rsync: see [all results](docs/benchmarks.md), including downloads.
 
-* **No setup.** It starts its other half over SSH. If UDP is blocked, it goes
-  through the SSH connection instead.
+* **No setup.** It starts its other half over SSH. If UDP is blocked or slow,
+  it uses TCP or SSH connections instead.
 * **Verified.** Every file is checked with BLAKE3 before it replaces the old
   one, in a single step.
 * **Small changes stay small,** even when they shift the rest of a file.
@@ -65,7 +65,8 @@ Install it on the remote machine as well.
 The same pages are on the [website](https://dsync.stegailo.com/).
 
 dsync copies one way, and does not preserve owners, ACLs, extended attributes
-or hard links. It is young: until 1.0, use the same version on both ends.
+or hard links. It is young: until 1.0, use the same version on both ends. If
+the versions do not fit together, dsync says so and copies nothing.
 
 ## Development
 

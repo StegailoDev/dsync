@@ -60,7 +60,7 @@ files failed.
 |---|---|
 | `--compress-level N` | zstd level, default 3; `0` or `--no-compress` disables |
 | `-j N`, `--jobs N` | files and segments in flight, default 8 |
-| `--connections N` | parallel connections, default 4 |
+| `--connections N` | parallel connections, default 4; [twice as many](how-it-works.md#several-connections) over TCP |
 | `--cc cubic\|bbr` | congestion controller of direct connections |
 
 Compression turns itself off for data that does not compress, so there is
@@ -72,14 +72,15 @@ rarely a reason to disable it.
 |---|---|
 | `-e CMD`, `--ssh CMD` | SSH command, for example `-e "ssh -p 2222"` |
 | `--remote-dsync PATH` | the dsync program on the remote host |
-| `--port N[-M]` | UDP port or range for the remote side |
-| `--transport auto` | direct UDP if it connects, else through SSH (default) |
-| `--transport direct` | direct UDP only |
+| `--port N[-M]` | UDP and TCP port, or range of ports, for the remote side; by default the first free one of 7444–7459 |
+| `--transport auto` | UDP if it connects, else through SSH; long transfers [move to TCP or SSH](how-it-works.md#connecting) if that is faster (default) |
+| `--transport direct` | UDP only |
+| `--transport tcp` | TCP only |
 | `--transport ssh` | always through SSH |
 
-With `--transport ssh`, transfers of more than 16 MiB open additional SSH
-sessions. These never ask for a password: without a key or a control master
-the transfer simply continues on one connection.
+Transfers may open additional SSH sessions. These never ask for a password:
+without a key or a control master the transfer simply continues on the
+connections it has.
 
 ## Daemon
 

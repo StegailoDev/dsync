@@ -74,7 +74,7 @@ pub struct Lanes {
     move_to: watch::Sender<Option<bool>>,
 }
 
-/// Counts a stream as active on its lane until dropped.
+/// Counts a stream with a slot as active on its lane until dropped.
 pub struct LaneGuard {
     lane: Arc<Lane>,
     slot: Option<OwnedSemaphorePermit>,
@@ -92,13 +92,14 @@ impl LaneGuard {
 
 impl Drop for LaneGuard {
     fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
         let mut streams = self.lane.streams.lock().expect("streams lock");
         streams.active -= 1;
         if streams.replaced > 0 {
             streams.replaced -= 1;
-            if let Some(slot) = self.slot.take() {
-                slot.forget();
-            }
+            slot.forget();
         }
     }
 }
@@ -125,7 +126,7 @@ impl Lanes {
     }
 
     /// The open lane with the fewest active streams, for one more.
-    pub fn pick(&self, slot: OwnedSemaphorePermit) -> LaneGuard {
+    pub fn pick(&self, slot: Option<OwnedSemaphorePermit>) -> LaneGuard {
         let inner = self.inner.lock().expect("lanes lock");
         let lane = inner
             .lanes
@@ -138,11 +139,10 @@ impl Lanes {
             })
             .unwrap_or(&inner.lanes[0])
             .clone();
-        lane.streams.lock().expect("streams lock").active += 1;
-        LaneGuard {
-            lane,
-            slot: Some(slot),
+        if slot.is_some() {
+            lane.streams.lock().expect("streams lock").active += 1;
         }
+        LaneGuard { lane, slot }
     }
 
     /// Returns when streams have to leave this kind of lane.

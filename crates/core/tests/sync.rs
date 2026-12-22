@@ -117,7 +117,7 @@ fn changes_in_large_files() {
     let mut old = noise(200 << 20, 3);
     old[90 << 20..120 << 20].fill(0);
     type Edit = fn(&mut Vec<u8>);
-    let edits: [(&str, Edit); 6] = [
+    let edits: [(&str, Edit); 7] = [
         ("overwritten", |d| d[41 << 20..][..100_000].fill(1)),
         ("inserted", |d| {
             d.splice(1000..1000, *b"some new bytes");
@@ -127,6 +127,7 @@ fn changes_in_large_files() {
         }),
         ("shorter", |d| d.truncate(150 << 20)),
         ("longer", |d| d.extend_from_within(..5_000_000)),
+        ("moved", |d| d.rotate_left(60 << 20)),
         ("touched", |_| {}),
     ];
     fs::create_dir_all(t.path("dst")).unwrap();
@@ -142,10 +143,17 @@ fn changes_in_large_files() {
         src.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30))
             .unwrap();
     }
-    let r = dsync::sync(&t.arg("src/"), &t.arg("dst"), &Config::default()).unwrap();
-    assert_eq!((r.receiver.files_transferred, r.errors()), (6, 0));
+    // Small files must not hold up signatures that large ones wait for.
+    fs::create_dir_all(t.path("src/small")).unwrap();
+    for i in 0..50 {
+        fs::write(t.path(&format!("src/small/{i}")), noise(100_000, i + 10)).unwrap();
+    }
+    let mut cfg = Config::default();
+    cfg.options.jobs = 1;
+    let r = dsync::sync(&t.arg("src/"), &t.arg("dst"), &cfg).unwrap();
+    assert_eq!((r.receiver.files_transferred, r.errors()), (57, 0));
     assert!(
-        r.receiver.literal_bytes < 6 << 20,
+        r.receiver.literal_bytes < 12 << 20,
         "{}",
         r.receiver.literal_bytes
     );
@@ -158,8 +166,14 @@ fn changes_in_large_files() {
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    names.retain(|n| n != "deep" && !edits.iter().any(|(e, _)| e == n));
+    names.retain(|n| n != "deep" && n != "small" && !edits.iter().any(|(e, _)| e == n));
     assert_eq!(names, [""; 0]);
+
+    // With `checksum` the same contents are recognized, whatever the times.
+    cfg.options.checksum = true;
+    let r = dsync::sync(&t.arg("src/"), &t.arg("dst"), &cfg).unwrap();
+    assert_eq!((r.receiver.files_transferred, r.errors()), (0, 0));
+    assert_eq!(r.receiver.literal_bytes, 0);
 }
 
 #[test]

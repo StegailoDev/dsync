@@ -13,7 +13,7 @@ You need:
 * a Linux server you can log in to with `ssh SERVER` without a password
   prompt, with `python3`, `rsync` and `curl`, and UDP port 7444 open (otherwise dsync
   goes through SSH in both of its rows);
-* 25 GB of free disk space on the client and 12 GB on the server.
+* 6 GB of free disk space on the client and 3 GB on the server.
 
 The whole set moves about 100 GB and took 50 minutes of transfer time between
 our machines. `--size=200M` makes a quick trial.
@@ -30,9 +30,10 @@ python3 report.py
 `setup.py` prints the digest of the generated data and whether it is the same as
 in the published runs. `run.py` can be interrupted and started again.
 
-The published results were measured from Windows. From a Linux client, only the
-dsync and rsync parts of these scripts have been tried so far; please
-[report](https://github.com/StegailoDev/dsync/issues) what does not work.
+The published results were measured from Windows. From a Linux client the scripts
+have been tried with 64 MB: all passed except mutagen's downloads, most of which
+did not finish. Please [report](https://github.com/StegailoDev/dsync/issues) what
+does not work.
 
 On Windows, the default WSL distribution must be able to log in to the server
 too, or rsync is left out.
@@ -63,6 +64,7 @@ not use mutagen otherwise.
 * **CPU** is the user and system time of the same processes.
 * **On the wire** is what the server's network interface received (upload) or
   sent (download) in that time. Other traffic of the server is included.
+* Before every run, both machines finish writing earlier data to disk (`sync`).
 * After every run, the destination is compared with the source by SHA-1.
 * On Windows, rsync runs in WSL 2 with its data on WSL's own disk; the other
   tools run natively.

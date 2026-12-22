@@ -4,7 +4,7 @@
 //! * control stream (bidirectional, opened by the client):
 //!   - client -> server: `HELLO`; server -> client: `HELLO_OK` or `ERROR`;
 //!   - sender -> receiver: `LIST_BEGIN`, `ENTRIES`*, `WARN`*, `LIST_END`, `BYE`;
-//!   - receiver -> sender: `PREPARE`*, `WANT`*, `WARN`*, `NOTE`*, `DONE`.
+//!   - receiver -> sender: `WANT`*, `SIG`*, `WARN`*, `NOTE`*, `DONE`.
 //! * one unidirectional stream per transferred file, opened by the sender:
 //!   `FILE`, then `DATA` / `DATA_Z` / `COPY` frames, then `END` or `FAIL`.
 //!   Large files are split into segments with a stream each. Such a stream may
@@ -35,9 +35,9 @@ pub const T_NOTE: u8 = 12;
 pub const NOTE_FILE: u8 = 0;
 pub const NOTE_DELETED: u8 = 1;
 
-/// Receiver -> sender: a `WANT` with the signature of a large file is on its
-/// way, so the sender can start reading its own version.
-pub const T_PREPARE: u8 = 13;
+/// Receiver -> sender: a part of a signature that did not come with its `WANT`
+/// because the old version of the file is still being read.
+pub const T_SIG: u8 = 13;
 
 pub const T_FILE: u8 = 20;
 pub const T_DATA: u8 = 21;
