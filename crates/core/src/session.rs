@@ -640,13 +640,14 @@ async fn open_lanes(
         }
         let primary = &lanes.connections()[0];
         let over_udp = !relay::is_pipe(primary);
-        if over_udp {
-            wait_until_long(&stats).await;
-        }
         let tcp = match probe {
             Some(probe) => probe.await.ok().and_then(Result::ok),
             None => None,
         };
+        if over_udp {
+            let long = if tcp.is_some() { LONG } else { LONG_FOR_SSH };
+            wait_until_left(&stats, long).await;
+        }
         // The session's own connection is one of them, unless it uses UDP.
         let count = cfg.connections * 2 - usize::from(!over_udp);
         match (tcp, routes.ssh) {
@@ -674,8 +675,9 @@ async fn tcp_connect(addr: SocketAddr) -> Result<TcpStream> {
     Ok(stream)
 }
 
-/// Returns once a transfer has run for a moment and has a good while to go.
-async fn wait_until_long(stats: &Stats) {
+/// Returns once a transfer has run for a moment and is expected to take at least
+/// `seconds` more.
+async fn wait_until_left(stats: &Stats, seconds: f64) {
     const TICK: Duration = Duration::from_millis(100);
     let done = || {
         stats.literal_bytes.load(Ordering::Relaxed) + stats.matched_bytes.load(Ordering::Relaxed)
@@ -694,7 +696,7 @@ async fn wait_until_long(stats: &Stats) {
             let (since, before) = samples.pop_front().expect("samples");
             let speed = now.saturating_sub(before) as f64 / since.elapsed().as_secs_f64();
             let planned = stats.bytes_planned.load(Ordering::Relaxed);
-            if speed > 0.0 && planned.saturating_sub(now) as f64 / speed >= LONG {
+            if speed > 0.0 && planned.saturating_sub(now) as f64 / speed >= seconds {
                 return;
             }
         }
@@ -849,8 +851,10 @@ async fn race_connections(
 const VIA_DIRECT: &str = "direct UDP";
 /// Bytes to transfer before a session starts to open tunnels.
 const TUNNELS_AFTER: u64 = 16 << 20;
-/// Expected rest of a transfer over UDP, in seconds, that makes them worth it.
-const LONG: f64 = 15.0;
+/// Expected rest of a transfer over UDP, in seconds, that makes TCP
+/// connections worth it, or SSH sessions.
+const LONG: f64 = 6.0;
+const LONG_FOR_SSH: f64 = 15.0;
 /// One SSH session carries at most about 2 MB per round trip, the window of
 /// OpenSSH. From this round-trip time on, a session starts twice as many.
 const FAR: Duration = Duration::from_millis(50);

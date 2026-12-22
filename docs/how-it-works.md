@@ -12,9 +12,10 @@ The client then tries two paths at once: QUIC over UDP to that port, and QUIC
 carried inside the SSH session. It takes the direct one if it comes up within
 a moment, otherwise the tunnel.
 
-Some networks slow UDP down. So when a transfer over UDP still has at least 15
+Some networks slow UDP down. So when a transfer over UDP still has at least 6
 seconds to go, dsync opens *tunnels* as well: TCP connections to the same port
-number if a firewall lets them through, otherwise more SSH sessions. All data
+number if a firewall lets them through. Otherwise it opens more SSH sessions,
+but only if at least 15 seconds are left, because they cost more. All data
 then moves to the tunnels for a few seconds, and stays there only if that was
 faster than UDP at its best. Segments of large files that are stuck on the
 abandoned path are sent again on the new one. Inside a tunnel, dsync speaks the
