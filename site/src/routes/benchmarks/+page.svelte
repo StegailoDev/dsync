@@ -1,6 +1,7 @@
 <script>
 	import { resolve } from '$app/paths';
 	import Bars from '#lib/Bars.svelte';
+	import Seo from '#lib/Seo.svelte';
 	import { REPO, megabytes, seconds } from '#lib/site.js';
 
 	let { data } = $props();
@@ -30,13 +31,10 @@
 	const format = $derived(METRICS.find(([id]) => id === metric)[2]);
 </script>
 
-<svelte:head>
-	<title>Benchmarks · dsync</title>
-	<meta
-		name="description"
-		content="dsync compared with rsync, rclone and mutagen over the internet: time, memory, CPU and traffic, with raw results and scripts to run it yourself."
-	/>
-</svelte:head>
+<Seo
+	title="Benchmarks: dsync, rsync, rclone and mutagen compared"
+	description="dsync compared with rsync, rclone and mutagen over the internet: time, memory, CPU and traffic, with raw results and scripts to run it yourself."
+/>
 
 <main class="wrap">
 	<header>

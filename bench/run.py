@@ -319,6 +319,16 @@ def measure(tool, cmd, key):
             "output": out[-600:]}
 
 
+def settle(tool):
+    """Writes what the preparation left in memory to the disks."""
+    ssh("sync")
+    if getattr(tool, "in_wsl", False):
+        wsl("sync")
+    elif not WINDOWS:
+        os.sync()
+    time.sleep(1)
+
+
 def pull_place(tool, ds):
     """Where a tool downloads to: (directory, clear, treehash, mutate)."""
     if getattr(tool, "in_wsl", False):
@@ -360,7 +370,7 @@ def run_tool(tool, ds, direction, run, expect, results):
     for phase, key in keys.items():
         if phase == "delta":
             mutate()
-            time.sleep(1)
+        settle(tool)
         row = measure(tool, cmd, key)
         record(results, {"key": key, "tool": tool.name, "dataset": ds, "direction": direction, "phase": phase,
                          "run": run, "ok": row["exit"] == 0 and digest() == expect["tree"],

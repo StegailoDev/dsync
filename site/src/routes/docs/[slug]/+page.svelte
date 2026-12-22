@@ -1,5 +1,6 @@
 <script>
 	import { resolve } from '$app/paths';
+	import Seo from '#lib/Seo.svelte';
 	import { REPO } from '#lib/site.js';
 
 	let { data } = $props();
@@ -8,10 +9,7 @@
 	const next = $derived(data.menu[index + 1]);
 </script>
 
-<svelte:head>
-	<title>{data.page.title} · dsync</title>
-	<meta name="description" content="{data.page.title}: documentation of dsync, fast file sync over QUIC." />
-</svelte:head>
+<Seo title="{data.page.title} · dsync" description={data.page.description} />
 
 <div class="docs wrap">
 	<nav aria-label="Documentation">

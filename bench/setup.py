@@ -2,7 +2,7 @@
 """Prepares a benchmark: builds dsync, downloads the other tools, generates
 the data and puts the helper scripts on the server.
 
-usage: BENCH_HOST=server python setup.py [--size=5G]
+usage: BENCH_HOST=server python setup.py [--size=1G]
 
 Safe to repeat: finished steps are skipped. See README.md.
 """

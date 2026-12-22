@@ -11,11 +11,11 @@ EXE = ".exe" if WINDOWS else ""
 
 DATASETS = ["video", "csv"]
 CSV_FILES = 1000
-FULL_SIZE = 5 << 30
-# treehash.py digests of the 5 GiB datasets used for the published results.
+FULL_SIZE = 1 << 30
+# treehash.py digests of the 1 GiB datasets used for the published results.
 PUBLISHED = {
-    "video": "f282f7593af02f2e132ac48ff211b9cb2e92bc26",
-    "csv": "41da99788b5b985013e177ceb29bbd816bed4a01",
+    "video": "c7deb108653228b21cdff57040affef03bb900e4",
+    "csv": "63e8fd2bec07a9abb4954556f28c7652aee65142",
 }
 
 MUTAGEN_VERSION = "0.18.1"
@@ -27,8 +27,9 @@ TOOLS = os.path.join(WORK, "tools")
 # Where rsync finds its copy of the data when it runs in WSL.
 WSL_DIR = os.environ.get("BENCH_WSL_DIR", "/root/dsync-bench")
 
-DSYNC = os.path.join(ROOT, "target", "release", "dsync" + EXE)
-GEN_DATASET = os.path.join(ROOT, "target", "release", "examples", "gen_dataset" + EXE)
+RELEASE = os.path.join(ROOT, os.environ.get("CARGO_TARGET_DIR", "target"), "release")
+DSYNC = os.path.join(RELEASE, "dsync" + EXE)
+GEN_DATASET = os.path.join(RELEASE, "examples", "gen_dataset" + EXE)
 MUTAGEN = os.path.join(TOOLS, "mutagen", "mutagen" + EXE)
 RCLONE = os.path.join(TOOLS, "rclone", "rclone" + EXE)
 
@@ -80,5 +81,5 @@ def treehash(path):
 def parse_size(text):
     m = re.fullmatch(r"(\d+)([MG]?)", text.upper())
     if not m:
-        sys.exit(f"not a size: {text} (examples: 5G, 200M)")
+        sys.exit(f"not a size: {text} (examples: 1G, 200M)")
     return int(m[1]) << {"": 0, "M": 20, "G": 30}[m[2]]

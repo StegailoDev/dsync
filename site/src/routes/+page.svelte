@@ -2,7 +2,23 @@
 	import { resolve } from '$app/paths';
 	import Bars from '#lib/Bars.svelte';
 	import Install from '#lib/Install.svelte';
-	import { seconds } from '#lib/site.js';
+	import Seo from '#lib/Seo.svelte';
+	import { AUTHOR, REPO, SITE, seconds } from '#lib/site.js';
+
+	const ABOUT = {
+		'@type': 'SoftwareApplication',
+		name: 'dsync',
+		description: 'Fast file sync for machines that are far apart',
+		url: `${SITE}/`,
+		image: `${SITE}/icon-512.png`,
+		applicationCategory: 'UtilitiesApplication',
+		operatingSystem: 'Linux, Windows',
+		license: `${REPO}/blob/master/LICENSE`,
+		downloadUrl: `${SITE}/releases/`,
+		sameAs: REPO,
+		offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' },
+		author: { '@type': 'Person', ...AUTHOR }
+	};
 
 	let { data } = $props();
 	const doc = (slug) => resolve('/docs/[slug]', { slug }) + '/';
@@ -27,13 +43,11 @@
 	const edited = old.map((c) => (c.id === 3 ? { ...c, w: 18, fresh: true } : c));
 </script>
 
-<svelte:head>
-	<title>dsync: fast file sync over QUIC</title>
-	<meta
-		name="description"
-		content="Copies files and directory trees to another machine over several QUIC connections and sends only what changed. A command, a Rust crate and a C library."
-	/>
-</svelte:head>
+<Seo
+	title="dsync: fast file sync for Linux and Windows, over QUIC"
+	description="Fast alternative to rsync for machines that are far apart: several connections at once, only the changes are sent. A command, a Rust crate and a C library."
+	data={ABOUT}
+/>
 
 <main>
 	<section class="wrap hero">

@@ -5,7 +5,15 @@ import { REPO } from './site.js';
 
 const files = import.meta.glob('../../../docs/*.md', { query: '?raw', import: 'default', eager: true });
 
-const ORDER = ['getting-started', 'cli', 'rust', 'c', 'how-it-works'];
+/** The pages in the menu's order, with what search engines show about them. */
+const ABOUT = {
+	'getting-started': 'Install dsync on Linux and Windows, send the first directory to another machine and get it back.',
+	cli: 'All options of the dsync command: what is copied, compared and deleted, how the two sides connect, and exit codes.',
+	rust: 'Use dsync from a Rust program: add the crate, sync directories, follow the progress and handle errors.',
+	c: 'Use dsync from C, Python and other languages through its C library: build, link, call.',
+	'how-it-works': 'How dsync works inside: QUIC over UDP, TCP or SSH, several connections, content-defined chunks, safe replacement of files.'
+};
+const ORDER = Object.keys(ABOUT);
 /** Has a page of its own, with charts. */
 const BENCHMARKS = 'benchmarks';
 
@@ -63,7 +71,7 @@ function toHtml(slug, source) {
 	return { html: marked.parse(source), sections };
 }
 
-export const render = (slug) => ({ slug, title: titleOf(slug), ...toHtml(slug, sources[slug]) });
+export const render = (slug) => ({ slug, title: titleOf(slug), description: ABOUT[slug], ...toHtml(slug, sources[slug]) });
 
 /** Some sections of docs/benchmarks.md; its tables are charts on the site. */
 export function benchmarkText(...titles) {

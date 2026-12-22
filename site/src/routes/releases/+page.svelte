@@ -1,6 +1,7 @@
 <script>
 	import { onMount } from 'svelte';
 	import Install from '#lib/Install.svelte';
+	import Seo from '#lib/Seo.svelte';
 	import { RELEASES } from '#lib/site.js';
 
 	let releases = $state(null);
@@ -44,10 +45,10 @@
 	});
 </script>
 
-<svelte:head>
-	<title>Releases · dsync</title>
-	<meta name="description" content="Install dsync with one command, or download any version for Linux and Windows." />
-</svelte:head>
+<Seo
+	title="Download dsync for Linux and Windows"
+	description="Install dsync with one command, or download any version for Linux and Windows."
+/>
 
 <main class="wrap">
 	<div>

@@ -1,8 +1,8 @@
 <script>
 	import '../app.css';
 	import { page } from '$app/state';
-	import { resolve } from '$app/paths';
-	import { REPO } from '#lib/site.js';
+	import { asset, resolve } from '$app/paths';
+	import { AUTHOR, REPO } from '#lib/site.js';
 
 	let { children } = $props();
 	const LINKS = [
@@ -15,7 +15,7 @@
 <header>
 	<div class="wrap">
 		<a class="logo" href={resolve('/')}>
-			<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h13M20 6h2M2 12h5M12 12h10M2 18h17" /></svg>
+			<img src={asset('/icon.svg')} alt="" width="28" height="28" />
 			dsync
 		</a>
 		<nav aria-label="Main">
@@ -31,7 +31,7 @@
 
 <footer>
 	<div class="wrap">
-		<p>Free software under the MIT license.</p>
+		<p>Made by <a href={AUTHOR.url} rel="author">{AUTHOR.name}</a>. Free software under the MIT license.</p>
 		<nav aria-label="Footer">
 			<a href={REPO}>Source code</a>
 			<a href="https://crates.io/crates/dsync-core">crates.io</a>
@@ -69,12 +69,6 @@
 		font-weight: 650;
 		letter-spacing: -0.03em;
 		text-decoration: none;
-	}
-	svg {
-		width: 22px;
-		stroke: var(--accent);
-		stroke-width: 3;
-		stroke-linecap: round;
 	}
 	nav {
 		display: flex;
@@ -115,8 +109,9 @@
 			font-size: 17px;
 			gap: 6px;
 		}
-		header svg {
-			width: 18px;
+		.logo img {
+			width: 24px;
+			height: 24px;
 		}
 	}
 </style>
