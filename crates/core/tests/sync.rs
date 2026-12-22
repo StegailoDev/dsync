@@ -110,6 +110,58 @@ fn copies_then_sends_only_changes() {
     assert!(same(&t.path("src/big.bin"), &t.path("dst/big.bin")));
 }
 
+/// Large files are scanned by several threads and copied ahead.
+#[test]
+fn changes_in_large_files() {
+    let t = TempDir::new("large");
+    let mut old = noise(200 << 20, 3);
+    old[90 << 20..120 << 20].fill(0);
+    type Edit = fn(&mut Vec<u8>);
+    let edits: [(&str, Edit); 6] = [
+        ("overwritten", |d| d[41 << 20..][..100_000].fill(1)),
+        ("inserted", |d| {
+            d.splice(1000..1000, *b"some new bytes");
+        }),
+        ("removed", |d| {
+            d.drain(70 << 20..95 << 20);
+        }),
+        ("shorter", |d| d.truncate(150 << 20)),
+        ("longer", |d| d.extend_from_within(..5_000_000)),
+        ("touched", |_| {}),
+    ];
+    fs::create_dir_all(t.path("dst")).unwrap();
+    for (name, edit) in &edits {
+        let mut new = old.clone();
+        edit(&mut new);
+        fs::write(t.path(&format!("dst/{name}")), &old).unwrap();
+        fs::write(t.path(&format!("src/{name}")), &new).unwrap();
+        let src = fs::File::options()
+            .write(true)
+            .open(t.path(&format!("src/{name}")))
+            .unwrap();
+        src.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30))
+            .unwrap();
+    }
+    let r = dsync::sync(&t.arg("src/"), &t.arg("dst"), &Config::default()).unwrap();
+    assert_eq!((r.receiver.files_transferred, r.errors()), (6, 0));
+    assert!(
+        r.receiver.literal_bytes < 6 << 20,
+        "{}",
+        r.receiver.literal_bytes
+    );
+    for (name, _) in &edits {
+        let (a, b) = (format!("src/{name}"), format!("dst/{name}"));
+        assert!(same(&t.path(&a), &t.path(&b)), "{name}");
+    }
+    // No temporary files are left.
+    let mut names: Vec<_> = fs::read_dir(t.path("dst"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.retain(|n| n != "deep" && !edits.iter().any(|(e, _)| e == n));
+    assert_eq!(names, [""; 0]);
+}
+
 #[test]
 fn deletes_only_when_asked_and_not_in_a_dry_run() {
     let t = TempDir::new("delete");

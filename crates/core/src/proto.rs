@@ -4,7 +4,7 @@
 //! * control stream (bidirectional, opened by the client):
 //!   - client -> server: `HELLO`; server -> client: `HELLO_OK` or `ERROR`;
 //!   - sender -> receiver: `LIST_BEGIN`, `ENTRIES`*, `WARN`*, `LIST_END`, `BYE`;
-//!   - receiver -> sender: `WANT`*, `WARN`*, `NOTE`*, `DONE`.
+//!   - receiver -> sender: `PREPARE`*, `WANT`*, `WARN`*, `NOTE`*, `DONE`.
 //! * one unidirectional stream per transferred file, opened by the sender:
 //!   `FILE`, then `DATA` / `DATA_Z` / `COPY` frames, then `END` or `FAIL`.
 
@@ -12,7 +12,7 @@ use crate::error::Result;
 use crate::wire::{Dec, Frame};
 use crate::{bail, err};
 
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 pub const MAGIC: &[u8; 4] = b"DSYN";
 pub const ALPN: &[u8] = b"dsync/1";
 
@@ -33,6 +33,10 @@ pub const T_NOTE: u8 = 12;
 pub const NOTE_FILE: u8 = 0;
 pub const NOTE_DELETED: u8 = 1;
 
+/// Receiver -> sender: a `WANT` with the signature of a large file is on its
+/// way, so the sender can start reading its own version.
+pub const T_PREPARE: u8 = 13;
+
 pub const T_FILE: u8 = 20;
 pub const T_DATA: u8 = 21;
 pub const T_DATA_Z: u8 = 22;
@@ -40,7 +44,8 @@ pub const T_COPY: u8 = 23;
 pub const T_END: u8 = 24;
 pub const T_FAIL: u8 = 25;
 
-/// Transfer mode announced in `FILE`.
+/// Transfer mode announced in `FILE`. `END` has the hash of the contents or,
+/// for a delta, the hash of the hashes of all copied chunks and `DATA` frames.
 pub const MODE_FULL: u8 = 0;
 pub const MODE_DELTA: u8 = 1;
 pub const MODE_UNCHANGED: u8 = 2;

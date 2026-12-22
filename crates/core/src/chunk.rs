@@ -6,8 +6,18 @@
 //! sends the chunk hashes; the sender chunks the new copy and replaces every
 //! chunk the receiver already has with a reference.
 
+//!
+//! Large files are scanned by several threads. Every thread starts at a fixed
+//! offset, which is rarely a boundary, but soon finds the same boundaries as a
+//! scan from the start would. [`scan`] redoes the few chunks in between, so the
+//! result does not depend on the number of threads.
+
+use crate::bail;
 use crate::error::Result;
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const fn gear_table() -> [u64; 256] {
     let mut table = [0u64; 256];
@@ -77,20 +87,36 @@ impl Chunker {
             i = n;
         }
         while i < data.len() {
-            self.hash = (self.hash << 1).wrapping_add(GEAR[data[i] as usize]);
-            self.len += 1;
-            i += 1;
-            if self.len >= self.min {
-                let mask = if self.len < self.avg {
-                    self.mask_s
-                } else {
-                    self.mask_l
-                };
-                if self.hash & mask == 0 || self.len >= self.max {
-                    self.hash = 0;
-                    self.len = 0;
-                    return Some(i);
+            let (until, mask) = if self.len + 1 < self.min {
+                (self.min - 1, None)
+            } else if self.len + 1 < self.avg {
+                (self.avg - 1, Some(self.mask_s))
+            } else {
+                (self.max, Some(self.mask_l))
+            };
+            let part = &data[i..data.len().min(i + until - self.len)];
+            let mut hash = self.hash;
+            let mut roll = |b: &u8| {
+                hash = (hash << 1).wrapping_add(GEAR[*b as usize]);
+                hash
+            };
+            let found = match mask {
+                None => {
+                    part.iter().for_each(|b| {
+                        roll(b);
+                    });
+                    None
                 }
+                Some(mask) => part.iter().position(|b| roll(b) & mask == 0),
+            };
+            let n = found.map_or(part.len(), |at| at + 1);
+            self.hash = hash;
+            self.len += n;
+            i += n;
+            if found.is_some() || self.len >= self.max {
+                self.hash = 0;
+                self.len = 0;
+                return Some(i);
             }
         }
         None
@@ -101,62 +127,231 @@ impl Chunker {
     }
 }
 
+pub type Hash = [u8; 32];
+/// The part of a chunk's hash that signatures carry.
 pub type ChunkHash = [u8; 16];
 
-pub fn chunk_hash(data: &[u8]) -> ChunkHash {
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&blake3::hash(data).as_bytes()[..16]);
-    out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    /// Offset of the first byte after the chunk.
+    pub end: u64,
+    pub hash: Hash,
 }
 
-/// Signature of a basis file: chunk hashes plus their offsets (offsets stay
-/// local to the receiver; only hashes go on the wire).
-pub struct Signature {
-    pub avg_bits: u8,
-    pub hashes: Vec<ChunkHash>,
-    /// `offsets[i]..offsets[i + 1]` is chunk `i`; has `hashes.len() + 1` items.
-    pub offsets: Vec<u64>,
+impl Chunk {
+    pub fn short_hash(&self) -> ChunkHash {
+        self.hash[..16].try_into().expect("16 bytes")
+    }
 }
 
-pub fn signature(reader: &mut impl Read, avg_bits: u8) -> Result<Signature> {
-    let mut chunker = Chunker::new(avg_bits);
-    let mut buf = vec![0u8; 1 << 20];
-    let mut hasher = blake3::Hasher::new();
-    let mut hashes = Vec::new();
-    let mut offsets = vec![0u64];
-    let mut pos = 0u64;
-    loop {
-        let n = read_full(reader, &mut buf)?;
-        if n == 0 {
-            break;
+/// What one thread scans at a time. Much larger than any chunk.
+const REGION: u64 = 64 << 20;
+const MAX_THREADS: usize = 8;
+
+/// Cuts the first `size` bytes of `file` into chunks and passes them on in
+/// order. With `copy`, also writes what it reads to the same place there.
+pub fn scan(
+    file: &File,
+    size: u64,
+    avg_bits: u8,
+    copy: Option<&File>,
+    mut emit: impl FnMut(Chunk) -> Result<()>,
+) -> Result<()> {
+    let regions = size.div_ceil(REGION);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_THREADS)
+        .min(regions as usize);
+    if threads < 2 {
+        let mut cutter = Cutter::new(file, 0, size, size, avg_bits, copy);
+        while let Some(chunk) = cutter.next()? {
+            emit(chunk)?;
         }
-        let mut data = &buf[..n];
-        while let Some(cut) = chunker.next_cut(data) {
-            hasher.update(&data[..cut]);
-            pos += cut as u64;
-            push_hash(&mut hashes, &hasher);
-            offsets.push(pos);
-            hasher.reset();
-            data = &data[cut..];
+        return Ok(());
+    }
+    let next = AtomicU64::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        // Moved in here so that threads stop when this one is done early.
+        let rx = rx;
+        for _ in 0..threads {
+            let (tx, next) = (tx.clone(), &next);
+            s.spawn(move || {
+                loop {
+                    let k = next.fetch_add(1, Relaxed);
+                    if k >= regions {
+                        return;
+                    }
+                    let start = k * REGION;
+                    let end = (start + REGION).min(size);
+                    let mut cutter = Cutter::new(file, start, end, size, avg_bits, copy);
+                    let mut chunks = Vec::new();
+                    let result = loop {
+                        match cutter.next() {
+                            Ok(Some(c)) => chunks.push(c),
+                            Ok(None) => break Ok(chunks),
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    if tx.send((k, result)).is_err() {
+                        return;
+                    }
+                }
+            });
         }
-        hasher.update(data);
-        pos += data.len() as u64;
-    }
-    if chunker.pending() > 0 {
-        push_hash(&mut hashes, &hasher);
-        offsets.push(pos);
-    }
-    Ok(Signature {
-        avg_bits,
-        hashes,
-        offsets,
+        drop(tx);
+        let mut early = BTreeMap::new();
+        // End of the last chunk passed on.
+        let mut pos = 0;
+        for k in 0..regions {
+            let chunks: Vec<Chunk> = loop {
+                if let Some(result) = early.remove(&k) {
+                    break result;
+                }
+                match rx.recv() {
+                    Ok((k, result)) => early.insert(k, result),
+                    Err(_) => bail!("scan stopped"),
+                };
+            }?;
+            let region_end = ((k + 1) * REGION).min(size);
+            let mut good = 0;
+            if pos != k * REGION {
+                good = chunks.len();
+                let mut cutter = Cutter::new(file, pos, size, size, avg_bits, None);
+                while pos < region_end {
+                    let Some(chunk) = cutter.next()? else { break };
+                    emit(chunk)?;
+                    pos = chunk.end;
+                    if let Ok(i) = chunks.binary_search_by_key(&pos, |c| c.end) {
+                        good = i + 1;
+                        break;
+                    }
+                }
+            }
+            for chunk in &chunks[good..] {
+                emit(*chunk)?;
+                pos = chunk.end;
+            }
+        }
+        Ok(())
     })
 }
 
-fn push_hash(hashes: &mut Vec<ChunkHash>, hasher: &blake3::Hasher) {
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-    hashes.push(out);
+/// Reads part of a file and cuts it into chunks.
+struct Cutter<'a> {
+    file: &'a File,
+    copy: Option<&'a File>,
+    chunker: Chunker,
+    hasher: blake3::Hasher,
+    buf: Vec<u8>,
+    /// The unused part of `buf`.
+    at: usize,
+    len: usize,
+    /// Offset in the file of the next byte to use.
+    pos: u64,
+    end: u64,
+    /// The file ends at `end`, and with it the last chunk.
+    closed: bool,
+}
+
+impl<'a> Cutter<'a> {
+    fn new(
+        file: &'a File,
+        pos: u64,
+        end: u64,
+        size: u64,
+        avg_bits: u8,
+        copy: Option<&'a File>,
+    ) -> Self {
+        Self {
+            file,
+            copy,
+            chunker: Chunker::new(avg_bits),
+            hasher: blake3::Hasher::new(),
+            buf: vec![0; (end - pos).min(1 << 20) as usize],
+            at: 0,
+            len: 0,
+            pos,
+            end,
+            closed: end == size,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<Chunk>> {
+        loop {
+            if self.at == self.len {
+                self.at = 0;
+                self.len = (self.end - self.pos).min(self.buf.len() as u64) as usize;
+                if self.len == 0 {
+                    let open = self.chunker.pending() > 0 && self.closed;
+                    self.closed = false;
+                    return Ok(open.then(|| self.chunk()));
+                }
+                read_at(self.file, &mut self.buf[..self.len], self.pos)?;
+                if let Some(copy) = self.copy {
+                    write_at(copy, &self.buf[..self.len], self.pos)?;
+                }
+            }
+            let data = &self.buf[self.at..self.len];
+            let cut = self.chunker.next_cut(data);
+            let used = cut.unwrap_or(data.len());
+            self.hasher.update(&data[..used]);
+            self.at += used;
+            self.pos += used as u64;
+            if cut.is_some() {
+                return Ok(Some(self.chunk()));
+            }
+        }
+    }
+
+    fn chunk(&mut self) -> Chunk {
+        let hash = *self.hasher.finalize().as_bytes();
+        self.hasher.reset();
+        Chunk {
+            end: self.pos,
+            hash,
+        }
+    }
+}
+
+/// Reads exactly `buf.len()` bytes. The file's own position is undefined
+/// afterwards.
+#[cfg(unix)]
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+pub fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+pub fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
 }
 
 /// Like `read_exact` but tolerates EOF; returns the number of bytes read.
@@ -197,21 +392,58 @@ mod tests {
         assert_eq!(avg_bits_for(u64::MAX), MAX_AVG_BITS);
     }
 
+    fn temp(name: &str, data: &[u8]) -> File {
+        let path = std::env::temp_dir().join(format!("dsync-{name}-{}", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        // Read and write, and gone when closed (on Windows: left behind).
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        file
+    }
+
+    fn all(file: &File, size: usize, bits: u8, copy: Option<&File>) -> Vec<Chunk> {
+        let mut chunks = Vec::new();
+        scan(file, size as u64, bits, copy, |c| {
+            chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+        chunks
+    }
+
     #[test]
     fn chunks_cover_input_and_survive_insertions() {
         let data = pseudo_random(4 << 20, 7);
-        let sig = signature(&mut &data[..], 13).unwrap();
-        assert_eq!(*sig.offsets.last().unwrap(), data.len() as u64);
+        let old = all(&temp("old", &data), data.len(), 13, None);
+        assert_eq!(old.last().unwrap().end, data.len() as u64);
         let mut edited = data.clone();
         edited.splice(1_000_000..1_000_000, b"inserted bytes".iter().copied());
-        let sig2 = signature(&mut &edited[..], 13).unwrap();
-        let known: std::collections::HashSet<_> = sig.hashes.iter().collect();
-        let reused = sig2.hashes.iter().filter(|h| known.contains(h)).count();
-        assert!(
-            reused + 3 >= sig2.hashes.len(),
-            "reused {reused} of {}",
-            sig2.hashes.len()
-        );
+        let new = all(&temp("new", &edited), edited.len(), 13, None);
+        let known: std::collections::HashSet<_> = old.iter().map(|c| c.hash).collect();
+        let reused = new.iter().filter(|c| known.contains(&c.hash)).count();
+        assert!(reused + 3 >= new.len(), "reused {reused} of {}", new.len());
+    }
+
+    #[test]
+    fn threads_find_the_same_chunks() {
+        // Noise, a long run without natural boundaries, and noise again.
+        let mut data = pseudo_random(150 << 20, 11);
+        data[70 << 20..100 << 20].fill(0);
+        data.truncate((150 << 20) - 12_345);
+        let file = temp("threads", &data);
+        for bits in [13, 19] {
+            let size = data.len() as u64;
+            let mut cutter = Cutter::new(&file, 0, size, size, bits, None);
+            let mut one = Vec::new();
+            while let Some(c) = cutter.next().unwrap() {
+                one.push(c);
+            }
+            let copy = temp("copy", &[]);
+            assert!(all(&file, data.len(), bits, Some(&copy)) == one);
+            let mut copied = vec![0; data.len()];
+            read_at(&copy, &mut copied, 0).unwrap();
+            assert!(copied == data);
+        }
     }
 
     #[test]

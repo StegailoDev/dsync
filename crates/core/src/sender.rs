@@ -1,6 +1,6 @@
 //! Source side of a session: announces the file list and streams file data.
 
-use crate::chunk::{self, ChunkHash, Chunker};
+use crate::chunk::{self, Chunk, ChunkHash};
 use crate::error::{Context, Result};
 use crate::event::{Event, Events};
 use crate::lanes::Lanes;
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc::Receiver};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 
@@ -91,15 +91,39 @@ pub async fn run_sender(
     }
     let tree = Arc::new(tree);
     let list_task = tokio::spawn(send_list(cs, tree.clone()));
+    let path_choice = {
+        let lanes = lanes.clone();
+        tokio::spawn(async move { lanes.choose_path().await })
+    };
 
     let semaphore = Arc::new(Semaphore::new(opts.jobs.max(1)));
     let mut tasks = tokio::task::JoinSet::new();
     let mut buf = Vec::new();
+    let abs_path = |entry: &Entry| {
+        if tree.single_file {
+            Ok(tree.base.join(&entry.path))
+        } else {
+            join_safe(&tree.base, &entry.path)
+        }
+    };
+    // One at a time: a scan uses several threads itself.
+    let scanning = Arc::new(Semaphore::new(1));
+    let mut scans = HashMap::new();
     let receiver_totals = loop {
         let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
             bail!("receiver closed the control stream unexpectedly");
         };
         match ty {
+            T_PREPARE => {
+                let mut d = Dec::new(&buf);
+                let (index, bits) = (d.var()?, d.u8()?);
+                let entry = tree
+                    .entries
+                    .get(index as usize)
+                    .filter(|e| e.kind == Kind::File)
+                    .ok_or_else(|| err!("receiver asked for an invalid entry"))?;
+                scans.insert(index, prepare(abs_path(entry)?, bits, scanning.clone()));
+            }
             T_WANT => {
                 let want = Arc::new(Want::decode(&buf)?);
                 let entry = tree
@@ -110,11 +134,8 @@ pub async fn run_sender(
                     .clone();
                 Stats::add(&stats.files_planned, 1);
                 Stats::add(&stats.bytes_planned, entry.size);
-                let abs = if tree.single_file {
-                    tree.base.join(&entry.path)
-                } else {
-                    join_safe(&tree.base, &entry.path)?
-                };
+                let abs = abs_path(&entry)?;
+                let mut scan = scans.remove(&want.index);
                 let whole = want.check.is_none() && want.sig.is_none();
                 let segments = if whole && entry.size > 2 * SEGMENT {
                     entry.size.div_ceil(SEGMENT)
@@ -140,9 +161,11 @@ pub async fn run_sender(
                     let rel = entry.path.clone();
                     let abs = abs.clone();
                     let events = events.clone();
+                    let scan = scan.take();
                     tasks.spawn(async move {
                         let result =
-                            send_file(&lanes, want, part, rel.clone(), abs, opts, stats).await;
+                            send_file(&lanes, want, part, rel.clone(), abs, scan, opts, stats)
+                                .await;
                         drop(permit);
                         if matches!(result, Ok(true)) && part.offset == 0 {
                             events.emit(Event::File(&rel));
@@ -171,6 +194,7 @@ pub async fn run_sender(
     while let Some(done) = tasks.join_next().await {
         done??;
     }
+    path_choice.abort();
     let mut cs = list_task.await??;
     let mut bye = Frame::new(T_BYE);
     stats.totals().encode(&mut bye);
@@ -229,22 +253,52 @@ struct Part {
     size: u64,
 }
 
+/// Chunks of a file and their number of bytes, while it is being scanned.
+type Scan = (u64, Receiver<Result<Chunk>>);
+
+/// Starts to cut a file into chunks, for a delta that will be asked for.
+fn prepare(abs: PathBuf, bits: u8, scanning: Arc<Semaphore>) -> Option<Scan> {
+    // Whatever goes wrong here is reported when the file is sent.
+    let file = File::open(abs).ok()?;
+    let size = file.metadata().ok()?.len();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tokio::spawn(async move {
+        let Ok(_permit) = scanning.acquire_owned().await else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || scan_into(&file, size, bits, &tx)).await;
+    });
+    Some((size, rx))
+}
+
+fn scan_into(file: &File, size: u64, bits: u8, tx: &std::sync::mpsc::Sender<Result<Chunk>>) {
+    let result = chunk::scan(file, size, bits, None, |c| {
+        tx.send(Ok(c)).map_err(|_| err!("not needed"))
+    });
+    if let Err(e) = result {
+        let _ = tx.send(Err(e));
+    }
+}
+
 /// Returns `false` when nothing was sent: the file could not be read (the
 /// receiver is told) or is the same at the receiver.
+#[allow(clippy::too_many_arguments)]
 async fn send_file(
     lanes: &Lanes,
     want: Arc<Want>,
     part: Part,
     rel: String,
     abs: PathBuf,
+    scan: Option<Option<Scan>>,
     opts: Arc<Options>,
     stats: Arc<Stats>,
 ) -> Result<bool> {
     let (conn, _lane) = lanes.pick();
     let mut stream = conn.open_uni().await?;
     let (tx, mut rx) = mpsc::channel::<Bytes>(2);
-    let producer =
-        tokio::task::spawn_blocking(move || produce(&want, part, rel, abs, &opts, &stats, &tx));
+    let producer = tokio::task::spawn_blocking(move || {
+        produce(&want, part, rel, abs, scan.flatten(), &opts, &stats, &tx)
+    });
     while let Some(frame) = rx.recv().await {
         stream.write_chunk(frame).await?;
     }
@@ -301,11 +355,13 @@ impl Out<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn produce(
     want: &Want,
     part: Part,
     rel: String,
     abs: PathBuf,
+    scan: Option<Scan>,
     opts: &Options,
     stats: &Stats,
     tx: &mpsc::Sender<Bytes>,
@@ -326,7 +382,7 @@ fn produce(
         skip: 0,
         started: false,
     };
-    let result = produce_inner(want, part, &rel, &abs, &mut out);
+    let result = produce_inner(want, part, &rel, &abs, scan, &mut out);
     match result {
         Ok(false) => {
             Stats::add(&stats.files_unchanged, 1);
@@ -385,6 +441,7 @@ fn produce_inner(
     part: Part,
     rel: &str,
     abs: &Path,
+    scan: Option<Scan>,
     out: &mut Out<'_>,
 ) -> Result<bool> {
     let mut file = File::open(abs).with_ctx(|| format!("cannot open {}", abs.display()))?;
@@ -405,9 +462,9 @@ fn produce_inner(
         }
         file.seek(SeekFrom::Start(0))?;
     }
-    let mut hasher = blake3::Hasher::new();
-    match &want.sig {
+    let hash = match &want.sig {
         None => {
+            let mut hasher = blake3::Hasher::new();
             out.send(header(MODE_FULL))?;
             let mut buf = vec![0u8; BLOCK];
             let mut reader: Box<dyn std::io::Read> = if part.count > 1 {
@@ -424,14 +481,22 @@ fn produce_inner(
                 hasher.update(&buf[..n]);
                 out.data(&buf[..n])?;
             }
+            hasher.finalize()
         }
         Some((bits, hashes)) => {
             out.send(header(MODE_DELTA))?;
-            send_delta(&mut file, *bits, hashes, &mut hasher, out)?;
+            let mut delta = Delta::new(&file, hashes, out);
+            match scan {
+                Some((size, chunks)) if size == meta.len() => {
+                    chunks.iter().try_for_each(|c| delta.chunk(c?))?;
+                }
+                _ => chunk::scan(&file, meta.len(), *bits, None, |c| delta.chunk(c))?,
+            }
+            delta.finish(meta.len())?
         }
-    }
+    };
     let mut end = Frame::new(T_END);
-    end.raw(hasher.finalize().as_bytes());
+    end.raw(hash.as_bytes());
     out.send(end)?;
     Ok(true)
 }
@@ -449,103 +514,104 @@ pub fn hash_reader(reader: &mut impl std::io::Read) -> Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-struct DeltaState<'a, 'o> {
+/// Turns the chunks of a file into references to the receiver's chunks and
+/// literal data.
+struct Delta<'a, 'o> {
+    file: &'a File,
     out: &'a mut Out<'o>,
-    index: HashMap<ChunkHash, u32>,
-    literal: Vec<u8>,
-    copy: Option<(u32, u32)>,
+    known: &'a [ChunkHash],
+    index: HashMap<ChunkHash, usize>,
+    /// End of the chunks seen so far.
+    pos: u64,
+    /// Where the bytes start that are still to be sent. They end at `pos`.
+    literal: u64,
+    /// First and number of the receiver's chunks still to be referred to.
+    copy: (usize, usize),
+    /// Hash of the hashes, see `MODE_DELTA`.
+    hasher: blake3::Hasher,
+    buf: Vec<u8>,
 }
 
-impl DeltaState<'_, '_> {
-    fn chunk(&mut self, data: &[u8]) -> Result<()> {
-        match self.index.get(&chunk::chunk_hash(data)) {
-            Some(&idx) => {
+impl<'a, 'o> Delta<'a, 'o> {
+    fn new(file: &'a File, known: &'a [ChunkHash], out: &'a mut Out<'o>) -> Self {
+        let mut index = HashMap::with_capacity(known.len());
+        for (i, h) in known.iter().enumerate() {
+            index.entry(*h).or_insert(i);
+        }
+        Self {
+            file,
+            out,
+            known,
+            index,
+            pos: 0,
+            literal: 0,
+            copy: (0, 0),
+            hasher: blake3::Hasher::new(),
+            buf: Vec::new(),
+        }
+    }
+
+    fn chunk(&mut self, chunk: Chunk) -> Result<()> {
+        let len = chunk.end - self.pos;
+        let hash = chunk.short_hash();
+        // Of several equal chunks, the one that continues the last reference.
+        let next = self.copy.0 + self.copy.1;
+        let found = if self.known.get(next) == Some(&hash) {
+            Some(next)
+        } else {
+            self.index.get(&hash).copied()
+        };
+        match found {
+            Some(i) => {
                 self.flush_literal()?;
-                match &mut self.copy {
-                    Some((start, count)) if *start + *count == idx => *count += 1,
-                    _ => {
-                        self.flush_copy()?;
-                        self.copy = Some((idx, 1));
-                    }
+                if i != next {
+                    self.flush_copy()?;
+                    self.copy = (i, 0);
                 }
-                Stats::add(&self.out.stats.matched_bytes, data.len() as u64);
+                self.copy.1 += 1;
+                self.hasher.update(&chunk.hash);
+                Stats::add(&self.out.stats.matched_bytes, len);
+                self.literal = chunk.end;
             }
-            None => {
-                self.flush_copy()?;
-                self.literal.extend_from_slice(data);
-                if self.literal.len() >= BLOCK {
-                    self.flush_literal()?;
-                }
-            }
+            None => self.flush_copy()?,
+        }
+        self.pos = chunk.end;
+        if self.pos - self.literal >= 4 << 20 {
+            self.flush_literal()?;
         }
         Ok(())
     }
 
+    /// Later references continue after this one, so its end stays known.
     fn flush_copy(&mut self) -> Result<()> {
-        if let Some((start, count)) = self.copy.take() {
+        let (start, count) = self.copy;
+        if count > 0 {
             let mut f = Frame::new(T_COPY);
-            f.var(u64::from(start)).var(u64::from(count));
+            f.var(start as u64).var(count as u64);
             self.out.send(f)?;
+            self.copy = (start + count, 0);
         }
         Ok(())
     }
 
     fn flush_literal(&mut self) -> Result<()> {
-        if self.literal.is_empty() {
-            return Ok(());
+        while self.literal < self.pos {
+            let n = (self.pos - self.literal).min(BLOCK as u64);
+            self.buf.resize(n as usize, 0);
+            chunk::read_at(self.file, &mut self.buf, self.literal)?;
+            self.hasher.update(blake3::hash(&self.buf).as_bytes());
+            self.out.data(&self.buf)?;
+            self.literal += n;
         }
-        let literal = std::mem::take(&mut self.literal);
-        for piece in literal.chunks(BLOCK) {
-            self.out.data(piece)?;
-        }
-        self.literal = literal;
-        self.literal.clear();
         Ok(())
     }
-}
 
-fn send_delta(
-    file: &mut File,
-    bits: u8,
-    hashes: &[ChunkHash],
-    hasher: &mut blake3::Hasher,
-    out: &mut Out<'_>,
-) -> Result<()> {
-    let mut index = HashMap::with_capacity(hashes.len());
-    for (i, h) in hashes.iter().enumerate() {
-        index.entry(*h).or_insert(i as u32);
-    }
-    let mut state = DeltaState {
-        out,
-        index,
-        literal: Vec::with_capacity(BLOCK * 2),
-        copy: None,
-    };
-    let mut chunker = Chunker::new(bits);
-    let mut cur = Vec::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = chunk::read_full(file, &mut buf)?;
-        if n == 0 {
-            break;
+    fn finish(mut self, size: u64) -> Result<blake3::Hash> {
+        if self.pos != size {
+            bail!("could not be read completely");
         }
-        let mut data = &buf[..n];
-        hasher.update(data);
-        while let Some(cut) = chunker.next_cut(data) {
-            if cur.is_empty() {
-                state.chunk(&data[..cut])?;
-            } else {
-                cur.extend_from_slice(&data[..cut]);
-                state.chunk(&cur)?;
-                cur.clear();
-            }
-            data = &data[cut..];
-        }
-        cur.extend_from_slice(data);
+        self.flush_literal()?;
+        self.flush_copy()?;
+        Ok(self.hasher.finalize())
     }
-    if !cur.is_empty() {
-        state.chunk(&cur)?;
-    }
-    state.flush_literal()?;
-    state.flush_copy()
 }

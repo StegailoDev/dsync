@@ -6,7 +6,7 @@ use crate::event::Events;
 use crate::lanes::{self, Lanes, SessionId};
 use crate::proto::*;
 use crate::receiver::run_receiver;
-use crate::relay::PipeSocket;
+use crate::relay::{PIPE_CLIENT, PIPE_SERVER, PipeSocket};
 use crate::scan::join_safe;
 use crate::sender::run_sender;
 use crate::stats::{Stats, report_progress};
@@ -24,14 +24,6 @@ use std::time::{Duration, Instant};
 /// Default UDP port of the daemon, and the first one tried by servers
 /// started over SSH.
 pub const DEFAULT_PORT: u16 = 7444;
-const PIPE_CLIENT: SocketAddr = SocketAddr::new(
-    std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)),
-    1,
-);
-const PIPE_SERVER: SocketAddr = SocketAddr::new(
-    std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3)),
-    1,
-);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_GRACE: Duration = Duration::from_millis(300);
@@ -401,8 +393,15 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             });
             let extra = cfg.connections.saturating_sub(1);
             routes = match (direct, ssh) {
-                (true, _) => vec![udp; extra],
-                (false, Some(ssh)) => vec![ssh; extra],
+                (true, ssh) => {
+                    let mut routes = vec![udp; extra];
+                    // For a long transfer, see `lanes`.
+                    if let Some(ssh) = ssh.filter(|_| cfg.transport == TransportMode::Auto) {
+                        routes.extend(vec![ssh; cfg.connections * SSH_LANES]);
+                    }
+                    routes
+                }
+                (false, Some(ssh)) => vec![ssh; cfg.connections * SSH_LANES - 1],
                 (false, None) => Vec::new(),
             };
             child = Some(boot.child);
@@ -609,6 +608,7 @@ async fn open_lanes(
     extra: Arc<ExtraLanes>,
     stats: Arc<Stats>,
 ) {
+    let over_udp = !crate::relay::is_pipe(&lanes.connections()[0]);
     let cfg = Arc::new(cfg);
     let token = Arc::new(token);
     let mut tasks = tokio::task::JoinSet::new();
@@ -627,6 +627,9 @@ async fn open_lanes(
                 while stats.bytes_planned.load(Ordering::Relaxed) < SSH_LANES_AFTER {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
+                if over_udp {
+                    wait_until_long(&stats).await;
+                }
             }
             match open_lane(&route, &cfg, &token, id, &extra).await {
                 Ok(conn) => lanes.add(conn),
@@ -637,6 +640,31 @@ async fn open_lanes(
         });
     }
     while tasks.join_next().await.is_some() {}
+}
+
+/// Returns once a transfer has run for a moment and has a good while to go.
+async fn wait_until_long(stats: &Stats) {
+    const TICK: Duration = Duration::from_millis(250);
+    let done = || {
+        stats.literal_bytes.load(Ordering::Relaxed) + stats.matched_bytes.load(Ordering::Relaxed)
+    };
+    let mut samples = std::collections::VecDeque::from([done()]);
+    loop {
+        tokio::time::sleep(TICK).await;
+        let now = done();
+        samples.push_back(now);
+        // The speed of the last two seconds.
+        if samples.len() > 8 {
+            let speed = (now - samples.pop_front().expect("samples")) / 2;
+            let left = stats
+                .bytes_planned
+                .load(Ordering::Relaxed)
+                .saturating_sub(now);
+            if speed > 0 && left / speed >= SSH_LANES_SECONDS {
+                return;
+            }
+        }
+    }
 }
 
 async fn open_lane(
@@ -774,6 +802,11 @@ async fn race_connections(
 const VIA_DIRECT: &str = "direct UDP";
 /// Bytes to transfer before a tunnelled session starts extra SSH sessions.
 const SSH_LANES_AFTER: u64 = 16 << 20;
+/// Expected rest of a transfer over UDP that makes them worth starting there.
+const SSH_LANES_SECONDS: u64 = 15;
+/// SSH sessions for every configured connection. One carries at most about 2 MB
+/// per round trip, the window of OpenSSH.
+const SSH_LANES: usize = 2;
 const ABANDONED: &str = "session abandoned before the handshake";
 
 /// Handles one incoming session on the server side.

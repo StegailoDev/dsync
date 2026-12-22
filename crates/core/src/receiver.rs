@@ -2,7 +2,7 @@
 //! files, requests what is missing or different, and installs verified files
 //! atomically.
 
-use crate::chunk;
+use crate::chunk::{self, Chunk, read_at, write_at};
 use crate::error::{Context, Result};
 use crate::event::{Event, Events};
 use crate::lanes::Lanes;
@@ -15,23 +15,77 @@ use crate::{bail, err};
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 /// Files smaller than this are always sent whole.
 const DELTA_MIN_SIZE: u64 = 64 * 1024;
 const MAX_DECOMPRESSED: usize = 8 * 1024 * 1024;
 /// Threads hashing local files to plan delta transfers.
 const PLANNERS: usize = 4;
+/// From this size on, a file that gets a delta is copied while it is hashed,
+/// so that usually only the changes are left to write, and the sender is told
+/// to start reading.
+const LARGE: u64 = 32 << 20;
+/// Large files copied ahead. Each needs disk space for a second copy.
+const LARGE_AT_ONCE: usize = 2;
 
 struct Planned {
     target: PathBuf,
     size: u64,
-    /// Basis file and its chunk offsets when a delta was requested.
-    basis: Option<(PathBuf, Vec<u64>)>,
+    /// What a delta refers to, when one was requested.
+    basis: Option<Basis>,
+}
+
+/// The old version of a file.
+struct Basis {
+    chunks: Vec<Chunk>,
+    /// A copy of it, for large files.
+    copy: Option<Temp>,
+}
+
+/// A temporary file, deleted when dropped.
+struct Temp {
+    path: PathBuf,
+    file: Option<File>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Temp {
+    fn new(target: &Path) -> Result<Self> {
+        let path = temp_path(target);
+        let file = File::create(&path).with_ctx(|| format!("cannot create {}", path.display()))?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            _permit: None,
+        })
+    }
+
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("open until dropped")
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // Windows deletes only closed files. After an installation there is
+        // nothing left under this name.
+        self.file = None;
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Wakes up planners that wait for their turn when a session ends early.
+struct CloseOnDrop(Arc<Semaphore>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 struct Shared {
@@ -40,6 +94,7 @@ struct Shared {
     plans: Mutex<HashMap<u64, Planned>>,
     /// Files arriving in several segments, by list index.
     assemblies: Mutex<HashMap<u64, Arc<Mutex<Assembly>>>>,
+    large: Arc<Semaphore>,
     events: Events,
 }
 
@@ -149,8 +204,10 @@ pub async fn run_receiver(
         stats: stats.clone(),
         plans: Mutex::new(HashMap::new()),
         assemblies: Mutex::new(HashMap::new()),
+        large: Arc::new(Semaphore::new(LARGE_AT_ONCE)),
         events: events.clone(),
     });
+    let _large = CloseOnDrop(shared.large.clone());
     let excludes = Excludes::new(&opts.excludes);
 
     // Control-stream writer, fed by the planner and the main loop.
@@ -513,9 +570,10 @@ fn planner(
             break;
         };
         let mut f = Frame::new(T_WANT);
+        let bits = chunk::avg_bits_for(item.size);
         let mut flags = 0u8;
         let mut check_hash = None;
-        let mut signature = None;
+        let mut basis = None;
         if item.check || item.basis {
             match File::open(&item.target) {
                 Ok(mut file) => {
@@ -525,9 +583,17 @@ fn planner(
                         file.seek(SeekFrom::Start(0))?;
                     }
                     if item.basis {
-                        let bits = chunk::avg_bits_for(item.size);
-                        signature = Some(chunk::signature(&mut file, bits)?);
-                        flags |= WANT_SIG;
+                        match read_basis(&item, &file, bits, shared, ctrl_tx) {
+                            Ok(b) => {
+                                basis = Some(b);
+                                flags |= WANT_SIG;
+                            }
+                            Err(e) if shared.large.is_closed() => return Err(e),
+                            // Then the whole file is sent.
+                            Err(e) => shared
+                                .events
+                                .warn(format!("cannot use the old version of {}: {e}", item.path)),
+                        }
                     }
                 }
                 Err(e) => shared
@@ -539,13 +605,12 @@ fn planner(
         if let Some(h) = check_hash {
             f.raw(&h);
         }
-        let basis = signature.map(|sig| {
-            f.u8(sig.avg_bits).var(sig.hashes.len() as u64);
-            for h in &sig.hashes {
-                f.raw(h);
+        if let Some(basis) = &basis {
+            f.u8(bits).var(basis.chunks.len() as u64);
+            for chunk in &basis.chunks {
+                f.raw(&chunk.short_hash());
             }
-            (item.target.clone(), sig.offsets)
-        });
+        }
         shared.plans.lock().expect("plans lock").insert(
             item.index,
             Planned {
@@ -560,6 +625,38 @@ fn planner(
         sent += 1;
     }
     Ok(sent)
+}
+
+/// Cuts the old version of a file into chunks.
+fn read_basis(
+    item: &PlanItem,
+    file: &File,
+    bits: u8,
+    shared: &Shared,
+    ctrl_tx: &mpsc::Sender<Bytes>,
+) -> Result<Basis> {
+    let size = file.metadata()?.len();
+    let mut copy = None;
+    if size.min(item.size) >= LARGE {
+        let mut f = Frame::new(T_PREPARE);
+        f.var(item.index).u8(bits);
+        let permit = tokio::runtime::Handle::current()
+            .block_on(shared.large.clone().acquire_owned())
+            .map_err(|_| err!("session ended"))?;
+        ctrl_tx
+            .blocking_send(f.finish())
+            .map_err(|_| err!("control stream closed"))?;
+        let mut temp = Temp::new(&item.target)?;
+        temp._permit = Some(permit);
+        temp.file().set_len(size)?;
+        copy = Some(temp);
+    }
+    let mut chunks = Vec::new();
+    chunk::scan(file, size, bits, copy.as_ref().map(Temp::file), |c| {
+        chunks.push(c);
+        Ok(())
+    })?;
+    Ok(Basis { chunks, copy })
 }
 
 enum Msg {
@@ -597,7 +694,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
         };
         return receive_segment(stream, seg, shared).await;
     }
-    let planned = shared
+    let mut planned = shared
         .plans
         .lock()
         .expect("plans lock")
@@ -608,7 +705,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     let writer = {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
-            write_file(rx, &planned, mode, mtime, btime, perm, &shared).map(|c| (c, planned))
+            write_file(rx, &mut planned, mode, mtime, btime, perm, &shared).map(|c| (c, planned))
         })
     };
     loop {
@@ -861,25 +958,6 @@ fn write_segment(
     bail!("data stream ended before the end of the segment")
 }
 
-#[cfg(unix)]
-fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
-}
-
-#[cfg(windows)]
-fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_write(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        buf = &buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
-}
-
 /// Turns DATA / DATA_Z payloads into raw bytes.
 #[derive(Default)]
 struct Inflater {
@@ -925,7 +1003,7 @@ fn temp_path(target: &Path) -> PathBuf {
 
 fn write_file(
     mut rx: mpsc::Receiver<Msg>,
-    planned: &Planned,
+    planned: &mut Planned,
     mode: u8,
     mtime: i64,
     btime: i64,
@@ -951,102 +1029,113 @@ fn write_file(
         }
         bail!("stream ended early");
     }
-    let tmp = temp_path(&planned.target);
-    let result = write_temp(&mut rx, planned, mode, &tmp, stats);
-    let (file, ok) = match result {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
+    let basis = planned.basis.take();
+    let is_delta = basis.is_some();
+    let (tmp, ok) = write_temp(&mut rx, &planned.target, basis, mode, stats)?;
     if !ok {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        if planned.basis.is_some() {
+        if is_delta {
             return Ok(Completion::Retry(0));
         }
         bail!("content hash mismatch after transfer");
     }
-    let finish = || -> Result<()> {
-        if shared.opts.fsync {
-            file.sync_all()?;
-        }
-        apply_times(&tmp, Some(&file), mtime, btime)?;
-        drop(file);
-        if shared.opts.preserve_perms {
-            set_mode(&tmp, perm);
-        }
-        replace(&tmp, &planned.target)
-    };
-    if let Err(e) = finish() {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+    if shared.opts.fsync {
+        tmp.file().sync_all()?;
     }
+    apply_times(&tmp.path, Some(tmp.file()), mtime, btime)?;
+    if shared.opts.preserve_perms {
+        set_mode(&tmp.path, perm);
+    }
+    install(tmp, &planned.target)?;
     Stats::add(&stats.files_transferred, 1);
     Ok(Completion::Done)
 }
 
-/// Writes the incoming file into `tmp`. Returns the open file and whether the
-/// content hash matched.
+/// Writes the incoming file into a temporary one. Also returns whether the
+/// hash matched.
 fn write_temp(
     rx: &mut mpsc::Receiver<Msg>,
-    planned: &Planned,
+    target: &Path,
+    basis: Option<Basis>,
     mode: u8,
-    tmp: &Path,
     stats: &Stats,
-) -> Result<(File, bool)> {
-    let mut file = File::create(tmp).with_ctx(|| format!("cannot create {}", tmp.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut basis = match (&planned.basis, mode) {
-        (Some((path, offsets)), MODE_DELTA) => Some((File::open(path)?, offsets)),
-        (_, MODE_DELTA) => bail!("delta data without a basis file"),
-        _ => None,
+) -> Result<(Temp, bool)> {
+    let is_delta = mode == MODE_DELTA;
+    let (chunks, copy) = match basis {
+        Some(b) if is_delta => (b.chunks, b.copy),
+        None if is_delta => bail!("delta data without a basis file"),
+        _ => (Vec::new(), None),
     };
+    let copied = copy.is_some();
+    let tmp = match copy {
+        Some(copy) => copy,
+        None => Temp::new(target)?,
+    };
+    let old = is_delta.then(|| File::open(target)).transpose()?;
+    let mut hasher = blake3::Hasher::new();
     let mut inflater = Inflater::default();
-    let mut copy_buf = Vec::new();
+    let mut buf = Vec::new();
+    let mut pos = 0u64;
     while let Some(Msg::Frame(ty, payload)) = rx.blocking_recv() {
         match ty {
             T_DATA | T_DATA_Z => {
                 let (data, wire_len) = inflater.data(ty, &payload)?;
-                file.write_all(data)?;
-                hasher.update(data);
+                write_at(tmp.file(), data, pos)?;
+                pos += data.len() as u64;
+                if is_delta {
+                    hasher.update(blake3::hash(data).as_bytes());
+                } else {
+                    hasher.update(data);
+                }
                 Stats::add(&stats.literal_bytes, data.len() as u64);
                 Stats::add(&stats.payload_bytes, wire_len as u64);
             }
             T_COPY => {
-                let Some((bf, offsets)) = basis.as_mut() else {
+                let Some(old) = &old else {
                     bail!("copy instruction without a basis file");
                 };
                 let mut d = Dec::new(&payload);
                 let start = d.usize()?;
                 let count = d.usize()?;
-                let end = start
+                let range = start
                     .checked_add(count)
-                    .filter(|&e| count > 0 && e < offsets.len())
+                    .and_then(|end| chunks.get(start..end))
+                    .filter(|r| !r.is_empty())
                     .ok_or_else(|| err!("copy instruction out of range"))?;
-                let (from, to) = (offsets[start], offsets[end]);
-                bf.seek(SeekFrom::Start(from))?;
-                let mut left = to - from;
-                copy_buf.resize(1 << 20, 0);
-                while left > 0 {
-                    let n = left.min(copy_buf.len() as u64) as usize;
-                    bf.read_exact(&mut copy_buf[..n])?;
-                    file.write_all(&copy_buf[..n])?;
-                    hasher.update(&copy_buf[..n]);
-                    left -= n as u64;
+                let mut from = start.checked_sub(1).map_or(0, |i| chunks[i].end);
+                for chunk in range {
+                    let len = chunk.end - from;
+                    if copied && from == pos {
+                        // Hashed when it was copied here.
+                        hasher.update(&chunk.hash);
+                    } else {
+                        buf.resize(len as usize, 0);
+                        read_at(old, &mut buf, from)?;
+                        write_at(tmp.file(), &buf, pos)?;
+                        hasher.update(blake3::hash(&buf).as_bytes());
+                    }
+                    from = chunk.end;
+                    pos += len;
+                    Stats::add(&stats.matched_bytes, len);
                 }
-                Stats::add(&stats.matched_bytes, to - from);
             }
             T_END => {
                 let expected = Dec::new(&payload).hash32()?;
-                return Ok((file, *hasher.finalize().as_bytes() == expected));
+                if copied {
+                    tmp.file().set_len(pos)?;
+                }
+                return Ok((tmp, *hasher.finalize().as_bytes() == expected));
             }
             T_FAIL => bail!("{}", Dec::new(&payload).str()?),
             other => bail!("unexpected frame {other} in file data"),
         }
     }
     bail!("data stream ended before the end of the file")
+}
+
+/// Puts a finished file in its place.
+fn install(mut tmp: Temp, target: &Path) -> Result<()> {
+    tmp.file = None;
+    replace(&tmp.path, target)
 }
 
 fn replace(tmp: &Path, target: &Path) -> Result<()> {

@@ -11,7 +11,7 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, BufWriter, IoSliceMut, Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -157,6 +157,15 @@ impl AsyncUdpSocket for PipeSocket {
     fn may_fragment(&self) -> bool {
         false
     }
+}
+
+/// Placeholder addresses of the two ends of a pipe.
+pub const PIPE_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 1);
+pub const PIPE_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)), 1);
+
+/// Whether a connection runs through SSH.
+pub fn is_pipe(conn: &quinn::Connection) -> bool {
+    [PIPE_CLIENT, PIPE_SERVER].contains(&conn.remote_address())
 }
 
 type ReserveFuture = Pin<
