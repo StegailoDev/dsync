@@ -28,7 +28,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Shorter: a firewall that drops packets delays the use of SSH instead.
 const TCP_TIMEOUT: Duration = Duration::from_millis(1500);
-const CLOSE_GRACE: Duration = Duration::from_millis(300);
+const CLOSE_GRACE: Duration = Duration::from_millis(50);
 const READY: &str = "DSYNC-READY";
 
 /// One end of a transfer.
@@ -633,7 +633,7 @@ async fn open_lanes(
         // Finds out early whether a firewall lets TCP through.
         let probe = routes
             .tcp
-            .map(|addr| tokio::task::spawn_blocking(move || tcp_connect(addr).map(|_| addr)));
+            .map(|addr| tokio::spawn(async move { tcp_connect(addr).await.map(|_| addr) }));
         // SSH sessions are costly to start: only for real data to move.
         while stats.bytes_planned.load(Ordering::Relaxed) < TUNNELS_AFTER {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -662,8 +662,16 @@ async fn open_lanes(
     while tasks.join_next().await.is_some() {}
 }
 
-fn tcp_connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
-    TcpStream::connect_timeout(&addr, TCP_TIMEOUT)
+async fn tcp_connect(addr: SocketAddr) -> Result<TcpStream> {
+    let connecting = tokio::net::TcpStream::connect(addr);
+    let stream = tokio::time::timeout(TCP_TIMEOUT, connecting)
+        .await
+        .map_err(|_| err!("timed out"))
+        .and_then(|r| r.map_err(Into::into))
+        .with_ctx(|| format!("TCP connection to {addr}"))?
+        .into_std()?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 /// Returns once a transfer has run for a moment and has a good while to go.
@@ -773,10 +781,7 @@ async fn connect_tcp(
     fingerprint: Option<Fingerprint>,
     cc: Congestion,
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
-    let stream = tokio::task::spawn_blocking(move || tcp_connect(addr))
-        .await?
-        .with_ctx(|| format!("TCP connection to {addr}"))?;
-    let pipe = relay::tcp_pipe(stream, PIPE_CLIENT, PIPE_SERVER)?;
+    let pipe = relay::tcp_pipe(tcp_connect(addr).await?, PIPE_CLIENT, PIPE_SERVER)?;
     let ep = transport::pipe_endpoint(pipe, None)?;
     let (ep, conn, _) =
         transport::connect_on(ep, PIPE_SERVER, fingerprint, cc, true, CONNECT_TIMEOUT).await?;

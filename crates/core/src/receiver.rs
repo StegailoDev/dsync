@@ -708,7 +708,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
         .remove(&index)
         .ok_or_else(|| err!("sender sent an unrequested file: {rel}"))?;
 
-    let (tx, rx) = mpsc::channel::<Msg>(2);
+    let (tx, rx) = mpsc::channel::<Msg>(1);
     let writer = {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
@@ -847,7 +847,7 @@ async fn receive_segment(
             return Ok(Completion::Partial);
         }
         Some(file) => {
-            let (tx, rx) = mpsc::channel::<Msg>(2);
+            let (tx, rx) = mpsc::channel::<Msg>(1);
             let writer = {
                 let shared = shared.clone();
                 let (offset, len) = (seg.offset, seg.len);

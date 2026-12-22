@@ -192,9 +192,17 @@ pub async fn run_sender(
     stats.totals().encode(&mut bye);
     wire::write(&mut cs, bye.finish()).await?;
     cs.finish()?;
-    // The receiver closes the connections once it has read BYE.
+    // The receiver closes the connections once it has read BYE. That message
+    // may get lost, but BYE is repeated until it arrives.
     let primary = lanes.connections().swap_remove(0);
-    let _ = tokio::time::timeout(Duration::from_secs(10), primary.closed()).await;
+    let arrived = async {
+        let _ = cs.stopped().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let closed = async {
+        primary.closed().await;
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), first(closed, arrived)).await;
     Ok(SenderOutcome {
         receiver: receiver_totals,
     })
@@ -318,7 +326,7 @@ async fn send_file(
             false => std::future::pending().await,
         };
         let sent = Arc::new(Sent::default());
-        let (tx, mut rx) = mpsc::channel::<Bytes>(2);
+        let (tx, mut rx) = mpsc::channel::<Bytes>(1);
         let producer = {
             let (job, sent, scan) = (job.clone(), sent.clone(), scan.take());
             tokio::task::spawn_blocking(move || produce(&job, scan, &sent, &tx))
