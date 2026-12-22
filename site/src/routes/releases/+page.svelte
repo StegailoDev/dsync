@@ -49,10 +49,10 @@
 	<meta name="description" content="Install dsync with one command, or download any version for Linux and Windows." />
 </svelte:head>
 
-<main class="band">
+<main class="wrap">
 	<div>
 		<h1>Releases</h1>
-		<Install />
+		<div class="install"><Install /></div>
 		<p class="hint">
 			The installer checks the SHA-256 of what it downloads. Read it first if you like:
 			<a href="/install.sh">install.sh</a>, <a href="/install.ps1">install.ps1</a>.
@@ -99,13 +99,13 @@
 <style>
 	main {
 		min-height: 80vh;
+		padding-block: clamp(36px, 6vw, 72px) 96px;
 	}
 	main > div {
-		max-width: 860px;
-		margin-inline: 0;
+		max-width: 820px;
 	}
-	h1 {
-		font-size: clamp(32px, 4vw, 44px);
+	.install {
+		margin-top: 28px;
 	}
 	.hint,
 	.state,

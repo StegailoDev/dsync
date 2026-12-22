@@ -15,57 +15,59 @@
 	}
 </script>
 
-<div class="install">
-	<div class="tabs" role="group" aria-label="System">
+<div>
+	<div class="choice" role="group" aria-label="System">
 		{#each Object.keys(INSTALL) as name (name)}
 			<button aria-pressed={system === name} onclick={() => (system = name)}>{name}</button>
 		{/each}
 	</div>
 	<div class="command">
-		<pre><code>{INSTALL[system]}</code></pre>
+		<code>{INSTALL[system]}</code>
 		<button onclick={copy} aria-live="polite">{copied ? 'Copied' : 'Copy'}</button>
 	</div>
 </div>
 
 <style>
-	.install {
-		margin-top: 24px;
-	}
-	button {
-		font: inherit;
-		font-size: 15px;
-		font-weight: 600;
-		min-height: 44px;
-		padding: 0 16px;
-		border: 0;
-		background: none;
-		color: inherit;
-		cursor: pointer;
-	}
-	.tabs button[aria-pressed='true'],
-	.command {
-		background: light-dark(#15140f, #2b2920);
-		color: #f4f1e4;
-	}
 	.command {
 		display: flex;
 		align-items: center;
+		gap: 8px;
+		margin-top: 10px;
+		padding: 5px 5px 5px 16px;
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		background: var(--raised);
 	}
-	pre {
+	code {
 		flex: 1;
-		background: none;
-		font-size: clamp(12px, 3.3vw, 14.5px);
-		padding-right: 0;
-		white-space: pre-wrap;
-	}
-	pre code {
-		overflow-wrap: anywhere;
+		font-size: 14px;
+		line-height: 1.5;
+		padding-block: 8px;
 	}
 	.command button {
-		color: var(--field);
+		min-height: 40px;
+		padding: 0 14px;
+		border: 1px solid var(--line);
+		border-radius: 7px;
+		background: var(--bg);
+		font-size: 14px;
+		font-weight: 500;
 	}
-	button:focus-visible {
-		outline-offset: -3px;
-		outline-color: currentColor;
+	.command button:hover {
+		border-color: var(--rest);
+	}
+	@media (max-width: 480px) {
+		.command {
+			flex-direction: column;
+			align-items: stretch;
+			padding: 6px;
+		}
+		code {
+			padding: 8px 8px 4px;
+			font-size: 13px;
+		}
+		.command button {
+			min-height: 44px;
+		}
 	}
 </style>

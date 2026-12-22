@@ -1,60 +1,78 @@
-@import '@fontsource-variable/archivo/wdth.css';
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
 
 :root {
 	color-scheme: light dark;
-	--bg: light-dark(#ffffff, #15140f);
-	--ink: light-dark(#15140f, #f4f1e4);
-	--soft: light-dark(#5b584c, #b5b09d);
-	--line: light-dark(#dcd9cd, #3a382e);
-	--panel: light-dark(#f4f2ea, #211f18);
-	--field: #ffd21a;
-	--on-field: #15140f;
-	--link: light-dark(#0b4fc4, #ffd21a);
-	--mono: ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace;
+	--bg: light-dark(#ffffff, #0b0c0e);
+	--raised: light-dark(#f6f7f8, #131518);
+	--ink: light-dark(#111316, #eceef1);
+	--soft: light-dark(#565c65, #a0a6b0);
+	--line: light-dark(#e3e5e8, #25282d);
+	--accent: light-dark(#1557ff, #6ea0ff);
+	--rest: light-dark(#c3c8cf, #474d57);
+	--mono: 'Geist Mono Variable', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+	--radius: 10px;
 }
 * {
 	box-sizing: border-box;
 	min-width: 0;
 }
 html {
-	scroll-padding-top: 24px;
+	scroll-padding-top: 88px;
+	-webkit-text-size-adjust: 100%;
 }
 body {
 	margin: 0;
 	background: var(--bg);
 	color: var(--ink);
-	font: 17px/1.55 'Archivo Variable', system-ui, sans-serif;
+	font: 16px/1.6 'Geist Variable', system-ui, sans-serif;
 	overflow-x: clip;
 }
 h1,
 h2,
 h3 {
-	font-stretch: 112%;
-	font-weight: 750;
-	line-height: 1.1;
-	letter-spacing: -0.015em;
+	font-weight: 600;
+	line-height: 1.15;
+	letter-spacing: -0.025em;
 	text-wrap: balance;
 	margin: 0;
 }
+h1 {
+	font-size: clamp(34px, 4.6vw, 48px);
+	letter-spacing: -0.035em;
+	line-height: 1.08;
+}
 h2 {
-	font-size: clamp(27px, 3.4vw, 38px);
+	font-size: clamp(25px, 3vw, 32px);
+}
+h3 {
+	font-size: 17px;
+	letter-spacing: -0.01em;
+	line-height: 1.35;
 }
 p {
 	margin: 0;
 	text-wrap: pretty;
 }
 a {
-	color: var(--link);
+	color: var(--accent);
+	text-decoration-thickness: 1px;
 	text-underline-offset: 3px;
 }
+button {
+	font: inherit;
+	color: inherit;
+	cursor: pointer;
+}
 :focus-visible {
-	outline: 3px solid var(--link);
+	outline: 2px solid var(--accent);
 	outline-offset: 2px;
+	border-radius: 4px;
 }
 code,
 pre {
 	font-family: var(--mono);
-	font-size: 0.86em;
+	font-size: 0.875em;
 }
 code {
 	overflow-wrap: anywhere;
@@ -62,18 +80,104 @@ code {
 pre {
 	margin: 0;
 	overflow-x: auto;
-	background: var(--panel);
+	background: var(--raised) !important;
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
 	padding: 16px 18px;
-	line-height: 1.6;
+	font-size: 14px;
+	line-height: 1.65;
 }
 pre code {
 	font-size: 1em;
 	overflow-wrap: normal;
 }
-.band {
-	padding: clamp(40px, 6vw, 84px) max(5vw, 18px);
-}
-.band > * {
-	max-width: 1200px;
+.wrap {
+	width: min(1120px, 100% - 40px);
 	margin-inline: auto;
+}
+.lead {
+	color: var(--soft);
+	font-size: 18px;
+	line-height: 1.55;
+}
+.prose :is(p, ul, pre, .table) {
+	margin: 0 0 18px;
+}
+.prose ul {
+	padding-left: 1.25em;
+}
+.prose li {
+	margin-bottom: 8px;
+}
+.prose h1 {
+	font-size: clamp(30px, 4vw, 38px);
+	margin-bottom: 24px;
+}
+.prose h2 {
+	font-size: 24px;
+	margin: 48px 0 14px;
+}
+.prose h3 {
+	font-size: 18px;
+	margin: 32px 0 10px;
+}
+.prose :not(pre) > code {
+	background: var(--raised);
+	border: 1px solid var(--line);
+	border-radius: 5px;
+	padding: 1px 5px;
+}
+.table {
+	overflow-x: auto;
+}
+table {
+	border-collapse: collapse;
+	width: 100%;
+	font-size: 15px;
+}
+th,
+td {
+	text-align: left;
+	vertical-align: top;
+	padding: 10px 18px 10px 0;
+	border-bottom: 1px solid var(--line);
+	font-variant-numeric: tabular-nums;
+}
+th {
+	font-weight: 550;
+}
+td:first-child code {
+	overflow-wrap: normal;
+}
+/* A row of buttons of which one is chosen. */
+.choice {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 2px;
+	padding: 3px;
+	border-radius: 9px;
+	background: light-dark(#eceef1, #1c1f24);
+}
+.choice button {
+	min-height: 34px;
+	padding: 0 13px;
+	border: 0;
+	border-radius: 7px;
+	background: none;
+	color: var(--soft);
+	font-size: 14px;
+	font-weight: 500;
+}
+.choice button:hover {
+	color: var(--ink);
+}
+.choice button[aria-pressed='true'] {
+	background: light-dark(#ffffff, #31363e);
+	color: var(--ink);
+	box-shadow: 0 1px 2px rgb(0 0 0 / 0.14);
+}
+@media (pointer: coarse) {
+	.choice button {
+		min-height: 42px;
+	}
 }
