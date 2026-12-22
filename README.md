@@ -31,7 +31,7 @@ memory than rsync: see [all results](docs/benchmarks.md), including downloads.
 * **Verified.** Every file is checked with BLAKE3 before it replaces the old
   one, in a single step.
 * **Small changes stay small,** even when they shift the rest of a file.
-* **Native on Windows and Linux,** as one binary of about 3 MB.
+* **Native on Windows and Linux,** as one binary of 3 to 4 MB.
 * **Embeddable**, as a [Rust crate](docs/rust.md) or a [C library](docs/c.md).
 
 ## Install
