@@ -2,8 +2,8 @@
 """Makes a destination tree slightly older than its source, in place, so a
 re-sync has a small delta to move. Deterministic; needs no free space.
 
-video: drops 64 KiB at 1 GiB (the source then has an insertion there),
-       overwrites 1 MiB at 3 GiB, cuts the last 4 MiB.
+video: drops 64 KiB at one fifth of the file (the source then has an insertion
+       there), overwrites 1 MiB at three fifths, cuts the last 4 MiB.
 csv:   every 10th file loses its last 64 KiB (appended rows in the source),
        every 50th file gets 4 KiB overwritten in the middle.
 
@@ -39,8 +39,9 @@ def main():
     kind, root = sys.argv[1], sys.argv[2]
     if kind == "video":
         path = os.path.join(root, "movie.mp4")
-        drop_range(path, 1 << 30, 64 << 10)
-        overwrite(path, 3 << 30, 1 << 20, 0x5A)
+        fifth = os.path.getsize(path) // 5
+        drop_range(path, fifth, 64 << 10)
+        overwrite(path, 3 * fifth, 1 << 20, 0x5A)
         size = os.path.getsize(path)
         with open(path, "r+b") as f:
             f.truncate(size - (4 << 20))

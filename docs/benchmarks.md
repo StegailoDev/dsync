@@ -82,9 +82,35 @@ are in flight at once; lower `--connections` and `-j` trade speed for memory.
 
 ## Method
 
-rsync ran in WSL 2 on the same PC, because it has no native Windows version;
-the others ran natively. All tools had their default settings apart from
-what the table says, and rclone its `sftp` backend. The
-[scripts and raw results](https://github.com/StegailoDev/dsync/tree/master/bench)
-are in the repository. One run each on one network: expect other numbers on
-yours, and measure if it matters.
+| | client | server |
+|---|---|---|
+| system | Windows 11, rsync in WSL 2 (Debian) | Debian 13 |
+| processor | Intel Core i9-14900K | 2 virtual cores |
+| memory | 64 GB | 2 GB |
+
+The round trip took about 100 ms. The server used CUBIC for TCP. Versions: dsync
+0.1.0 before its release, rsync 3.5.0, rclone 1.76.1 with its `sftp` backend,
+mutagen 0.18.1. All had their default settings apart from what the table says.
+
+These are single runs on one network: expect other numbers on yours. How time,
+memory and traffic are measured is described in
+[bench/README.md](https://github.com/StegailoDev/dsync/blob/master/bench/README.md).
+
+## Run it yourself
+
+With a Linux server you can reach over SSH, and Python and Rust on your
+computer:
+
+```sh
+git clone https://github.com/StegailoDev/dsync
+cd dsync/bench
+export BENCH_HOST=user@server
+python3 setup.py
+python3 run.py --runs=3
+python3 report.py
+```
+
+`setup.py` builds dsync, downloads the other tools and generates the same data
+as ours, byte for byte. The full set moves about 100 GB; `setup.py --size=200M`
+makes a quick trial. Requirements and options are in
+[bench/README.md](https://github.com/StegailoDev/dsync/blob/master/bench/README.md).
