@@ -16,7 +16,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -98,7 +98,7 @@ pub enum Congestion {
     Bbr,
 }
 
-/// `tunnel` selects settings for QUIC carried inside the SSH session: large
+/// `tunnel` selects settings for QUIC carried inside SSH or TCP: large
 /// datagrams and no path MTU discovery (the pipe has no MTU and never drops).
 pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
@@ -120,7 +120,8 @@ pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig 
         t.mtu_discovery_config(None);
         // The pipe never drops packets and its backpressure sets the rate;
         // the window only bounds how much is queued inside it.
-        t.congestion_controller_factory(Arc::new(FixedWindow(8 << 20)));
+        t.send_window(TUNNEL_WINDOW);
+        t.congestion_controller_factory(Arc::new(FixedWindow(TUNNEL_WINDOW)));
         return t;
     }
     match cc {
@@ -133,6 +134,10 @@ pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig 
     }
     t
 }
+
+/// Bytes on the way in one tunnel. Kept in memory until they arrive, so not
+/// more than a connection can use: OpenSSH has at most 2 MB on the way.
+const TUNNEL_WINDOW: u64 = 4 << 20;
 
 /// Congestion "controller" with a constant window, for reliable pipes.
 #[derive(Clone, Debug)]
@@ -366,6 +371,26 @@ pub fn bind_server(ports: (u16, u16), server: quinn::ServerConfig) -> Result<qui
         }
     }
     Err(last.unwrap_or_else(|| err!("empty port range")))
+}
+
+/// Listens for TCP connections, dual-stack where possible.
+pub fn tcp_listener(port: u16) -> Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let bind = |ip: IpAddr| -> std::io::Result<TcpListener> {
+        let addr = SocketAddr::new(ip, port);
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        if ip.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
+        // The last server's connections may block the port for a minute. (On
+        // Windows they do not, and the option means something else.)
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(64)?;
+        Ok(socket.into())
+    };
+    Ok(bind(Ipv6Addr::UNSPECIFIED.into()).or_else(|_| bind([0, 0, 0, 0].into()))?)
 }
 
 /// Connects from a fresh UDP socket (each connection is its own flow).

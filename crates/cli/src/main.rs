@@ -47,10 +47,11 @@ Transfer:
 Remote over SSH:
   -e, --ssh CMD            ssh command (default \"ssh\")
       --remote-dsync PATH  dsync program on the remote host (default \"dsync\")
-      --port N[-M]         UDP port (range) for the remote side
+      --port N[-M]         UDP and TCP port (range) for the remote side
                            (default: first free of 7444-7459, else any)
-      --transport MODE     auto (default): direct UDP, else tunnel through ssh;
-                           direct: UDP only; ssh: always tunnel through ssh
+      --transport MODE     auto (default): UDP if it connects, else through ssh;
+                           long transfers change to TCP or ssh if that is faster
+                           direct: UDP only; tcp: TCP only; ssh: always through ssh
 
 Remote daemon:
       --token TOKEN        daemon token (default: $DSYNC_TOKEN)
@@ -128,8 +129,8 @@ fn run() -> Result<ExitCode> {
             args.pos = 1;
             return run_server(args);
         }
-        Some("--attach") if args.items.len() == 3 => {
-            dsync::internal::run_attach(args.items[1].parse()?, &args.items[2])?;
+        Some("--attach") if args.items.len() == 2 => {
+            dsync::internal::run_attach(args.items[1].parse()?)?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("serve") => {

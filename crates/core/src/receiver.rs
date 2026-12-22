@@ -102,9 +102,8 @@ struct Shared {
 struct Assembly {
     planned: Planned,
     rel: String,
-    tmp: PathBuf,
-    /// `None` once finished, or if the temporary file could not be created.
-    file: Option<File>,
+    /// `None` once finished, or if it could not be created.
+    tmp: Option<Temp>,
     remaining: u64,
     failed: bool,
     mtime: i64,
@@ -482,7 +481,9 @@ async fn accept_streams(
             Err(e) => {
                 // Losing an extra lane only fails the streams it carried.
                 if primary {
-                    let _ = done_tx.send(Completion::ConnectionLost(e.to_string()));
+                    let _ = done_tx.send(Completion::ConnectionLost(crate::relay::describe(
+                        &conn, &e,
+                    )));
                 }
                 return;
             }
@@ -774,29 +775,28 @@ fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Arc<Mutex<Assembly>>> 
         && seg.size == planned.size
         && seg.count == seg.size.div_ceil(crate::sender::SEGMENT)
         && seg.count <= 1 << 20;
-    let tmp = temp_path(&planned.target);
-    let file = valid
-        .then(|| {
-            let f = File::create(&tmp).ok()?;
-            f.set_len(seg.size).ok()?;
-            Some(f)
-        })
-        .flatten();
-    let failed = file.is_none();
-    if failed {
-        let _ = fs::remove_file(&tmp);
-        Stats::add(&shared.stats.errors, 1);
-        shared
-            .events
-            .warn(format!("{}: cannot create {}", seg.rel, tmp.display()));
-    }
+    let create = || {
+        if !valid {
+            bail!("unexpected segments");
+        }
+        let tmp = Temp::new(&planned.target)?;
+        tmp.file().set_len(seg.size)?;
+        Ok(tmp)
+    };
+    let tmp = match create() {
+        Ok(tmp) => Some(tmp),
+        Err(e) => {
+            Stats::add(&shared.stats.errors, 1);
+            shared.events.warn(format!("{}: {e}", seg.rel));
+            None
+        }
+    };
     let a = Arc::new(Mutex::new(Assembly {
         planned,
         rel: seg.rel.clone(),
+        failed: tmp.is_none(),
         tmp,
-        file,
         remaining: seg.count,
-        failed,
         mtime: seg.mtime,
         btime: seg.btime,
         perm: seg.perm,
@@ -822,7 +822,7 @@ async fn receive_segment(
         if a.failed || !in_range {
             None
         } else {
-            a.file.as_ref().and_then(|f| f.try_clone().ok())
+            a.tmp.as_ref().and_then(|t| t.file().try_clone().ok())
         }
     };
     let result = match file {
@@ -881,32 +881,17 @@ async fn receive_segment(
     let shared = shared.clone();
     tokio::task::spawn_blocking(move || {
         let mut a = asm.lock().expect("assembly lock");
-        let file = a.file.take();
+        let tmp = a.tmp.take();
         if a.failed {
-            drop(file);
-            let _ = fs::remove_file(&a.tmp);
             return Completion::Failed;
         }
-        let file = file.expect("assembly file");
-        let finish = || -> Result<()> {
-            if shared.opts.fsync {
-                file.sync_all()?;
-            }
-            apply_times(&a.tmp, Some(&file), a.mtime, a.btime)?;
-            drop(file);
-            if shared.opts.preserve_perms {
-                set_mode(&a.tmp, a.perm);
-            }
-            replace(&a.tmp, &a.planned.target)
-        };
-        match finish() {
+        let tmp = tmp.expect("assembly file");
+        match install(tmp, &a.planned.target, a.mtime, a.btime, a.perm, &shared) {
             Ok(()) => {
-                Stats::add(&shared.stats.files_transferred, 1);
                 shared.events.emit(Event::File(&a.rel));
                 Completion::Done
             }
             Err(e) => {
-                let _ = fs::remove_file(&a.tmp);
                 Stats::add(&shared.stats.errors, 1);
                 shared.events.warn(format!("{}: {e}", a.rel));
                 Completion::Failed
@@ -1038,15 +1023,7 @@ fn write_file(
         }
         bail!("content hash mismatch after transfer");
     }
-    if shared.opts.fsync {
-        tmp.file().sync_all()?;
-    }
-    apply_times(&tmp.path, Some(tmp.file()), mtime, btime)?;
-    if shared.opts.preserve_perms {
-        set_mode(&tmp.path, perm);
-    }
-    install(tmp, &planned.target)?;
-    Stats::add(&stats.files_transferred, 1);
+    install(tmp, &planned.target, mtime, btime, perm, shared)?;
     Ok(Completion::Done)
 }
 
@@ -1133,9 +1110,25 @@ fn write_temp(
 }
 
 /// Puts a finished file in its place.
-fn install(mut tmp: Temp, target: &Path) -> Result<()> {
+fn install(
+    mut tmp: Temp,
+    target: &Path,
+    mtime: i64,
+    btime: i64,
+    perm: u32,
+    shared: &Shared,
+) -> Result<()> {
+    if shared.opts.fsync {
+        tmp.file().sync_all()?;
+    }
+    apply_times(&tmp.path, Some(tmp.file()), mtime, btime)?;
+    if shared.opts.preserve_perms {
+        set_mode(&tmp.path, perm);
+    }
     tmp.file = None;
-    replace(&tmp.path, target)
+    replace(&tmp.path, target)?;
+    Stats::add(&shared.stats.files_transferred, 1);
+    Ok(())
 }
 
 fn replace(tmp: &Path, target: &Path) -> Result<()> {

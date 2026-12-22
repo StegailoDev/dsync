@@ -4,7 +4,8 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const DSYNC: &str = env!("CARGO_BIN_EXE_dsync");
 
@@ -19,7 +20,7 @@ impl TempDir {
         fs::write(
             dir.join("ssh.sh"),
             "while :; do case $1 in -o) shift 2;; -G) echo hostname 127.0.0.1; exit;; *) break;; esac; done\n\
-             shift; exec sh -c \"$*\"\n",
+             shift; echo $$ >>\"$0.pids\"; exec sh -c \"exec $*\"\n",
         )
         .unwrap();
         Self(dir)
@@ -29,17 +30,17 @@ impl TempDir {
         format!("{}/{rel}", self.0.display())
     }
 
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(DSYNC);
+        command
+            .args(["--ssh", &format!("sh {}", self.arg("ssh.sh"))])
+            .args(["--remote-dsync", DSYNC])
+            .args(args);
+        command
+    }
+
     fn dsync(&self, args: &[&str]) -> Output {
-        Command::new(DSYNC)
-            .args([
-                "--ssh",
-                &format!("sh {}", self.arg("ssh.sh")),
-                "--remote-dsync",
-                DSYNC,
-            ])
-            .args(args)
-            .output()
-            .unwrap()
+        self.command(args).output().unwrap()
     }
 }
 
@@ -122,8 +123,63 @@ fn over_direct_udp() {
 }
 
 #[test]
+fn over_direct_tcp() {
+    roundtrip("tcp");
+}
+
+#[test]
 fn over_auto() {
     roundtrip("auto");
+}
+
+/// Interrupts an upload once the server has begun to write.
+fn interrupt(transport: &str, stop_server: bool) {
+    let t = TempDir::new(&format!("stop-{transport}-{stop_server}"));
+    let big = fs::File::create(t.0.join("src/big.bin")).unwrap();
+    big.set_len(4 << 30).unwrap();
+    let mut client = t
+        .command(&["--no-compress", "-j1", "--transport", transport])
+        .arg(t.arg("src/"))
+        .arg(format!("me@test:{}", t.arg("remote")))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let files = || fs::read_dir(t.0.join("remote")).map_or(0, |d| d.count());
+    let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // The directory for `sub` is there first.
+    wait_for("nothing was sent", &mut || files() == 2);
+    if stop_server {
+        let pids = fs::read_to_string(t.0.join("ssh.sh.pids")).unwrap();
+        let server = pids.lines().next().unwrap();
+        check(&Command::new("kill").arg(server).output().unwrap());
+        wait_for("the client hangs", &mut || {
+            client.try_wait().unwrap().is_some()
+        });
+        assert_eq!(client.wait().unwrap().code(), Some(1));
+    } else {
+        client.kill().unwrap();
+        client.wait().unwrap();
+        wait_for("the temporary file is left", &mut || files() == 1);
+    }
+}
+
+#[test]
+fn the_server_goes_away() {
+    interrupt("ssh", true);
+    interrupt("tcp", true);
+}
+
+#[test]
+fn the_client_goes_away() {
+    interrupt("ssh", false);
+    interrupt("tcp", false);
+    interrupt("direct", false);
 }
 
 #[test]

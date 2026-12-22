@@ -1,7 +1,8 @@
-//! QUIC over a byte stream, used when UDP to the remote host is blocked.
+//! QUIC over a byte stream, used when UDP to the remote host is blocked or
+//! slow.
 //!
 //! [`PipeSocket`] implements quinn's socket abstraction on top of an SSH
-//! session's stdin/stdout: each datagram is framed as `[u32 LE length][bytes]`.
+//! session's stdin/stdout or a TCP connection: each datagram is framed as `[u32 LE length][bytes]`.
 //! Backpressure is real (a full pipe makes `try_send` return `WouldBlock`), so
 //! nothing is ever dropped, and since the pipe has no MTU, datagrams are much
 //! larger than on a physical network.
@@ -11,18 +12,20 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, BufWriter, IoSliceMut, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Datagram size used inside the tunnel. (quinn 0.11 stops sending at
 /// 16 KiB initial MTUs; 8 KiB is reliable and already cuts per-packet
 /// overhead by ~6x.)
 pub const TUNNEL_MTU: u16 = 8192;
-const MAX_DATAGRAM: usize = 65_535;
-const QUEUE: usize = 256;
+const MAX_DATAGRAM: usize = 2 * TUNNEL_MTU as usize;
+/// Datagrams waiting in each direction.
+const QUEUE: usize = 64;
 
 pub struct PipeSocket {
     local: SocketAddr,
@@ -62,6 +65,37 @@ impl PipeSocket {
             tx: out_tx,
             rx: Mutex::new(in_rx),
         }))
+    }
+}
+
+/// The end of a pipe over TCP.
+pub fn tcp_pipe(
+    stream: TcpStream,
+    local: SocketAddr,
+    peer: SocketAddr,
+) -> io::Result<Arc<PipeSocket>> {
+    stream.set_nodelay(true)?;
+    // QUIC sends keep-alives: after such a silence, the peer is gone.
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let writer = CloseOnDrop(stream.try_clone()?);
+    PipeSocket::new(stream, writer, local, peer)
+}
+
+/// Ends the thread that reads from the same connection, too.
+struct CloseOnDrop(TcpStream);
+
+impl Write for CloseOnDrop {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
     }
 }
 
@@ -111,7 +145,9 @@ impl AsyncUdpSocket for PipeSocket {
         match self.tx.try_send(transmit.contents.to_vec()) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => Err(io::ErrorKind::WouldBlock.into()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+            // Quinn would only stop sending. The connection ends when nothing
+            // more can be received either, see `poll_recv`.
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
         }
     }
 
@@ -127,8 +163,9 @@ impl AsyncUdpSocket for PipeSocket {
             let next = if count == 0 {
                 match rx.poll_recv(cx) {
                     Poll::Ready(Some(d)) => d,
-                    // Closed pipe: stay pending, the idle timeout ends the connection.
-                    Poll::Ready(None) | Poll::Pending => return Poll::Pending,
+                    // Ends the connection, unless the peer already did.
+                    Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                    Poll::Pending => return Poll::Pending,
                 }
             } else {
                 match rx.try_recv() {
@@ -163,9 +200,20 @@ impl AsyncUdpSocket for PipeSocket {
 pub const PIPE_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 1);
 pub const PIPE_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)), 1);
 
-/// Whether a connection runs through SSH.
+/// Whether a connection runs through SSH or TCP.
 pub fn is_pipe(conn: &quinn::Connection) -> bool {
     [PIPE_CLIENT, PIPE_SERVER].contains(&conn.remote_address())
+}
+
+/// Why a connection ended, for the user.
+pub fn describe(conn: &quinn::Connection, e: &quinn::ConnectionError) -> String {
+    match e {
+        // What quinn says when `poll_recv` failed.
+        quinn::ConnectionError::TransportError(_) if is_pipe(conn) => {
+            "the SSH session or TCP connection to the other side ended".into()
+        }
+        e => e.to_string(),
+    }
 }
 
 type ReserveFuture = Pin<
@@ -191,12 +239,10 @@ impl UdpPoller for PipePoller {
         match pending.as_mut().poll(cx) {
             Poll::Ready(result) => {
                 *fut = None;
-                // Dropping the permit releases the slot for the actual send.
-                Poll::Ready(
-                    result
-                        .map(drop)
-                        .map_err(|_| io::ErrorKind::BrokenPipe.into()),
-                )
+                // Dropping the permit releases the slot for the actual send. On
+                // a closed pipe, `try_send` decides what to do.
+                drop(result);
+                Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
         }

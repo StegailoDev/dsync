@@ -81,7 +81,7 @@ void dsync_config_free(dsync_config *config);
  *   numbers:         compress-level jobs connections
  *   text:            exclude (repeatable) ssh remote-dsync port token
  *                    fingerprint
- *   choices:         transport (auto, direct, ssh)  cc (cubic, bbr)
+ *   choices:         transport (auto, direct, tcp, ssh)  cc (cubic, bbr)
  */
 int dsync_config_set(dsync_config *config, const char *name, const char *value);
 

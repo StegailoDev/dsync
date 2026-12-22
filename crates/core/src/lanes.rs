@@ -3,26 +3,45 @@
 //! A session starts on one QUIC connection, which carries the control stream.
 //! More connections can join it later (`T_JOIN` with the session id from
 //! `T_HELLO_OK`); file data is spread over all of them. Each lane is its own
-//! UDP flow or SSH session with its own congestion control, which matters on
-//! networks that rate-limit every flow separately.
+//! UDP flow, TCP connection or SSH session with its own congestion control,
+//! which matters on networks that rate-limit every flow separately.
 //!
-//! A long transfer over UDP also gets lanes through SSH, because some networks
-//! hold UDP back but not TCP. The sender tries them and stays with whichever is
-//! faster ([`Lanes::choose_path`]). It does not use both at once: on a shared
-//! link, the UDP flows would leave little to the SSH sessions.
+//! A long transfer over UDP also gets lanes through TCP or SSH ("tunnels"),
+//! because some networks hold UDP back but not TCP. The sender tries them and
+//! stays with whichever is faster ([`Lanes::choose_path`]). It does not use
+//! both at once: on a shared link, the UDP flows would leave little to TCP.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub type SessionId = [u8; 16];
 
-/// How long lanes through SSH may take to get up to speed, and how long the
+/// How long tunnels may take to get up to speed, and how long the
 /// speed is then measured.
 const WARM_UP: Duration = Duration::from_secs(4);
 const TRIAL: Duration = Duration::from_secs(2);
+
+const TICK: Duration = Duration::from_millis(100);
+
+/// The most bytes sent within a second, from one sample every `TICK`.
+#[derive(Default)]
+struct Speed {
+    samples: VecDeque<u64>,
+    best: u64,
+}
+
+impl Speed {
+    fn sample(&mut self, total: u64) {
+        self.samples.push_back(total);
+        if self.samples.len() > 10 {
+            let before = self.samples.pop_front().expect("samples");
+            self.best = self.best.max(total - before);
+        }
+    }
+}
 
 struct Lane {
     conn: quinn::Connection,
@@ -34,7 +53,7 @@ struct Lane {
 struct Inner {
     lanes: Vec<Arc<Lane>>,
     watchers: Vec<mpsc::UnboundedSender<quinn::Connection>>,
-    /// Use only lanes through SSH (`true`) or only the others (`false`).
+    /// Use only tunnels (`true`) or only the other lanes (`false`).
     tunnels: Option<bool>,
 }
 
@@ -88,46 +107,49 @@ impl Lanes {
         (lane.conn.clone(), LaneGuard(lane))
     }
 
-    /// Bytes sent so far, and the number of lanes through SSH.
-    fn sent(&self) -> (u64, usize) {
+    /// Bytes sent so far through tunnels or through the other lanes.
+    fn sent(&self, tunnels: bool) -> u64 {
         let inner = self.inner.lock().expect("lanes lock");
-        let bytes = inner.lanes.iter().map(|l| l.conn.stats().udp_tx.bytes);
-        (bytes.sum(), inner.lanes.iter().filter(|l| l.tunnel).count())
+        let lanes = inner.lanes.iter().filter(|l| l.tunnel == tunnels);
+        lanes.map(|l| l.conn.stats().udp_tx.bytes).sum()
+    }
+
+    fn tunnels(&self) -> usize {
+        let inner = self.inner.lock().expect("lanes lock");
+        inner.lanes.iter().filter(|l| l.tunnel).count()
     }
 
     fn use_tunnels(&self, tunnels: bool) {
         self.inner.lock().expect("lanes lock").tunnels = Some(tunnels);
     }
 
-    /// On a session over UDP: waits for lanes through SSH, tries them, and
-    /// decides which to use from then on.
+    /// On a session over UDP: waits for tunnels, tries them, and decides which
+    /// lanes to use from then on.
     pub async fn choose_path(&self) {
-        const TICK: Duration = Duration::from_millis(250);
-        if self.sent().1 > 0 {
+        if self.tunnels() > 0 {
             return;
         }
         self.use_tunnels(false);
-        // Bytes sent at every tick of the last TRIAL.
-        let mut samples = VecDeque::new();
-        let over_udp = loop {
-            let (bytes, tunnels) = self.sent();
-            samples.push_back(bytes);
-            if samples.len() as u32 > TRIAL.div_duration_f32(TICK) as u32 + 1 {
-                samples.pop_front();
-            }
-            if tunnels > 0 {
-                break bytes - samples[0];
-            }
+        let mut over_udp = Speed::default();
+        // Tunnels open at about the same time, so wait for all of them.
+        let (mut tunnels, mut ticks) = (0, 0);
+        while tunnels == 0 || ticks < 4 {
             tokio::time::sleep(TICK).await;
-        };
-        // The other sessions log in at about the same time.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+            over_udp.sample(self.sent(false));
+            ticks += 1;
+            if self.tunnels() != tunnels {
+                (tunnels, ticks) = (self.tunnels(), 0);
+            }
+        }
         self.use_tunnels(true);
         tokio::time::sleep(WARM_UP).await;
-        let start = self.sent().0;
-        tokio::time::sleep(TRIAL).await;
-        let over_ssh = self.sent().0 - start;
-        self.use_tunnels(over_ssh > over_udp);
+        let mut over_tunnels = Speed::default();
+        let end = Instant::now() + TRIAL;
+        while Instant::now() < end {
+            over_tunnels.sample(self.sent(true));
+            tokio::time::sleep(TICK).await;
+        }
+        self.use_tunnels(over_tunnels.best > over_udp.best);
     }
 
     /// Every lane, present and future.

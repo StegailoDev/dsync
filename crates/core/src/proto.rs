@@ -234,7 +234,7 @@ impl Hello {
         }
         let version = d.var()?;
         if version != VERSION {
-            bail!("protocol version mismatch: peer {version}, local {VERSION}");
+            bail!("{}", version_mismatch(version));
         }
         let token = d.bytes()?.to_vec();
         let server_role = match d.u8()? {
@@ -306,6 +306,15 @@ impl Totals {
             errors: d.var()?,
         })
     }
+}
+
+/// Tells the user what to do when the two sides do not fit together.
+pub fn version_mismatch(other: u64) -> String {
+    format!(
+        "the two sides run incompatible versions of dsync (one is {}, with protocol {VERSION}, \
+         the other one uses protocol {other}); install the same version on both",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 pub fn error_frame(msg: &str) -> Frame {

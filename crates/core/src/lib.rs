@@ -134,8 +134,8 @@ pub mod internal {
         Ok(session::run_ssh_server(ports, cc)?)
     }
 
-    pub fn run_attach(port: u16, token: &str) -> Result<()> {
-        Ok(session::run_attach(port, token)?)
+    pub fn run_attach(port: u16) -> Result<()> {
+        Ok(session::run_attach(port)?)
     }
 
     pub fn config_dir() -> std::path::PathBuf {
