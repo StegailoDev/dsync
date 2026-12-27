@@ -57,6 +57,8 @@ struct Site {
     stalls: usize,
     /// Pause after every 64 KiB.
     pause: Duration,
+    /// Closes the connection after every answer.
+    closes: bool,
     open: AtomicUsize,
     total: AtomicUsize,
     peak: AtomicUsize,
@@ -74,6 +76,7 @@ impl Site {
             breaks_after: usize::MAX,
             stalls: usize::MAX,
             pause: Duration::ZERO,
+            closes: false,
             open: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -127,7 +130,11 @@ impl Site {
             }
             let etag = self.etag.lock().unwrap().clone();
             let size = self.data.len();
-            let mut dates = format!(
+            let mut dates = String::new();
+            if self.closes {
+                dates += "connection: close\r\n";
+            }
+            dates += &format!(
                 "etag: {etag}\r\nlast-modified: Sun, 06 Nov 1994 08:49:37 GMT\r\naccept-ranges: bytes\r\n"
             );
             if first.contains("/redirect ") {
@@ -199,6 +206,9 @@ impl Site {
             }
             if self.chunked {
                 write!(out, "0\r\n\r\n")?;
+            }
+            if self.closes {
+                return Ok(());
             }
         }
     }
@@ -278,6 +288,10 @@ fn survives_bad_servers() {
         ranges: false,
         ..site()
     };
+    let closing = Site {
+        closes: true,
+        ..site()
+    };
     let empty = Site::new(Vec::new());
     let all = [
         ("limited", limited),
@@ -286,6 +300,7 @@ fn survives_bad_servers() {
         ("simple", simple),
         ("chunked", chunked),
         ("empty", empty),
+        ("closing", closing),
     ];
     std::thread::scope(|s| {
         for (name, site) in all {
@@ -542,4 +557,48 @@ fn copies_directories_from_ftp() {
         assert_eq!(fs::read(t.arg("whole/top.txt")).unwrap(), b"top");
         assert!(one("missing", "whole/").is_err());
     }
+}
+
+/// Needs a storage: a bucket in `DSYNC_TEST_S3`, like `s3://name`, and the usual
+/// `AWS_*` variables.
+#[test]
+#[ignore = "needs a storage in DSYNC_TEST_S3"]
+fn copies_to_and_from_s3() {
+    let t = TempDir::new("s3");
+    let place = std::env::var("DSYNC_TEST_S3").unwrap();
+    let place = format!("{place}/dsync-test-{}", std::process::id());
+    let mut big = noise(40 << 20);
+    fs::create_dir_all(t.arg("src/sub/empty")).unwrap();
+    fs::write(t.arg("src/big.bin"), &big).unwrap();
+    fs::write(t.arg("src/sub/a b+&%41;я.txt"), "odd").unwrap();
+    fs::write(t.arg("src/zero"), "").unwrap();
+    let (mut cfg, _) = config();
+    cfg.set("delete", "true").unwrap();
+    let run = |from: &str, to: &str| {
+        let r = dsync::sync(from, to, &cfg).unwrap();
+        assert_eq!(r.errors(), 0);
+        r.receiver
+    };
+    let (src, dst, remote) = (t.arg("src/"), t.arg("dst"), format!("{place}/"));
+    assert_eq!(run(&src, &remote).files_transferred, 3);
+    assert_eq!(run(&src, &remote).files_unchanged, 3);
+    assert_eq!(run(&remote, &dst).files_transferred, 3);
+    assert_eq!(run(&remote, &dst).files_unchanged, 3);
+    assert!(fs::read(t.arg("dst/big.bin")).unwrap() == big);
+    assert_eq!(fs::read(t.arg("dst/sub/a b+&%41;я.txt")).unwrap(), b"odd");
+    assert!(fs::metadata(t.arg("dst/sub/empty")).unwrap().is_dir());
+
+    // Only the part that has changed is sent.
+    big[20 << 20] ^= 1;
+    fs::write(t.arg("src/big.bin"), &big).unwrap();
+    fs::remove_file(t.arg("src/zero")).unwrap();
+    let r = run(&src, &remote);
+    assert_eq!((r.literal_bytes, r.matched_bytes), (8 << 20, 32 << 20));
+    assert_eq!(r.files_deleted, 1);
+    assert_eq!(run(&remote, &dst).files_deleted, 1);
+    assert!(fs::read(t.arg("dst/big.bin")).unwrap() == big);
+
+    fs::remove_dir_all(t.arg("src")).unwrap();
+    fs::create_dir_all(t.arg("src")).unwrap();
+    assert!(run(&src, &remote).files_deleted >= 2);
 }

@@ -11,6 +11,7 @@
 
 use super::digest::Digest;
 use super::http::Url;
+use super::s3::{self, Known};
 use super::source::{Body, Connection, Failure, Source};
 use crate::chunk::write_at;
 use crate::err;
@@ -60,6 +61,17 @@ pub struct Item {
     /// Tells versions of the file apart here.
     pub identity: [u8; 32],
     pub digest: Option<Digest>,
+    /// Name in S3.
+    pub key: Option<String>,
+    /// `meta` and the checksum come with the first answer.
+    pub late: bool,
+}
+
+/// A file from S3 that is in place.
+pub struct Loaded {
+    pub key: Option<String>,
+    pub etag: String,
+    pub known: Known,
 }
 
 pub struct Pool {
@@ -74,6 +86,7 @@ pub struct Pool {
     retries: u32,
     permissions: bool,
     fsync: bool,
+    loaded: Mutex<Vec<Loaded>>,
     connections: AtomicUsize,
     /// The most connections in use at the same time.
     peak: AtomicUsize,
@@ -129,6 +142,8 @@ struct Loading {
     done: Vec<AtomicBool>,
     left: AtomicU64,
     failed: AtomicBool,
+    /// What the server told about the file.
+    known: Mutex<Option<Known>>,
 }
 
 enum Work {
@@ -250,6 +265,7 @@ impl Pool {
             retries: cfg.retries,
             permissions,
             fsync: cfg.options.fsync,
+            loaded: Mutex::default(),
             connections: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         })
@@ -275,6 +291,10 @@ impl Pool {
 
     pub fn source(&self) -> &Source {
         &self.source
+    }
+
+    pub fn take_loaded(&self) -> Vec<Loaded> {
+        std::mem::take(&mut self.loaded.lock().expect("loaded"))
     }
 
     pub fn peak(&self) -> usize {
@@ -328,6 +348,7 @@ impl Pool {
             conn: None,
             first: None,
             delivers: false,
+            reused: false,
         };
         if let Some((conn, body)) = first {
             link.conn = Some(conn);
@@ -405,7 +426,13 @@ impl Pool {
             Err(e) => Err(e.into()),
         };
         let (temp, have) = match created {
-            Ok((temp, have)) => (Some(Arc::new(temp)), have),
+            Ok((temp, mut have)) => {
+                if item.late && have.iter().all(|have| *have) {
+                    // The metadata is still missing.
+                    have.iter_mut().take(1).for_each(|have| *have = false);
+                }
+                (Some(Arc::new(temp)), have)
+            }
             Err(e) => {
                 self.report(&item.name, &e);
                 self.queue().preparing -= 1;
@@ -418,6 +445,7 @@ impl Pool {
             left: AtomicU64::new(have.iter().filter(|have| !**have).count() as u64),
             done: have.iter().map(|have| AtomicBool::new(*have)).collect(),
             failed: AtomicBool::new(false),
+            known: Mutex::new(None),
             item,
         });
         let mut parts = VecDeque::new();
@@ -451,11 +479,13 @@ impl Pool {
     }
 
     /// Puts a complete file in its place.
-    async fn finish(&self, file: &Arc<Loading>) {
+    async fn finish(self: &Arc<Self>, file: &Arc<Loading>) {
         let (permissions, fsync) = (self.permissions, self.fsync);
         let result = {
             let file = file.clone();
+            let pool = self.clone();
             let install = move || -> Result<()> {
+                let loaded = &pool.loaded;
                 let shared = file.temp.lock().expect("temp lock").take();
                 let mut shared = shared.ok_or_else(|| err!("already finished"))?;
                 // Someone who loaded a segment twice may still be writing it.
@@ -472,7 +502,25 @@ impl Pool {
                         return Err(e);
                     }
                 }
-                let meta = &file.item.meta;
+                let mut meta = file.item.meta;
+                if file.item.key.is_some() {
+                    let told = file.known.lock().expect("known").take();
+                    let is_new = told.is_some();
+                    let known = told.unwrap_or_default();
+                    if file.item.late {
+                        meta = known.meta_or(meta.mtime);
+                    }
+                    let known = s3::verify(temp.path(), file.item.size, known);
+                    let known = known.inspect_err(|_| temp.discard())?;
+                    // Otherwise, nothing was loaded and nothing is new.
+                    if is_new {
+                        loaded.lock().expect("loaded").push(Loaded {
+                            key: file.item.key.clone(),
+                            etag: file.item.validator.clone().unwrap_or_default(),
+                            known,
+                        });
+                    }
+                }
                 meta.apply(temp.path(), Some(temp.file()), permissions)?;
                 if fsync {
                     temp.file().sync_all()?;
@@ -614,6 +662,8 @@ struct Link {
     first: Option<Body>,
     /// Got data.
     delivers: bool,
+    /// The last request used a connection that others had used before.
+    reused: bool,
 }
 
 /// A segment that is being loaded.
@@ -728,6 +778,9 @@ impl Link {
                 None => continue,
             };
             self.disconnect();
+            if std::mem::take(&mut self.reused) {
+                continue;
+            }
             let pos = cursor.as_ref().map_or(0, |c: &Cursor| c.pos);
             let progress = pos != before;
             before = pos;
@@ -786,12 +839,20 @@ impl Link {
                     self.disconnect();
                 }
                 let end = (to * file.segment).min(size);
+                if self.conn.as_ref().is_some_and(Connection::is_closed) {
+                    self.disconnect();
+                }
+                // It may have been closed just now, which says nothing.
+                self.reused = self.conn.is_some();
                 if self.conn.is_none() {
                     self.conn = Some(pool.source.connect(&file.item).await?);
                     self.connected();
                 }
                 let conn = self.conn.as_mut().expect("connected");
-                let body = pool.source.open(conn, &file.item, at.pos, end).await?;
+                let (body, known) = pool.source.open(conn, &file.item, at.pos, end).await?;
+                if known.is_some() {
+                    *file.known.lock().expect("known") = known;
+                }
                 (body, end)
             }
         };
@@ -808,6 +869,7 @@ impl Link {
                 )));
             };
             received += data.len() as u64;
+            self.reused = false;
             if !self.delivers {
                 self.delivers = true;
                 pool.queue().delivering += 1;

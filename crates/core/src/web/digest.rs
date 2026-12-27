@@ -49,6 +49,13 @@ impl Digest {
         Ok(Self { algorithm, value })
     }
 
+    pub fn blake3(value: [u8; 32]) -> Self {
+        Self {
+            algorithm: Algorithm::Blake3,
+            value: value.to_vec(),
+        }
+    }
+
     /// Fails if the contents have another checksum.
     pub fn check(&self, mut contents: impl Read) -> Result<()> {
         let mut hasher = match self.algorithm {
@@ -86,6 +93,11 @@ impl Digest {
         }
         Ok(())
     }
+}
+
+/// For the `Content-MD5` header.
+pub fn md5_base64(data: &[u8]) -> String {
+    super::http::base64(&md5::Md5::digest(data))
 }
 
 fn ring_hasher(algorithm: &'static ring::digest::Algorithm) -> Hasher {

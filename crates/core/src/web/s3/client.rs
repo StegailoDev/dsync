@@ -1,0 +1,410 @@
+//! Requests to S3.
+
+use super::super::http::{self, Client, Conn, Protocol, Url, decode, parse_iso};
+use super::auth::{Credentials, Settings, Signed, encode, sha256, sign};
+use super::{Known, Object, Place, missing, no_bucket, xml};
+use crate::err;
+use crate::error::{Error, Result};
+use crate::session::Config;
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::{HeaderMap, Request, Response};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::time::{Duration, SystemTime};
+
+const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
+/// Longest answer that is not file data.
+const ANSWER: usize = 64 << 20;
+/// Objects that one request can delete.
+pub const DELETE_BATCH: usize = 1000;
+
+/// A bucket.
+pub struct S3 {
+    client: Client,
+    pub place: Place,
+    credentials: Option<Credentials>,
+    /// `None` for AWS.
+    endpoint: Option<Url>,
+    region: Mutex<String>,
+    /// Seconds that the clock of the server is ahead.
+    skew: AtomicI64,
+    idle: Mutex<Vec<Conn>>,
+    retries: u32,
+}
+
+/// A request that did not work.
+#[derive(Debug)]
+pub struct Failure {
+    pub status: Option<u16>,
+    pub code: String,
+    error: Error,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self {
+            status: None,
+            code: String::new(),
+            error,
+        }
+    }
+}
+
+impl From<Failure> for Error {
+    fn from(f: Failure) -> Self {
+        f.error
+    }
+}
+
+pub struct Call<'a> {
+    pub method: &'a str,
+    pub key: &'a str,
+    pub query: &'a [(&'a str, &'a str)],
+    /// Names in lower case.
+    pub headers: Vec<(String, String)>,
+    pub body: Bytes,
+}
+
+impl<'a> Call<'a> {
+    pub fn new(method: &'a str, key: &'a str) -> Self {
+        Self {
+            method,
+            key,
+            query: &[],
+            headers: Vec::new(),
+            body: Bytes::new(),
+        }
+    }
+}
+
+pub struct Answer {
+    pub headers: HeaderMap,
+    pub body: String,
+}
+
+impl Answer {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)?.to_str().ok()
+    }
+
+    pub fn etag(&self) -> Result<String> {
+        self.header("etag")
+            .map(plain_etag)
+            .ok_or_else(|| err!("the answer has no ETag"))
+    }
+}
+
+pub fn plain_etag(s: &str) -> String {
+    s.trim_matches('"').to_string()
+}
+
+impl S3 {
+    pub fn new(place: Place, cfg: &Config) -> Result<Self> {
+        let settings = Settings::load(cfg.s3_profile.as_deref())?;
+        let endpoint = cfg.s3_endpoint.clone().or(settings.endpoint);
+        let endpoint = endpoint.map(|e| match e.contains("://") {
+            true => Url::parse(&e),
+            false => Url::parse(&format!("https://{e}")),
+        });
+        let region = cfg.s3_region.clone().or(settings.region);
+        Ok(Self {
+            client: Client::default(),
+            place,
+            credentials: settings.credentials,
+            endpoint: endpoint.transpose()?,
+            region: Mutex::new(region.unwrap_or_else(|| "us-east-1".into())),
+            skew: AtomicI64::new(0),
+            idle: Mutex::default(),
+            retries: cfg.retries,
+        })
+    }
+
+    /// Tells storages and buckets apart in the local cache.
+    pub fn identity(&self) -> String {
+        let endpoint = self.endpoint.as_ref();
+        let endpoint = endpoint.map_or("aws".into(), |e| format!("{}{}", e.authority(), e.path));
+        format!("{endpoint} {}", self.place.bucket)
+    }
+
+    /// The URL of an object, or of the bucket.
+    pub fn url(&self, key: &str) -> Url {
+        let bucket = &self.place.bucket;
+        let key = encode(key, true);
+        if let Some(endpoint) = &self.endpoint {
+            let base = endpoint.path.trim_end_matches('/');
+            return Url {
+                path: format!("{base}/{bucket}/{key}"),
+                ..endpoint.clone()
+            };
+        }
+        let region = self.region.lock().expect("region").clone();
+        let suffix = match region.starts_with("cn-") {
+            true => "amazonaws.com.cn",
+            false => "amazonaws.com",
+        };
+        // The certificate does not cover names with more dots.
+        let (host, path) = match bucket.contains('.') {
+            true => (format!("s3.{region}.{suffix}"), format!("/{bucket}/{key}")),
+            false => (format!("{bucket}.s3.{region}.{suffix}"), format!("/{key}")),
+        };
+        Url {
+            scheme: "https".into(),
+            user: None,
+            host,
+            port: 443,
+            path,
+        }
+    }
+
+    pub async fn connect(&self) -> Result<Conn> {
+        self.client.connect(&self.url(""), Protocol::Http1).await
+    }
+
+    fn request(&self, call: &Call<'_>) -> Result<Request<Full<Bytes>>> {
+        let mut url = self.url(call.key);
+        let mut query: Vec<_> = call
+            .query
+            .iter()
+            .map(|(name, value)| format!("{}={}", encode(name, false), encode(value, false)))
+            .collect();
+        query.sort();
+        let query = query.join("&");
+        // Over TLS, nobody can change the body anyway.
+        let payload = match url.tls() {
+            true => UNSIGNED.to_string(),
+            false => sha256(&call.body),
+        };
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+        let region = self.region.lock().expect("region").clone();
+        let signed = Signed {
+            method: call.method,
+            path: &url.path,
+            query: &query,
+            payload: &payload,
+            region: &region,
+            time: now.as_secs() as i64 + self.skew.load(Relaxed),
+        };
+        let mut headers = call.headers.clone();
+        let credentials = self.credentials.as_ref();
+        sign(credentials, &signed, &url.authority(), &mut headers);
+        if !query.is_empty() {
+            url.path = format!("{}?{query}", url.path);
+        }
+        let mut request = http::request(call.method, &url);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        if call.body.is_empty() && matches!(call.method, "PUT" | "POST") {
+            request = request.header("content-length", "0");
+        }
+        Ok(request.body(Full::new(call.body.clone()))?)
+    }
+
+    /// Sends a request through a connection and returns the answer without its
+    /// body.
+    pub async fn send(&self, conn: &mut Conn, call: &Call<'_>) -> Result<Response<Incoming>> {
+        conn.send(self.request(call)?).await
+    }
+
+    /// Learns from an error how to do better. Returns whether to try again.
+    pub fn learn(&self, headers: &HeaderMap, code: &str, body: &str) -> bool {
+        let get = |name: &str| headers.get(name)?.to_str().ok().map(str::to_string);
+        let region = get("x-amz-bucket-region").or_else(|| xml::text(body, "Region"));
+        if let Some(region) = region.filter(|r| !r.is_empty()) {
+            let mut current = self.region.lock().expect("region");
+            if *current != region {
+                *current = region;
+                self.idle.lock().expect("idle").clear();
+                return true;
+            }
+        }
+        if code == "RequestTimeTooSkewed" && self.skew.load(Relaxed) == 0 {
+            if let Some(server) = get("date").and_then(|d| http::parse_date(&d)) {
+                let here = crate::meta::system_time_ns(SystemTime::now());
+                self.skew.store((server - here) / 1_000_000_000, Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reads what went wrong.
+    pub async fn failure(&self, response: Response<Incoming>) -> (Failure, bool) {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = http::read_all(response.into_body(), 1 << 20).await;
+        let body = String::from_utf8_lossy(&body.unwrap_or_default()).into_owned();
+        let code = xml::text(&body, "Code").unwrap_or_default();
+        let message = xml::text(&body, "Message").unwrap_or_default();
+        let error = match (code.as_str(), status.as_u16()) {
+            ("NoSuchBucket", _) => no_bucket(&self.place),
+            ("", 403) if self.credentials.is_none() => {
+                err!("access denied: no AWS credentials were found")
+            }
+            ("", _) => http::status_error(status),
+            _ => err!("{code}: {message}"),
+        };
+        let again = self.learn(&headers, &code, &body);
+        let failure = Failure {
+            status: Some(status.as_u16()),
+            code,
+            error,
+        };
+        (failure, again || http::is_temporary(status))
+    }
+
+    /// Sends a request and reads the whole answer. Tries again if that may help.
+    pub async fn call(&self, call: Call<'_>) -> Result<Answer, Failure> {
+        let mut failures = 0;
+        loop {
+            let idle = self.idle.lock().expect("idle").pop();
+            let idle = idle.filter(|conn| !conn.is_closed());
+            let used = idle.is_some();
+            let mut conn = match idle {
+                Some(conn) => conn,
+                None => self.connect().await?,
+            };
+            let e = match self.attempt(&mut conn, &call).await {
+                Ok(Ok(answer)) => {
+                    self.idle.lock().expect("idle").push(conn);
+                    return Ok(answer);
+                }
+                Ok(Err((failure, false))) => return Err(failure),
+                Ok(Err((failure, true))) => failure,
+                // The server has closed it in the meantime.
+                Err(_) if used => continue,
+                Err(e) => e.into(),
+            };
+            if failures >= self.retries {
+                return Err(e);
+            }
+            tokio::time::sleep(Duration::from_millis(100 << failures.min(6))).await;
+            failures += 1;
+        }
+    }
+
+    async fn attempt(
+        &self,
+        conn: &mut Conn,
+        call: &Call<'_>,
+    ) -> Result<Result<Answer, (Failure, bool)>> {
+        let response = self.send(conn, call).await?;
+        if !response.status().is_success() {
+            return Ok(Err(self.failure(response).await));
+        }
+        let headers = response.headers().clone();
+        let body = http::read_all(response.into_body(), ANSWER).await?;
+        let body = String::from_utf8(body)?;
+        // Long operations answer before they know how they end.
+        let root = body.split_once("?>").map_or(&body[..], |(_, rest)| rest);
+        if root.trim_start().starts_with("<Error>") {
+            let code = xml::text(root, "Code").unwrap_or_default();
+            let message = xml::text(root, "Message").unwrap_or_default();
+            let error = err!("{code}: {message}");
+            let again = matches!(code.as_str(), "InternalError" | "SlowDown");
+            let status = None;
+            return Ok(Err((
+                Failure {
+                    status,
+                    code,
+                    error,
+                },
+                again,
+            )));
+        }
+        Ok(Ok(Answer { headers, body }))
+    }
+
+    /// `None` if there is no such object.
+    pub async fn head(&self, key: &str) -> Result<Option<(Object, Known)>> {
+        let answer = match self.call(Call::new("HEAD", key)).await {
+            Ok(answer) => answer,
+            Err(e) if missing(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let size = answer.header("content-length").and_then(|s| s.parse().ok());
+        let modified = answer.header("last-modified").and_then(http::parse_date);
+        let object = Object {
+            key: key.to_string(),
+            size: size.ok_or_else(|| err!("the answer has no length"))?,
+            etag: answer.etag()?,
+            modified: modified.unwrap_or(0),
+        };
+        Ok(Some((object, Known::from_headers(&answer.headers))))
+    }
+
+    /// One page of a listing, and where the next one starts.
+    pub async fn list(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+    ) -> Result<(Vec<Object>, Option<String>)> {
+        let mut query = vec![
+            ("list-type", "2"),
+            ("encoding-type", "url"),
+            ("prefix", prefix),
+        ];
+        query.extend(token.map(|t| ("continuation-token", t)));
+        let mut call = Call::new("GET", "");
+        call.query = &query;
+        let xml = self.call(call).await?.body;
+        let encoded = xml::text(&xml, "EncodingType").is_some();
+        let objects = xml::all(&xml, "Contents").filter_map(|c| {
+            let key = xml::text(c, "Key")?;
+            Some(Object {
+                key: match encoded {
+                    true => decode(&key.replace('+', " ")),
+                    false => key,
+                },
+                size: xml::text(c, "Size")?.parse().ok()?,
+                etag: plain_etag(&xml::text(c, "ETag").unwrap_or_default()),
+                modified: xml::text(c, "LastModified")
+                    .and_then(|t| parse_iso(&t))
+                    .unwrap_or(0),
+            })
+        });
+        let more = xml::text(&xml, "IsTruncated").as_deref() == Some("true");
+        let next = xml::text(&xml, "NextContinuationToken").filter(|_| more);
+        Ok((objects.collect(), next))
+    }
+
+    /// Deletes up to [`DELETE_BATCH`] objects. Returns those that remain.
+    pub async fn delete(&self, keys: &[String]) -> Result<Vec<(String, String)>> {
+        let list: String = keys
+            .iter()
+            .map(|k| format!("<Object><Key>{}</Key></Object>", xml::escape(k)))
+            .collect();
+        let ns = "http://s3.amazonaws.com/doc/2006-03-01/";
+        let body = format!("<Delete xmlns=\"{ns}\"><Quiet>true</Quiet>{list}</Delete>");
+        let mut call = Call::new("POST", "");
+        call.query = &[("delete", "")];
+        call.headers = vec![(
+            "content-md5".into(),
+            super::super::digest::md5_base64(body.as_bytes()),
+        )];
+        call.body = body.into();
+        match self.call(call).await {
+            Ok(answer) => Ok(failed_deletes(&answer.body)),
+            Err(e) if e.status.is_some_and(|s| [400, 405, 501].contains(&s)) => {
+                // Not every storage can delete several at once.
+                let mut failed = Vec::new();
+                for key in keys {
+                    if let Err(e) = self.call(Call::new("DELETE", key)).await {
+                        failed.push((key.clone(), e.error.to_string()));
+                    }
+                }
+                Ok(failed)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn failed_deletes(body: &str) -> Vec<(String, String)> {
+    let text = |e: &str, name: &str| xml::text(e, name).unwrap_or_default();
+    xml::all(body, "Error")
+        .map(|e| (text(e, "Key"), text(e, "Message")))
+        .collect()
+}

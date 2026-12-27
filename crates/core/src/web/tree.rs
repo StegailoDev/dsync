@@ -27,6 +27,10 @@ pub struct Remote {
     pub url: Url,
     pub validator: Option<String>,
     pub digest: Option<Digest>,
+    /// Name in S3.
+    pub key: Option<String>,
+    /// `meta` is only known when the file is loaded.
+    pub late: bool,
 }
 
 pub struct Tree<'a> {
@@ -147,6 +151,8 @@ impl<'a> Tree<'a> {
             validator: remote.validator,
             identity: *blake3::hash(version.as_bytes()).as_bytes(),
             digest: remote.digest,
+            key: remote.key,
+            late: remote.late,
         });
         Ok(())
     }

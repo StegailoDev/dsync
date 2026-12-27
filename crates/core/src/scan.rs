@@ -15,6 +15,8 @@ pub struct SourceTree {
     pub entries: Vec<Entry>,
     /// The source is a single regular file (`entries` has exactly one item).
     pub single_file: bool,
+    /// Name of the directory if it is copied itself, not only its contents.
+    pub top: Option<String>,
     pub warnings: Vec<String>,
     /// How many of the warnings are read errors, which leave the listing
     /// incomplete. Deleting by an incomplete listing would destroy data.
@@ -43,6 +45,7 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
             base,
             entries: vec![entry],
             single_file: true,
+            top: None,
             warnings: Vec::new(),
             read_errors: 0,
         });
@@ -92,6 +95,7 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
         base,
         entries,
         single_file: false,
+        top: (!prefix.is_empty()).then_some(prefix),
         warnings,
         read_errors,
     })

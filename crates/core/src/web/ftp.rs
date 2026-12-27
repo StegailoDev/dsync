@@ -1,12 +1,12 @@
 //! A client for plain FTP.
 
 use super::fetch::{Item, Pool};
-use super::http::{Client, SILENCE, Url, decode, from_civil};
+use super::http::{Client, SILENCE, Url, decode, parse_compact};
+use super::s3::split_target;
 use super::source::{Failure, Source};
 use super::tree::{Remote, Tree};
 use crate::error::{Context, Error, Result};
 use crate::meta::{self, Meta};
-use crate::scan::has_trailing_separator;
 use crate::session::Config;
 use crate::stats::Stats;
 use crate::{bail, err};
@@ -232,7 +232,7 @@ impl Ftp {
                 let reply = self.reply().await?;
                 entry.mtime = Some(&reply)
                     .filter(|r| r.code == 213)
-                    .and_then(|r| parse_time(&r.text));
+                    .and_then(|r| parse_compact(&r.text));
             }
         }
         Ok(entries)
@@ -268,7 +268,7 @@ impl Ftp {
             return Ok(None);
         }
         let size = size.text.trim().parse()?;
-        Ok(Some((size, parse_time(&time.text))))
+        Ok(Some((size, parse_compact(&time.text))))
     }
 }
 
@@ -325,7 +325,7 @@ fn mlsd_entry(line: &str) -> Option<Entry> {
         name: name.to_string(),
         is_dir,
         size: fact("size").and_then(|s| s.parse().ok()).unwrap_or(0),
-        mtime: fact("modify").and_then(parse_time),
+        mtime: fact("modify").and_then(parse_compact),
     })
 }
 
@@ -356,14 +356,6 @@ fn list_entry(line: &str) -> Option<Entry> {
     })
 }
 
-/// `20240131120000`, sometimes with a fraction
-fn parse_time(s: &str) -> Option<i64> {
-    let s = s.trim();
-    let part = |from: usize, to: usize| s.get(from..to)?.parse::<i64>().ok();
-    let seconds = part(8, 10)? * 3600 + part(10, 12)? * 60 + part(12, 14)?;
-    Some(from_civil(part(0, 4)?, part(4, 6)?, part(6, 8)?, seconds))
-}
-
 /// Downloads a file or a directory.
 pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -> Result<usize> {
     let client = Client::default();
@@ -389,24 +381,18 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
         url: at(path),
         validator: None,
         digest: None,
+        key: None,
+        late: false,
     };
-    let count = cfg.web_connections;
+    let count = cfg.web_connections.unwrap_or(super::CONNECTIONS);
     let single = match trailing {
         true => None,
         false => ftp.stat(&path).await?,
     };
     let name = path.rsplit('/').next().unwrap_or_default().to_string();
     if let Some((size, mtime)) = single {
-        let mut target = PathBuf::from(if dst.is_empty() { "." } else { dst });
-        let mut name = name;
-        if !has_trailing_separator(dst) && !target.is_dir() {
-            let given = target.file_name().and_then(|n| n.to_str());
-            name = given.ok_or_else(|| err!("unusable name {dst}"))?.into();
-            target.pop();
-            if target.as_os_str().is_empty() {
-                target.push(".");
-            }
-        }
+        let target = PathBuf::from(if dst.is_empty() { "." } else { dst });
+        let (target, name) = split_target(dst, target, &name)?;
         // Other files in the directory have nothing to do with this one.
         let mut only = cfg.clone();
         only.options.delete = false;

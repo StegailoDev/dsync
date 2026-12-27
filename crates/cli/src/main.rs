@@ -19,6 +19,7 @@ Locations:
   [user@]host:path           remote over SSH (dsync must be installed there)
   dsync://host[:port]/path   remote dsync daemon (default port 7444)
   http://... https://...     file on a web server, only as SRC
+  s3://bucket/path           S3; settings from AWS_* variables and ~/.aws
   ftp://[user:pass@]host/... file or directory on an FTP server, only as SRC
 
   As with rsync, `src/` copies the contents of src, `src` copies the
@@ -53,6 +54,11 @@ Downloads from web servers:
       --digest NAME:HEX    fail unless the file has this md5, sha1, sha256, sha512
                            or blake3 checksum
       --header 'NAME: VALUE'  send this, too (repeatable)
+
+S3:
+      --s3-endpoint URL    storage other than AWS
+      --s3-region REGION   region of the bucket
+      --s3-profile NAME    section of the AWS configuration files
 
 Remote over SSH:
   -e, --ssh CMD            ssh command (default \"ssh\")
@@ -169,7 +175,7 @@ fn run() -> Result<ExitCode> {
                 "no-compress" => cfg.set("compress-level", "0")?,
                 "compress-level" | "jobs" | "exclude" | "ssh" | "remote-dsync" | "port" | "cc"
                 | "connections" | "transport" | "token" | "fingerprint" | "retries" | "header"
-                | "digest" => {
+                | "digest" | "s3-endpoint" | "s3-region" | "s3-profile" => {
                     cfg.set(name, &args.value(&format!("--{name}"), inline)?)?;
                 }
                 "progress" => output.progress = true,

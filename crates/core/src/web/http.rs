@@ -171,6 +171,8 @@ pub struct Client {
 pub struct Conn {
     sender: Sender,
     pub protocol: Protocol,
+    /// The server said that it will not answer again.
+    closing: bool,
 }
 
 enum Sender {
@@ -353,7 +355,11 @@ where
             Sender::Http2(sender)
         }
     };
-    Ok(Conn { sender, protocol })
+    Ok(Conn {
+        sender,
+        protocol,
+        closing: false,
+    })
 }
 
 impl Conn {
@@ -377,16 +383,21 @@ impl Conn {
                 }
             }
         };
-        tokio::time::timeout(ANSWER_TIMEOUT, answer)
+        let answer: Result<Response<Incoming>> = tokio::time::timeout(ANSWER_TIMEOUT, answer)
             .await
-            .map_err(|_| err!("the server does not answer"))?
+            .map_err(|_| err!("the server does not answer"))?;
+        let answer = answer?;
+        self.closing |=
+            header(&answer, "connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        Ok(answer)
     }
 
     pub fn is_closed(&self) -> bool {
-        match &self.sender {
-            Sender::Http1(s) => s.is_closed(),
-            Sender::Http2(s) => s.is_closed(),
-        }
+        self.closing
+            || match &self.sender {
+                Sender::Http1(s) => s.is_closed(),
+                Sender::Http2(s) => s.is_closed(),
+            }
     }
 
     /// Another handle to the same HTTP/2 connection.
@@ -396,6 +407,7 @@ impl Conn {
             Sender::Http2(s) => Some(Self {
                 sender: Sender::Http2(s.clone()),
                 protocol: self.protocol,
+                closing: false,
             }),
         }
     }
@@ -465,10 +477,39 @@ pub fn parse_date(s: &str) -> Option<i64> {
     .iter()
     .position(|m| *m == name)? as i64
         + 1;
-    let year: i64 = parts.next()?.parse().ok()?;
+    let year: i64 = parts.next()?.parse().ok().filter(|y| *y < 10_000)?;
     let mut time = parts.next()?.split(':').map(|p| p.parse::<i64>().ok());
     let (h, m, s) = (time.next()??, time.next()??, time.next()??);
     Some(from_civil(year, month, day, h * 3600 + m * 60 + s))
+}
+
+/// Reads dates like `2024-01-31T12:00:00.000Z`.
+pub fn parse_iso(s: &str) -> Option<i64> {
+    let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+    parse_compact(&digits)
+}
+
+/// Reads dates like `20240131120000`, sometimes with a fraction.
+pub fn parse_compact(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let part = |from: usize, to: usize| s.get(from..to)?.parse::<i64>().ok();
+    let seconds = part(8, 10)? * 3600 + part(10, 12)? * 60 + part(12, 14)?;
+    Some(from_civil(part(0, 4)?, part(4, 6)?, part(6, 8)?, seconds))
+}
+
+pub fn base64(data: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for part in data.chunks(3) {
+        let n = (0..3).fold(0, |n, i| n << 8 | usize::from(*part.get(i).unwrap_or(&0)));
+        for i in 0..4 {
+            match i <= part.len() {
+                true => out.push(DIGITS[n >> (18 - 6 * i) & 63] as char),
+                false => out.push('='),
+            }
+        }
+    }
+    out
 }
 
 /// Nanoseconds since 1970 of a UTC date and the seconds of its day.
@@ -480,7 +521,22 @@ pub fn from_civil(year: i64, month: i64, day: i64, seconds: i64) -> i64 {
     let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    (days * 86_400 + seconds) * 1_000_000_000
+    (days * 86_400 + seconds).saturating_mul(1_000_000_000)
+}
+
+/// Year, month, day and seconds of the day of a time in seconds since 1970.
+pub fn to_civil(seconds: i64) -> (i64, i64, i64, i64) {
+    let days = seconds.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    (year, month, day, seconds.rem_euclid(86_400))
 }
 
 #[cfg(test)]
@@ -514,5 +570,15 @@ mod tests {
         assert_eq!(date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(date("Thu, 29 Feb 2024 23:59:59 GMT"), Some(1_709_251_199));
         assert_eq!(date("yesterday"), None);
+        let iso = parse_iso("1994-11-06T08:49:37.500Z");
+        assert_eq!(iso, Some(784_111_777_000_000_000));
+        for (data, text) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj")] {
+            assert_eq!(base64(data.as_bytes()), text);
+        }
+        for day in (-100_000..100_000).step_by(97) {
+            let (year, month, day_of_month, seconds) = to_civil(day * 86_400 + 5);
+            let ns = from_civil(year, month, day_of_month, seconds);
+            assert_eq!(ns, (day * 86_400 + 5) * 1_000_000_000);
+        }
     }
 }

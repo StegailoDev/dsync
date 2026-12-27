@@ -40,6 +40,8 @@ pub enum Location {
     Ssh { target: String, path: String },
     /// `http://`, `https://` or `ftp://`, only as a source.
     Web(String),
+    /// `s3://bucket/path`
+    S3(crate::web::Place),
     /// `dsync://host[:port]/path`, served by `dsync serve`.
     Daemon {
         host: String,
@@ -60,8 +62,10 @@ impl Location {
             });
         }
         let scheme = s.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
-        if matches!(scheme.as_deref(), Some("http" | "https" | "ftp")) {
-            return Ok(Location::Web(s.to_string()));
+        match scheme.as_deref() {
+            Some("http" | "https" | "ftp") => return Ok(Location::Web(s.to_string())),
+            Some("s3") => return crate::web::Place::parse(s).map(Location::S3),
+            _ => {}
         }
         let b = s.as_bytes();
         let windows_drive = b.len() >= 2
@@ -128,10 +132,16 @@ pub struct Config {
     /// How often to try again after a connection broke, without getting any
     /// further. Large files continue where they were interrupted.
     pub retries: u32,
-    /// Connections for downloads from web servers and S3.
-    pub web_connections: usize,
+    /// Connections to web servers, FTP servers and S3. The default depends on
+    /// what is transferred.
+    pub web_connections: Option<usize>,
     /// Sent to web servers: names in lower case, and values.
     pub headers: Vec<(String, String)>,
+    /// URL of a storage other than AWS.
+    pub s3_endpoint: Option<String>,
+    pub s3_region: Option<String>,
+    /// Section of the AWS configuration files.
+    pub s3_profile: Option<String>,
     /// What a downloaded file must have.
     pub(crate) digest: Option<crate::web::Digest>,
 }
@@ -166,7 +176,10 @@ impl Default for Config {
             transport: TransportMode::Auto,
             connections: 4,
             retries: 5,
-            web_connections: 10,
+            web_connections: None,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_profile: None,
             headers: Vec::new(),
             digest: None,
         }
@@ -204,10 +217,13 @@ impl Config {
                 "connections" => {
                     let count = value.parse::<usize>()?.max(1);
                     self.connections = count.min(16);
-                    self.web_connections = count.min(64);
+                    self.web_connections = Some(count.min(64));
                 }
                 "header" => self.headers.push(crate::web::parse_header(value)?),
                 "digest" => self.digest = Some(crate::web::Digest::parse(value)?),
+                "s3-endpoint" => self.s3_endpoint = Some(value.into()),
+                "s3-region" => self.s3_region = Some(value.into()),
+                "s3-profile" => self.s3_profile = Some(value.into()),
                 "retries" => self.retries = value.parse()?,
                 "transport" => {
                     self.transport = match value {
@@ -360,6 +376,12 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     match (&src, &dst) {
         (Location::Web(url), Location::Local(path)) => {
             return crate::web::download(url, path, cfg).await;
+        }
+        (Location::S3(_), Location::Local(_)) | (Location::Local(_), Location::S3(_)) => {
+            return crate::web::s3_sync(&src, &dst, cfg).await;
+        }
+        (Location::S3(_), _) | (_, Location::S3(_)) => {
+            bail!("files can only be copied between S3 and a local path")
         }
         (Location::Web(_), _) | (_, Location::Web(_)) => {
             bail!("files can only be downloaded from a web server, to a local path")
@@ -519,7 +541,7 @@ async fn run_session(
                 .unwrap_or_default();
             (ep, conn, token.into_bytes(), path)
         }
-        Some(Location::Local(_) | Location::Web(_)) => unreachable!(),
+        Some(Location::Local(_) | Location::Web(_) | Location::S3(_)) => unreachable!(),
     };
 
     // Extra connections start now, in parallel with the handshake, and join
@@ -1534,6 +1556,24 @@ pub fn config_dir() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|h| PathBuf::from(h).join(".config").join("dsync"))
         .unwrap_or_else(|| PathBuf::from(".dsync"))
+}
+
+/// For what can be found out again.
+pub fn cache_dir() -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(dir) = var("DSYNC_CACHE_DIR") {
+        return PathBuf::from(dir);
+    }
+    if cfg!(windows) {
+        if let Some(dir) = var("LOCALAPPDATA") {
+            return PathBuf::from(dir).join("dsync").join("cache");
+        }
+    }
+    match (var("XDG_CACHE_HOME"), var("HOME")) {
+        (Some(dir), _) => PathBuf::from(dir).join("dsync"),
+        (_, Some(home)) => PathBuf::from(home).join(".cache").join("dsync"),
+        _ => config_dir().join("cache"),
+    }
 }
 
 fn known_host(key: &str) -> Option<Fingerprint> {

@@ -4,6 +4,7 @@ use super::digest::Digest;
 use super::fetch::{FIRST_REQUEST, Item, Pool};
 use super::ftp;
 use super::http::{self, Client, Conn, Protocol, Url, header};
+use super::s3;
 use super::source::{Body, Connection, Source, parse_range};
 use crate::error::{Context, Result};
 use crate::event::Event;
@@ -11,7 +12,7 @@ use crate::meta::{self, Meta};
 use crate::partial::Temp;
 use crate::proto::Totals;
 use crate::scan::{has_trailing_separator, join_safe};
-use crate::session::{Config, Report};
+use crate::session::{Config, Location, Report};
 use crate::stats::{Stats, report_progress};
 use crate::{bail, err};
 use hyper::body::Incoming;
@@ -22,18 +23,41 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+/// Copies between S3 and a local path.
+pub async fn s3_sync(src: &Location, dst: &Location, cfg: &Config) -> Result<Report> {
+    let work = async |stats: Arc<Stats>| match (src, dst) {
+        (Location::S3(place), Location::Local(dst)) => s3::download(place, dst, cfg, &stats).await,
+        (Location::Local(src), Location::S3(place)) => s3::upload(src, place, cfg, &stats).await,
+        _ => bail!("files can only be copied between S3 and a local path"),
+    };
+    let report = with_report(cfg, work).await?;
+    Ok(Report {
+        push: matches!(dst, Location::S3(_)),
+        ..report
+    })
+}
+
 /// Downloads a file.
 pub async fn download(url: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    let started = Instant::now();
     let url = Url::parse(url)?;
+    let work = async |stats: Arc<Stats>| match url.scheme.as_str() {
+        "ftp" => ftp::download(&url, dst, cfg, &stats).await,
+        _ => download_http(&url, dst, cfg, &stats).await,
+    };
+    with_report(cfg, work).await
+}
+
+/// Counts what is done by `work`, which returns the number of connections.
+async fn with_report(
+    cfg: &Config,
+    work: impl AsyncFnOnce(Arc<Stats>) -> Result<usize>,
+) -> Result<Report> {
+    let started = Instant::now();
     let stats = Arc::new(Stats::default());
     let progress = cfg
         .progress
         .then(|| tokio::spawn(report_progress(stats.clone(), cfg.events.clone())));
-    let result = match url.scheme.as_str() {
-        "ftp" => ftp::download(&url, dst, cfg, &stats).await,
-        _ => download_http(&url, dst, cfg, &stats).await,
-    };
+    let result = work(stats.clone()).await;
     if let Some(progress) = progress {
         progress.abort();
         let _ = progress.await;
@@ -56,7 +80,10 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
     let client = Client::default();
     let mut headers = cfg.headers.clone();
     if let Some((name, password)) = &url.user {
-        let value = format!("Basic {}", base64(format!("{name}:{password}").as_bytes()));
+        let value = format!(
+            "Basic {}",
+            http::base64(format!("{name}:{password}").as_bytes())
+        );
         headers.push(("authorization".into(), value));
     }
     // The answer already brings data and tells the size. If the server knows
@@ -147,8 +174,13 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
         validator,
         identity: *blake3::hash(identity.as_bytes()).as_bytes(),
         digest: cfg.digest.clone(),
+        key: None,
+        late: false,
     };
-    let connections = cfg.web_connections.min(Pool::useful(size));
+    let connections = cfg
+        .web_connections
+        .unwrap_or(super::CONNECTIONS)
+        .min(Pool::useful(size));
     let source = Source::http(client, protocol, url, headers);
     let pool = Pool::new(source, stats.clone(), cfg, false);
     pool.add(item);
@@ -292,21 +324,6 @@ pub fn parse_header(s: &str) -> Result<(String, String)> {
     Ok((name, value.trim().to_string()))
 }
 
-fn base64(data: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for part in data.chunks(3) {
-        let n = (0..3).fold(0, |n, i| n << 8 | usize::from(*part.get(i).unwrap_or(&0)));
-        for i in 0..4 {
-            match i <= part.len() {
-                true => out.push(DIGITS[n >> (18 - 6 * i) & 63] as char),
-                false => out.push('='),
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,8 +345,5 @@ mod tests {
             ("x-a".into(), "b:c".into())
         );
         assert!(parse_header("a b: c").is_err());
-        for (data, text) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj")] {
-            assert_eq!(base64(data.as_bytes()), text);
-        }
     }
 }

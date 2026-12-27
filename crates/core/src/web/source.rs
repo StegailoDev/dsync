@@ -3,12 +3,14 @@
 use super::fetch::Item;
 use super::ftp::{self, Ftp};
 use super::http::{self, Client, Conn, Protocol, Url, header};
+use super::s3::{Call, Known, S3};
 use crate::err;
 use crate::error::{Error, Result};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::StatusCode;
 use hyper::body::Incoming;
+use std::sync::Arc;
 
 /// Why something could not be loaded.
 pub enum Failure {
@@ -31,6 +33,7 @@ pub enum Source {
     Ftp {
         client: Client,
     },
+    S3(Arc<S3>),
 }
 
 pub enum Connection {
@@ -41,6 +44,15 @@ pub enum Connection {
 pub enum Body {
     Http(Incoming),
     Ftp(ftp::Data),
+}
+
+impl Connection {
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Connection::Http(conn) => conn.is_closed(),
+            Connection::Ftp(_) => false,
+        }
+    }
 }
 
 impl Source {
@@ -83,6 +95,10 @@ impl Source {
                 *shared = conn.share();
                 Ok(Connection::Http(conn))
             }
+            Source::S3(s3) => {
+                let conn = s3.connect().await;
+                conn.map(Connection::Http).map_err(Failure::Connection)
+            }
             Source::Ftp { client } => {
                 let ftp = Ftp::connect(client, &item.url).await;
                 ftp.map(|f| Connection::Ftp(Box::new(f)))
@@ -95,7 +111,7 @@ impl Source {
     /// longer.
     pub fn request_time(&self) -> f64 {
         match self {
-            Source::Http { .. } => 2.0,
+            Source::Http { .. } | Source::S3(_) => 2.0,
             Source::Ftp { .. } => 8.0,
         }
     }
@@ -107,11 +123,17 @@ impl Source {
         item: &Item,
         from: u64,
         to: u64,
-    ) -> Result<Body, Failure> {
+    ) -> Result<(Body, Option<Known>), Failure> {
         let conn = match conn {
             Connection::Http(conn) => conn,
-            Connection::Ftp(ftp) => return ftp::open(ftp, item, from, to).await.map(Body::Ftp),
+            Connection::Ftp(ftp) => {
+                let data = ftp::open(ftp, item, from, to).await?;
+                return Ok((Body::Ftp(data), None));
+            }
         };
+        if let Source::S3(s3) = self {
+            return open_s3(s3, conn, item, from, to).await;
+        }
         let mut request = http::request("GET", &item.url);
         request = request.header("range", format!("bytes={from}-{}", to - 1));
         if let Some(validator) = &item.validator {
@@ -144,8 +166,40 @@ impl Source {
             }
             _ => return Err(Failure::File(http::status_error(status))),
         }
-        Ok(Body::Http(response.into_body()))
+        Ok((Body::Http(response.into_body()), None))
     }
+}
+
+async fn open_s3(
+    s3: &S3,
+    conn: &mut Conn,
+    item: &Item,
+    from: u64,
+    to: u64,
+) -> Result<(Body, Option<Known>), Failure> {
+    let mut call = Call::new("GET", item.key.as_deref().unwrap_or_default());
+    if item.size > 0 {
+        let range = format!("bytes={from}-{}", to - 1);
+        call.headers.push(("range".into(), range));
+    }
+    if let Some(etag) = &item.validator {
+        call.headers
+            .push(("if-match".into(), format!("\"{etag}\"")));
+    }
+    let response = s3.send(conn, &call).await.map_err(Failure::Connection)?;
+    let status = response.status();
+    if status.is_success() {
+        let known = Known::from_headers(response.headers());
+        return Ok((Body::Http(response.into_body()), Some(known)));
+    }
+    if matches!(status.as_u16(), 404 | 412 | 416) {
+        return Err(Failure::File(err!("the object changed or was deleted")));
+    }
+    let (failure, again) = s3.failure(response).await;
+    Err(match again {
+        true => Failure::Connection(failure.into()),
+        false => Failure::File(failure.into()),
+    })
 }
 
 /// Reads the start and the size of the whole file from `Content-Range`.
