@@ -17,7 +17,9 @@ use crate::error::Result;
 use crate::event::Events;
 use crate::lanes::Lanes;
 use crate::proto::*;
-use crate::receiver::{DataStreams, Round, ensure_no_symlink_parents, remove_file, run_receiver};
+use crate::receiver::{
+    DataStreams, Listed, Round, ensure_no_symlink_parents, remove_file, run_receiver,
+};
 use crate::scan::{SourceTree, join_safe};
 use crate::sender::{Source, hash_reader, run_sender};
 use crate::stats::Stats;
@@ -240,7 +242,7 @@ pub fn apply(index: &Index, work: &Work, events: &Events) -> Done {
         .moves
         .iter()
         .zip(moved)
-        .map(|(m, moved)| index.sig_at(&m.to).filter(|_| moved))
+        .map(|(m, moved)| moved.then(|| m.expected.clone()))
         .collect();
     done
 }
@@ -306,11 +308,15 @@ pub fn hash_files(root: &Path, paths: &[String]) -> Vec<Option<Hash>> {
 
 /// The entries of a round and which of them are in place, on the receiving side.
 /// Returns the number of the last change, and what is in place now.
-pub fn received(index: &Index, listed: &[(Entry, bool)]) -> (u64, Vec<Option<Sig>>) {
+pub fn received(index: &Index, listed: &[Listed]) -> (u64, Vec<Option<Sig>>) {
     let seq = index.refresh(listed.iter().map(|(e, _)| &e.path));
     let sigs = listed
         .iter()
-        .map(|(e, done)| index.sig_at(&e.path).filter(|_| *done))
+        .map(|(_, there)| match there {
+            Some(there) if there.kind == Kind::File => Some(index.sig(there)),
+            Some(there) => index.sig_at(&there.path),
+            None => None,
+        })
         .collect();
     (seq, sigs)
 }

@@ -17,7 +17,7 @@ use crate::event::{self, Event, Events};
 use crate::lanes::first;
 use crate::proto::*;
 use crate::receiver::{DataStreams, Round, run_receiver};
-use crate::sender::{Source, run_sender};
+use crate::sender::{MEANTIME, Source, run_sender};
 use crate::session::{Config, Location, Report, Session};
 use crate::stats::{Stats, report_progress};
 use crate::web::both;
@@ -121,6 +121,9 @@ struct Engine<'a> {
     failed: HashMap<String, [Option<Sig>; 2]>,
     /// The same for what has changed on both sides.
     conflicts: HashMap<String, [Option<Sig>; 2]>,
+    /// What is being copied: from which side, and how it was there. If the
+    /// connection breaks, it may have arrived.
+    under_way: HashMap<String, (usize, Sig)>,
     /// Files that are copied because they could not be moved.
     unmovable: HashSet<String>,
     started: Instant,
@@ -141,6 +144,8 @@ struct Live {
     opts: Arc<Options>,
     stats: Arc<Stats>,
     events: [Events; 2],
+    /// The same for what has not worked before.
+    again: [Events; 2],
     rounds: AtomicU64,
     /// Ends with the session.
     _tasks: tokio::task::JoinSet<()>,
@@ -190,6 +195,7 @@ impl<'a> Engine<'a> {
             pending: BTreeSet::new(),
             failed: HashMap::new(),
             conflicts: HashMap::new(),
+            under_way: HashMap::new(),
             unmovable: HashSet::new(),
             started: Instant::now(),
             stats: Arc::new(Stats::default()),
@@ -421,9 +427,16 @@ impl<'a> Engine<'a> {
         self.apply(work, live, quiet, &mut result).await?;
 
         let events = match quiet {
-            true => [Events::default(), Events::default()],
-            false => live.events.clone(),
+            true => &live.again,
+            false => &live.events,
         };
+        for from in [LOCAL, REMOTE] {
+            for path in &plan.copies[from] {
+                if let Some(sig) = self.now[from].get(path) {
+                    self.under_way.insert(path.clone(), (from, sig.clone()));
+                }
+            }
+        }
         let progress = (self.cfg.progress && !quiet)
             .then(|| tokio::spawn(report_progress(self.stats.clone(), self.cfg.events.clone())));
         let [push, pull] = &plan.copies;
@@ -459,6 +472,7 @@ impl<'a> Engine<'a> {
             }
             self.wait_for(1 - from, seq, live).await?;
         }
+        self.under_way.clear();
         self.failed.extend(tried);
         result.literal_bytes = self.stats.literal_bytes.load(Relaxed) - before;
         result.elapsed = started.elapsed();
@@ -477,6 +491,7 @@ impl<'a> Engine<'a> {
         let mut plan = Plan::default();
         let mut compare = Vec::new();
         for path in std::mem::take(&mut self.pending) {
+            self.has_arrived(&path);
             let now = self.both(&path);
             let is_link = |sig: &Option<&Sig>| sig.is_some_and(|s| s.kind == Kind::Symlink);
             if !live.links() && now.iter().any(is_link) {
@@ -531,6 +546,21 @@ impl<'a> Engine<'a> {
             plan.tried.insert(path.clone(), self.state(path));
         }
         Ok(plan)
+    }
+
+    /// Finds out whether something was copied just before a connection broke.
+    fn has_arrived(&mut self, path: &str) {
+        let Some((from, sent)) = self.under_way.remove(path) else {
+            return;
+        };
+        let there = self.now[1 - from].get(path);
+        if let Some(there) = there.filter(|there| there.same_as(&sent)) {
+            let both = match from {
+                LOCAL => [sent, there.clone()],
+                _ => [there.clone(), sent],
+            };
+            self.agree(path.to_string(), both);
+        }
     }
 
     fn conflict(&mut self, path: String, plan: &mut Plan) {
@@ -852,14 +882,24 @@ impl Live {
         });
         let lanes = session.lanes.clone();
         tasks.spawn(async move { lanes.choose_path().await });
-        let events = [LOCAL, REMOTE].map(|from| {
-            let rules = engine.rules;
-            let events = cfg.events.clone();
+        let told = Arc::new(Mutex::new(HashSet::new()));
+        // Something else may be at work on the files. That only matters if it
+        // does not go away.
+        let events = |from: usize, again: bool| {
+            let (rules, once) = (engine.rules, engine.once);
+            let (events, told) = (cfg.events.clone(), told.clone());
             Events::new(move |event| match event {
                 Event::File(path) => events.emit(Event::File(&name(rules, from, path))),
+                Event::Warning(text) if !once => {
+                    let passing = text.ends_with(MEANTIME);
+                    let is_new = || told.lock().expect("told lock").insert(text.to_string());
+                    if passing == again && (!again || is_new()) {
+                        events.emit(event);
+                    }
+                }
                 event => events.emit(event),
             })
-        });
+        };
         Self {
             conn: session.lanes.connections().swap_remove(0),
             streams: Arc::new(tokio::sync::Mutex::new(DataStreams::new(&session.lanes))),
@@ -868,7 +908,8 @@ impl Live {
             changes: [local, remote],
             opts: Arc::new(cfg.options.clone()),
             stats: engine.stats.clone(),
-            events,
+            events: [events(LOCAL, false), events(REMOTE, false)],
+            again: [events(LOCAL, true), events(REMOTE, true)],
             rounds: AtomicU64::new(1),
             _tasks: tasks,
         }

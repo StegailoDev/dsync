@@ -292,6 +292,29 @@ fn watches() {
     assert_eq!(fs::read(t.a("busy")).unwrap(), b"199");
 }
 
+/// What is changed the moment it has arrived is a change like any other.
+#[test]
+fn notices_changes_at_once() {
+    let t = Pair::new("race");
+    let (src, url, cfg) = (t.a(""), t.url.clone(), t.cfg.clone());
+    std::thread::spawn(move || dsync::watch(src.to_str().unwrap(), &url, &cfg));
+    t.wait("start", || t.log().iter().any(|l| l == "watching"));
+    for i in 0..60 {
+        let name = i.to_string();
+        let (from, to) = match i % 2 {
+            0 => (t.a(&name), t.b(&name)),
+            _ => (t.b(&name), t.a(&name)),
+        };
+        fs::write(&from, "new").unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !to.exists() {
+            assert!(Instant::now() < end, "{name}: {:?}", t.log());
+        }
+        fs::write(&to, "changed at once").unwrap();
+        t.wait(&name, || fs::read(&from).unwrap() == b"changed at once");
+    }
+}
+
 #[test]
 fn watches_one_direction() {
     let mut t = Pair::new("one");

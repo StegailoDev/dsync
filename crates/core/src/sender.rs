@@ -87,6 +87,10 @@ impl Want {
     }
 }
 
+/// How messages end about files that were changed by something else. They are
+/// looked at again while watching.
+pub const MEANTIME: &str = "in the meantime";
+
 /// What to send.
 pub enum Source {
     Path(String),
@@ -585,10 +589,13 @@ fn produce_inner(
     abs: &Path,
     out: &mut Out<'_>,
 ) -> Result<bool> {
-    let mut file = File::open(abs).with_ctx(|| format!("cannot open {}", abs.display()))?;
+    let mut file = match File::open(abs) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("deleted {MEANTIME}"),
+        file => file.with_ctx(|| format!("cannot open {}", abs.display()))?,
+    };
     let meta = file.metadata()?;
     if part.count > 1 && meta.len() != part.size {
-        bail!("file changed while being sent");
+        bail!("changed {MEANTIME}");
     }
     let header = |mode: u8| {
         let size = meta.len();

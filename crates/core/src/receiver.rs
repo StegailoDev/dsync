@@ -9,8 +9,8 @@ use crate::lanes::{Lanes, first};
 use crate::meta::{self, Meta};
 use crate::partial::{self, SEGMENT, Temp};
 use crate::proto::*;
-use crate::scan::{Excludes, has_trailing_separator, join_safe};
-use crate::sender::{WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, hash_reader};
+use crate::scan::{Excludes, entry_from_meta, has_trailing_separator, join_safe};
+use crate::sender::{MEANTIME, WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, hash_reader};
 use crate::stats::Stats;
 use crate::watch::Sig;
 use crate::wire::{self, Dec, Frame, read_frame};
@@ -97,12 +97,15 @@ struct Shared {
 struct Guard {
     first: u64,
     expected: Expected,
-    /// The entries so far, and whether each is in place.
-    listed: Mutex<Vec<(Entry, bool)>>,
+    listed: Mutex<Vec<Listed>>,
 }
 
 type Expected = Box<dyn Fn(usize, &str) -> Option<Sig> + Send + Sync>;
-type Finish = Box<dyn FnOnce(&[(Entry, bool)], &mut Frame) + Send>;
+type Finish = Box<dyn FnOnce(&[Listed], &mut Frame) + Send>;
+
+/// An entry of a round and, once it is in place, how it is there. That is not
+/// looked up afterwards: something else may have changed it again.
+pub type Listed = (Entry, Option<Entry>);
 
 /// One of many rounds on the same connections. Nothing is replaced that is not
 /// known, and an entry that cannot be written does not end the round.
@@ -135,7 +138,34 @@ impl Shared {
     fn in_place(&self, index: u64) {
         if let Some(guard) = &self.guard {
             let i = (index - guard.first) as usize;
-            guard.listed.lock().expect("list lock")[i].1 = true;
+            let (entry, there) = &mut guard.listed.lock().expect("list lock")[i];
+            *there = Some(entry.clone());
+        }
+    }
+
+    /// Like `in_place`, for a file that is at `path` now, or will be moved to
+    /// its place.
+    fn file_in_place(&self, index: u64, path: &Path) -> Result<()> {
+        if let Some(guard) = &self.guard {
+            let meta = fs::symlink_metadata(path)?;
+            let i = (index - guard.first) as usize;
+            let (entry, there) = &mut guard.listed.lock().expect("list lock")[i];
+            let name = entry.path.clone();
+            *there = Some(entry_from_meta(
+                Kind::File,
+                name,
+                path,
+                &meta,
+                String::new(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn not_in_place(&self, index: u64) {
+        if let Some(guard) = &self.guard {
+            let i = (index - guard.first) as usize;
+            guard.listed.lock().expect("list lock")[i].1 = None;
         }
     }
 }
@@ -189,8 +219,8 @@ impl Dest {
 
 pub struct ReceiverOutcome {
     pub sender: Totals,
-    /// The entries of a round, and which are in place.
-    pub listed: Vec<(Entry, bool)>,
+    /// The entries of a round.
+    pub listed: Vec<Listed>,
 }
 
 pub enum Incoming {
@@ -433,7 +463,7 @@ pub async fn run_receiver(
                         index += 1;
                         if let Some(guard) = &shared.guard {
                             let mut listed = guard.listed.lock().expect("list lock");
-                            listed.push((entry.clone(), false));
+                            listed.push((entry.clone(), None));
                         }
                         let target = match dest_map.target(&entry.path) {
                             Ok(target) => target,
@@ -457,7 +487,10 @@ pub async fn run_receiver(
                             }
                         }
                         if entry.kind != Kind::Dir && !shared.may_replace(i, &target) {
-                            // It is looked at again.
+                            events.warn(format!(
+                                "{}: its place was taken, or changed {MEANTIME}",
+                                entry.path
+                            ));
                             continue;
                         }
                         match entry.kind {
@@ -669,7 +702,8 @@ fn plan_file(
                     entry.meta.correct(&target, &local, opts.preserve_perms);
                 }
                 Stats::add(&shared.stats.files_unchanged, 1);
-                shared.in_place(index);
+                // If it is gone by now, that is noticed as any other change.
+                let _ = shared.file_in_place(index, &target);
                 return Ok(None);
             }
             check = opts.checksum && local.len() == entry.size;
@@ -1130,7 +1164,7 @@ async fn receive_segment(
         if a.failed || !in_range {
             Err(err!("skipped"))
         } else if a.meta.mtime != seg.meta.mtime {
-            Err(err!("file changed while being sent"))
+            Err(err!("changed {MEANTIME}"))
         } else {
             a.tmp.clone().ok_or_else(|| err!("skipped"))
         }
@@ -1321,7 +1355,7 @@ fn write_file(
                     let _ = meta.apply(&planned.target, None, shared.opts.preserve_perms);
                     Stats::add(&stats.files_unchanged, 1);
                     Stats::add(&stats.matched_bytes, planned.size);
-                    shared.in_place(index);
+                    shared.file_in_place(index, &planned.target)?;
                     return Ok(Completion::Done);
                 }
                 T_FAIL => bail!("{}", Dec::new(&payload).str()?),
@@ -1488,10 +1522,13 @@ fn install(tmp: Temp, target: &Path, meta: Meta, shared: &Shared, index: u64) ->
     }
     meta.apply(tmp.path(), Some(tmp.file()), shared.opts.preserve_perms)?;
     if !shared.may_replace(index, target) {
-        bail!("changed here in the meantime");
+        bail!("replaced or changed {MEANTIME}");
     }
-    tmp.install(target)?;
-    shared.in_place(index);
+    shared.file_in_place(index, tmp.path())?;
+    if let Err(e) = tmp.install(target) {
+        shared.not_in_place(index);
+        return Err(e);
+    }
     Stats::add(&shared.stats.files_transferred, 1);
     Ok(())
 }
