@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 
 /// Memory for the contents of requests, in KiB.
-const MEMORY: usize = 256 << 10;
+const MEMORY: usize = 128 << 10;
 const IDLE: Duration = Duration::from_millis(100);
 
 /// Where the cache for a single object is.
