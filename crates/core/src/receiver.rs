@@ -414,7 +414,14 @@ pub async fn run_receiver(
             // What could not be read at the source is not gone from it.
             events.warn("the source could not be read completely, nothing was deleted");
         } else {
-            delete_extraneous(&dest_map.root, &keep, &excludes, &shared);
+            delete_extraneous(
+                &dest_map.root,
+                &keep,
+                &excludes,
+                opts.dry_run,
+                &stats,
+                &events,
+            );
         }
     }
     let (flush_tx, flushed) = oneshot::channel();
@@ -1333,7 +1340,7 @@ fn remove_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn make_dir(target: &Path, delete: bool) -> Result<()> {
+pub fn make_dir(target: &Path, delete: bool) -> Result<()> {
     match fs::symlink_metadata(target) {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => {
@@ -1383,7 +1390,7 @@ fn make_symlink(target: &Path, _link: &str) -> Result<()> {
 
 /// Refuses to write through a symlinked directory inside the destination,
 /// which a hostile or confused peer could otherwise use to escape it.
-fn ensure_no_symlink_parents(
+pub fn ensure_no_symlink_parents(
     root: &Path,
     target: &Path,
     safe: &mut HashSet<PathBuf>,
@@ -1411,7 +1418,14 @@ fn ensure_no_symlink_parents(
     Ok(())
 }
 
-fn delete_extraneous(root: &Path, keep: &HashSet<String>, excludes: &Excludes, shared: &Shared) {
+pub fn delete_extraneous(
+    root: &Path,
+    keep: &HashSet<String>,
+    excludes: &Excludes,
+    dry_run: bool,
+    stats: &Stats,
+    events: &Events,
+) {
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let Ok(read) = fs::read_dir(&dir) else {
@@ -1437,7 +1451,7 @@ fn delete_extraneous(root: &Path, keep: &HashSet<String>, excludes: &Excludes, s
                 }
                 continue;
             }
-            let result = if shared.opts.dry_run {
+            let result = if dry_run {
                 Ok(())
             } else if is_dir {
                 fs::remove_dir_all(item.path())
@@ -1446,12 +1460,12 @@ fn delete_extraneous(root: &Path, keep: &HashSet<String>, excludes: &Excludes, s
             };
             match result {
                 Ok(()) => {
-                    Stats::add(&shared.stats.files_deleted, 1);
-                    shared.events.emit(Event::Deleted(&rel));
+                    Stats::add(&stats.files_deleted, 1);
+                    events.emit(Event::Deleted(&rel));
                 }
                 Err(e) => {
-                    Stats::add(&shared.stats.errors, 1);
-                    shared.events.warn(format!("cannot delete {rel}: {e}"));
+                    Stats::add(&stats.errors, 1);
+                    events.warn(format!("cannot delete {rel}: {e}"));
                 }
             }
         }

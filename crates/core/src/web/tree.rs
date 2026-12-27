@@ -1,0 +1,186 @@
+//! Compares a list of remote files with a local directory.
+
+use super::digest::Digest;
+use super::fetch::{Item, Pool};
+use super::http::Url;
+use crate::bail;
+use crate::error::{Context, Result};
+use crate::event::Event;
+use crate::meta::{self, Meta};
+use crate::receiver::{delete_extraneous, ensure_no_symlink_parents, make_dir};
+use crate::scan::{Excludes, join_safe};
+use crate::session::Config;
+use crate::stats::Stats;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// A file on a server.
+pub struct Remote {
+    /// Path below the destination.
+    pub rel: String,
+    pub size: u64,
+    pub meta: Meta,
+    /// How exact the time is, in nanoseconds.
+    pub precision: i64,
+    pub url: Url,
+    pub validator: Option<String>,
+    pub digest: Option<Digest>,
+}
+
+pub struct Tree<'a> {
+    root: PathBuf,
+    cfg: &'a Config,
+    stats: Arc<Stats>,
+    pool: Arc<Pool>,
+    excludes: Excludes,
+    keep: HashSet<String>,
+    safe: HashSet<PathBuf>,
+    dirs: Vec<(PathBuf, Meta)>,
+}
+
+impl<'a> Tree<'a> {
+    pub fn new(root: &Path, cfg: &'a Config, stats: Arc<Stats>, pool: Arc<Pool>) -> Result<Self> {
+        if !cfg.options.dry_run {
+            fs::create_dir_all(root).with_ctx(|| format!("cannot create {}", root.display()))?;
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            cfg,
+            stats,
+            pool,
+            excludes: Excludes::new(&cfg.options.excludes),
+            keep: HashSet::new(),
+            safe: HashSet::new(),
+            dirs: Vec::new(),
+        })
+    }
+
+    /// Whether the user does not want a path. Whoever lists the files asks
+    /// before going into a directory.
+    pub fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        self.excludes.matches(rel, name, is_dir)
+    }
+
+    fn target(&mut self, rel: &str) -> Result<PathBuf> {
+        let target = join_safe(&self.root, rel)?;
+        if !self.cfg.options.dry_run {
+            ensure_no_symlink_parents(&self.root, &target, &mut self.safe)?;
+        }
+        Ok(target)
+    }
+
+    fn report(&self, rel: &str, result: Result<()>) {
+        if let Err(e) = result {
+            Stats::add(&self.stats.errors, 1);
+            self.cfg.events.warn(format!("{rel}: {e}"));
+        }
+    }
+
+    /// Directories come before what is in them.
+    pub fn dir(&mut self, rel: &str, meta: Option<Meta>) {
+        if !self.keep.insert(rel.to_string()) {
+            return;
+        }
+        Stats::add(&self.stats.dirs, 1);
+        if self.cfg.options.dry_run {
+            return;
+        }
+        let made = self.target(rel).and_then(|target| {
+            make_dir(&target, self.cfg.options.delete)?;
+            self.dirs.extend(meta.map(|meta| (target, meta)));
+            Ok(())
+        });
+        self.report(rel, made);
+    }
+
+    pub fn file(&mut self, remote: Remote) {
+        self.keep.insert(remote.rel.clone());
+        Stats::add(&self.stats.files, 1);
+        Stats::add(&self.stats.bytes, remote.size);
+        let rel = remote.rel.clone();
+        let planned = self.plan(remote);
+        self.report(&rel, planned);
+    }
+
+    fn plan(&mut self, remote: Remote) -> Result<()> {
+        let options = &self.cfg.options;
+        let (dry_run, delete) = (options.dry_run, options.delete);
+        let perms = self.pool.permissions();
+        let target = self.target(&remote.rel)?;
+        if let Ok(local) = fs::symlink_metadata(&target) {
+            if local.is_file() {
+                if self.is_same(&target, &local, &remote) {
+                    if !dry_run {
+                        remote.meta.correct(&target, &local, perms);
+                    }
+                    Stats::add(&self.stats.files_unchanged, 1);
+                    return Ok(());
+                }
+            } else if local.is_dir() {
+                if !delete {
+                    bail!("a directory is in the way (use --delete)");
+                }
+                if !dry_run {
+                    fs::remove_dir_all(&target)?;
+                }
+            } else if !dry_run {
+                fs::remove_file(&target)?;
+            }
+        }
+        if dry_run {
+            self.cfg.events.emit(Event::File(&remote.rel));
+            return Ok(());
+        }
+        let version = format!(
+            "{} {} {:?} {}",
+            remote.url.path, remote.size, remote.validator, remote.meta.mtime
+        );
+        self.pool.add(Item {
+            name: remote.rel,
+            target,
+            size: remote.size,
+            meta: remote.meta,
+            url: remote.url,
+            validator: remote.validator,
+            identity: *blake3::hash(version.as_bytes()).as_bytes(),
+            digest: remote.digest,
+        });
+        Ok(())
+    }
+
+    fn is_same(&self, target: &Path, local: &fs::Metadata, remote: &Remote) -> bool {
+        if local.len() != remote.size {
+            return false;
+        }
+        if self.cfg.options.checksum {
+            // Without a checksum there is no way to know.
+            let digest = remote.digest.as_ref();
+            let file = || fs::File::open(target).map_err(Into::into);
+            return digest.is_some_and(|d| file().and_then(|f| d.check(f)).is_ok());
+        }
+        let time = local.modified().map(meta::system_time_ns);
+        time.is_ok_and(|t| (t - remote.meta.mtime).abs() < remote.precision)
+    }
+
+    /// Everything was listed and loaded, or some of it was not `listed`.
+    pub fn finish(self, listed: bool) {
+        let options = &self.cfg.options;
+        if !options.dry_run {
+            for (dir, meta) in self.dirs.iter().rev() {
+                let _ = meta.apply(dir, None, self.pool.permissions());
+            }
+        }
+        if options.delete && listed {
+            let (stats, events) = (&self.stats, &self.cfg.events);
+            let (keep, excludes) = (&self.keep, &self.excludes);
+            delete_extraneous(&self.root, keep, excludes, options.dry_run, stats, events);
+        } else if options.delete {
+            self.cfg
+                .events
+                .warn("the source could not be read completely, nothing was deleted");
+        }
+    }
+}

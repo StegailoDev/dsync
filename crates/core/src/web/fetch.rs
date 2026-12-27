@@ -37,8 +37,6 @@ const SEGMENTS: u64 = 512;
 const IDLE: Duration = Duration::from_millis(200);
 /// Expected rest of a segment, in seconds, that makes it worth loading twice.
 const SLOW: f64 = 1.0;
-/// Requests should take about this long, in seconds.
-const REQUEST: f64 = 2.0;
 /// Size of a request while the speed is not known.
 pub const FIRST_REQUEST: u64 = 8 << 20;
 /// Shorter rests, in seconds, are not worth another connection.
@@ -268,6 +266,15 @@ impl Pool {
     pub fn close(&self) {
         self.queue().closed = true;
         self.changed.notify_waiters();
+    }
+
+    /// Whether files get the mode that came with them.
+    pub fn permissions(&self) -> bool {
+        self.permissions
+    }
+
+    pub fn source(&self) -> &Source {
+        &self.source
     }
 
     pub fn peak(&self) -> usize {
@@ -561,7 +568,7 @@ impl Pool {
         let mut q = self.queue();
         let count = match q.typical {
             0.0 => FIRST_REQUEST.div_ceil(segment),
-            time => (REQUEST / time).ceil() as u64,
+            time => (self.source.request_time() / time).ceil() as u64,
         };
         let a = q.active.get_mut(&id)?;
         a.asked = (a.part.from + count).min(a.part.to);
@@ -681,6 +688,12 @@ impl Link {
         }
     }
 
+    async fn reuse(&mut self, body: Body) {
+        if !body.finish(self.conn.as_mut()).await {
+            self.disconnect();
+        }
+    }
+
     /// Loads a part. Returns `false` if this connection is not needed any more.
     async fn load(&mut self, id: u64, file: &Arc<Loading>) -> bool {
         let pool = self.pool.clone();
@@ -787,6 +800,7 @@ impl Link {
             let Some(mut data) = body.next().await.map_err(Failure::Connection)? else {
                 if received == end {
                     // The request ended in the middle of a segment.
+                    self.reuse(body).await;
                     return Ok(());
                 }
                 return Err(Failure::Connection(err!(
@@ -828,7 +842,7 @@ impl Link {
                     Some(next) => {
                         *at = Cursor::new(file, next);
                         if received == end && data.is_empty() {
-                            body.finish(self.conn.as_mut()).await;
+                            self.reuse(body).await;
                             return Ok(());
                         }
                     }
@@ -837,7 +851,7 @@ impl Link {
                         if received < end || !data.is_empty() {
                             self.disconnect();
                         } else {
-                            body.finish(self.conn.as_mut()).await;
+                            self.reuse(body).await;
                         }
                         return Ok(());
                     }

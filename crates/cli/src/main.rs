@@ -19,6 +19,7 @@ Locations:
   [user@]host:path           remote over SSH (dsync must be installed there)
   dsync://host[:port]/path   remote dsync daemon (default port 7444)
   http://... https://...     file on a web server, only as SRC
+  ftp://[user:pass@]host/... file or directory on an FTP server, only as SRC
 
   As with rsync, `src/` copies the contents of src, `src` copies the
   directory itself into DST.

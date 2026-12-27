@@ -2,6 +2,7 @@
 
 use super::digest::Digest;
 use super::fetch::{FIRST_REQUEST, Item, Pool};
+use super::ftp;
 use super::http::{self, Client, Conn, Protocol, Url, header};
 use super::source::{Body, Connection, Source, parse_range};
 use crate::error::{Context, Result};
@@ -29,7 +30,10 @@ pub async fn download(url: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let progress = cfg
         .progress
         .then(|| tokio::spawn(report_progress(stats.clone(), cfg.events.clone())));
-    let result = download_http(&url, dst, cfg, &stats).await;
+    let result = match url.scheme.as_str() {
+        "ftp" => ftp::download(&url, dst, cfg, &stats).await,
+        _ => download_http(&url, dst, cfg, &stats).await,
+    };
     if let Some(progress) = progress {
         progress.abort();
         let _ = progress.await;

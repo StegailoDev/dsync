@@ -2,8 +2,10 @@
 
 mod digest;
 mod fetch;
+mod ftp;
 mod http;
 mod source;
+mod tree;
 mod url;
 
 pub use digest::Digest;

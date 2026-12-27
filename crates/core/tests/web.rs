@@ -359,3 +359,187 @@ fn names_checksums_and_errors() {
     assert!(e.to_string().contains("404"), "{e}");
     assert!(dsync::sync(&t.arg("as.bin"), &url, &config().0).is_err());
 }
+
+/// An FTP server with these files. It knows `MLSD` or only `LIST`.
+struct FtpSite {
+    files: Vec<(&'static str, Vec<u8>)>,
+    mlsd: bool,
+    /// More connections than this are refused.
+    limit: usize,
+    open: AtomicUsize,
+}
+
+impl FtpSite {
+    fn start(self) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ftp://me:se%20cret@{}", listener.local_addr().unwrap());
+        let site = Arc::new(self);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let site = site.clone();
+                std::thread::spawn(move || {
+                    let open = site.open.fetch_add(1, SeqCst) + 1;
+                    let _ = site.serve(stream, open);
+                    site.open.fetch_sub(1, SeqCst);
+                });
+            }
+        });
+        url
+    }
+
+    /// Lines for the entries of a directory.
+    fn list(&self, dir: &str) -> String {
+        let mut out = String::new();
+        let mut dirs = std::collections::BTreeSet::new();
+        for (path, data) in &self.files {
+            let Some(rest) = path.strip_prefix(dir) else {
+                continue;
+            };
+            match (rest.split_once('/'), self.mlsd) {
+                (Some((sub, _)), _) => {
+                    dirs.insert(sub);
+                }
+                (None, true) => {
+                    out += &format!(
+                        "type=file;size={};modify=20240102030405; {rest}\r\n",
+                        data.len()
+                    );
+                }
+                (None, false) => {
+                    out += &format!("-rw-r--r-- 1 me us {} Jan 02 2024 {rest}\r\n", data.len());
+                }
+            }
+        }
+        for sub in dirs {
+            out += &match self.mlsd {
+                true => format!("type=dir;modify=20240102030405; {sub}\r\n"),
+                false => format!("drwxr-xr-x 2 me us 4096 Jan 02 2024 {sub}\r\n"),
+            };
+        }
+        out
+    }
+
+    fn serve(&self, stream: TcpStream, open: usize) -> std::io::Result<()> {
+        let mut out = stream.try_clone()?;
+        if open > self.limit {
+            return write!(out, "421 Too many connections\r\n");
+        }
+        write!(out, "220-Hello\r\n220 there\r\n")?;
+        let (mut dir, mut from) = (String::new(), 0);
+        let mut data: Option<TcpListener> = None;
+        for line in BufReader::new(stream).lines() {
+            let line = line?;
+            let (command, arg) = line.split_once(' ').unwrap_or((&line, ""));
+            let path = match arg.strip_prefix('/') {
+                Some(path) => path.to_string(),
+                None => format!("{dir}{arg}"),
+            };
+            let file = self.files.iter().find(|(p, _)| *p == path).map(|(_, d)| d);
+            match (command, file) {
+                ("USER", _) => write!(out, "331 Password?\r\n")?,
+                ("PASS", _) if arg != "se cret" => write!(out, "530 No\r\n")?,
+                ("PWD", _) => write!(out, "257 \"/home\" is it\r\n")?,
+                ("CWD", _) if self.files.iter().all(|(p, _)| !p.starts_with(&path)) => {
+                    write!(out, "550 No\r\n")?;
+                }
+                ("CWD", _) => {
+                    dir = path;
+                    write!(out, "250 OK\r\n")?;
+                }
+                ("EPSV", _) if self.mlsd => {
+                    let listener = TcpListener::bind("127.0.0.1:0")?;
+                    write!(out, "229 Use (|||{}|)\r\n", listener.local_addr()?.port())?;
+                    data = Some(listener);
+                }
+                ("PASV", _) => {
+                    let listener = TcpListener::bind("127.0.0.1:0")?;
+                    let port = listener.local_addr()?.port();
+                    write!(out, "227 Use (10,0,0,1,{},{})\r\n", port >> 8, port & 255)?;
+                    data = Some(listener);
+                }
+                ("REST", _) => {
+                    from = arg.parse().unwrap();
+                    write!(out, "350 OK\r\n")?;
+                }
+                ("SIZE", Some(d)) => write!(out, "213 {}\r\n", d.len())?,
+                ("MDTM", Some(_)) => write!(out, "213 20240102030405\r\n")?,
+                ("SIZE" | "MDTM" | "RETR", None) => write!(out, "550 No\r\n")?,
+                ("MLSD", _) if self.mlsd => {
+                    self.send(&mut out, &data, self.list(&dir).as_bytes())?
+                }
+                ("LIST", _) => self.send(&mut out, &data, self.list(&dir).as_bytes())?,
+                ("RETR", Some(d)) => {
+                    self.send(&mut out, &data, &d[std::mem::take(&mut from)..])?;
+                }
+                ("TYPE" | "OPTS" | "PASS" | "NOOP", _) => write!(out, "200 OK\r\n")?,
+                _ => write!(out, "502 What?\r\n")?,
+            }
+        }
+        Ok(())
+    }
+
+    fn send(
+        &self,
+        out: &mut TcpStream,
+        data: &Option<TcpListener>,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let (mut to, _) = data.as_ref().unwrap().accept()?;
+        write!(out, "150 Here it is\r\n")?;
+        let sent = to.write_all(bytes);
+        drop(to);
+        match sent {
+            Ok(()) => write!(out, "226 Done\r\n"),
+            Err(_) => write!(out, "426 Broken\r\n"),
+        }
+    }
+}
+
+#[test]
+fn copies_directories_from_ftp() {
+    let big = noise(20 << 20);
+    for (mlsd, limit) in [(true, 100), (false, 3)] {
+        let t = TempDir::new(&format!("ftp-{mlsd}"));
+        let url = FtpSite {
+            files: vec![
+                ("home/top.txt", b"top".to_vec()),
+                ("home/pub/big one.bin", big.clone()),
+                ("home/pub/empty", Vec::new()),
+                ("home/pub/sub/deep/a b", b"deep".to_vec()),
+                ("home/pub/sub/skip.tmp", b"skip".to_vec()),
+            ],
+            mlsd,
+            limit,
+            open: AtomicUsize::new(0),
+        }
+        .start();
+        let (mut cfg, _) = config();
+        cfg.set("exclude", "*.tmp").unwrap();
+        cfg.set("delete", "true").unwrap();
+        fs::create_dir_all(t.arg("dst/old")).unwrap();
+        for again in [false, true] {
+            let r = dsync::sync(&format!("{url}/pub/"), &t.arg("dst"), &cfg).unwrap();
+            assert_eq!(r.errors(), 0);
+            assert_eq!(r.receiver.files_unchanged, if again { 3 } else { 0 });
+        }
+        assert!(fs::read(t.arg("dst/big one.bin")).unwrap() == big);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p| fs::metadata(t.arg(p)).unwrap().permissions().mode();
+            assert!(mode("dst/big one.bin") & 0o600 == 0o600 && mode("dst/sub") & 0o700 == 0o700);
+        }
+        assert_eq!(fs::read(t.arg("dst/sub/deep/a b")).unwrap(), b"deep");
+        assert_eq!(fs::read_dir(t.arg("dst")).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(t.arg("dst/sub")).unwrap().count(), 1);
+
+        let one = |from: &str, to: &str| dsync::sync(&format!("{url}/{from}"), &t.arg(to), &cfg);
+        assert_eq!(one("pub", "whole/").unwrap().receiver.files_transferred, 3);
+        assert!(fs::read(t.arg("whole/pub/big one.bin")).unwrap() == big);
+        assert_eq!(one("pub/big%20one.bin", "renamed").unwrap().errors(), 0);
+        assert!(fs::read(t.arg("renamed")).unwrap() == big);
+        assert_eq!(one("%2Fhome/top.txt", "whole/").unwrap().errors(), 0);
+        assert_eq!(fs::read(t.arg("whole/top.txt")).unwrap(), b"top");
+        assert!(one("missing", "whole/").is_err());
+    }
+}

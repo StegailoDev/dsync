@@ -1,6 +1,7 @@
 //! Where files are downloaded from.
 
 use super::fetch::Item;
+use super::ftp::{self, Ftp};
 use super::http::{self, Client, Conn, Protocol, Url, header};
 use crate::err;
 use crate::error::{Error, Result};
@@ -27,14 +28,19 @@ pub enum Source {
         /// The connection all requests share with HTTP/2.
         shared: tokio::sync::Mutex<Option<Conn>>,
     },
+    Ftp {
+        client: Client,
+    },
 }
 
 pub enum Connection {
     Http(Conn),
+    Ftp(Box<Ftp>),
 }
 
 pub enum Body {
     Http(Incoming),
+    Ftp(ftp::Data),
 }
 
 impl Source {
@@ -77,6 +83,20 @@ impl Source {
                 *shared = conn.share();
                 Ok(Connection::Http(conn))
             }
+            Source::Ftp { client } => {
+                let ftp = Ftp::connect(client, &item.url).await;
+                ftp.map(|f| Connection::Ftp(Box::new(f)))
+                    .map_err(Failure::Connection)
+            }
+        }
+    }
+
+    /// How long a request should take, in seconds. Where one costs more, it is
+    /// longer.
+    pub fn request_time(&self) -> f64 {
+        match self {
+            Source::Http { .. } => 2.0,
+            Source::Ftp { .. } => 8.0,
         }
     }
 
@@ -88,14 +108,17 @@ impl Source {
         from: u64,
         to: u64,
     ) -> Result<Body, Failure> {
-        let (Source::Http { headers, host, .. }, Connection::Http(conn)) = (self, conn);
+        let conn = match conn {
+            Connection::Http(conn) => conn,
+            Connection::Ftp(ftp) => return ftp::open(ftp, item, from, to).await.map(Body::Ftp),
+        };
         let mut request = http::request("GET", &item.url);
         request = request.header("range", format!("bytes={from}-{}", to - 1));
         if let Some(validator) = &item.validator {
             request = request.header("if-range", validator);
         }
-        if *host == item.url.host {
-            for (name, value) in headers {
+        if let Source::Http { headers, host, .. } = self {
+            for (name, value) in headers.iter().filter(|_| *host == item.url.host) {
                 request = request.header(name, value);
             }
         }
@@ -136,15 +159,21 @@ impl Body {
     pub async fn next(&mut self) -> Result<Option<Bytes>> {
         match self {
             Body::Http(body) => http::next_chunk(body).await,
+            Body::Ftp(data) => data.next().await,
         }
     }
 
-    /// Everything was read, so that the connection can be used again.
-    pub async fn finish(self, _conn: Option<&mut Connection>) {
+    /// Everything was read. Returns whether the connection can be used again.
+    pub async fn finish(self, conn: Option<&mut Connection>) -> bool {
         match self {
-            Body::Http(mut body) => {
-                // Usually the end is known already.
-                let _ = http::next_chunk(&mut body).await;
+            // Usually the end is known already.
+            Body::Http(mut body) => matches!(http::next_chunk(&mut body).await, Ok(None)),
+            Body::Ftp(data) => {
+                drop(data);
+                match conn {
+                    Some(Connection::Ftp(ftp)) => ftp.finish().await,
+                    _ => false,
+                }
             }
         }
     }

@@ -38,7 +38,7 @@ pub enum Location {
     Local(String),
     /// `[user@]host:path`, reached by starting `dsync --server` over SSH.
     Ssh { target: String, path: String },
-    /// `http://` or `https://`, only as a source.
+    /// `http://`, `https://` or `ftp://`, only as a source.
     Web(String),
     /// `dsync://host[:port]/path`, served by `dsync serve`.
     Daemon {
@@ -60,7 +60,7 @@ impl Location {
             });
         }
         let scheme = s.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
-        if matches!(scheme.as_deref(), Some("http" | "https")) {
+        if matches!(scheme.as_deref(), Some("http" | "https" | "ftp")) {
             return Ok(Location::Web(s.to_string()));
         }
         let b = s.as_bytes();
