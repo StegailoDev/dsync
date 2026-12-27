@@ -3,7 +3,9 @@
 use super::super::hash::{Hashes, hash_file, hash_of_part};
 use super::client::{Call, DELETE_BATCH, S3, plain_etag};
 use super::known::{Cache, Started};
-use super::{Known, Object, Place, REQUESTS, is_large, missing, part_size, xml};
+use super::{
+    Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, missing, part_size, xml,
+};
 use crate::chunk::read_at;
 use crate::err;
 use crate::error::{Error, Result};
@@ -118,7 +120,9 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     }
     stats.list_done.store(true, Relaxed);
 
-    let count = cfg.web_connections.unwrap_or(REQUESTS);
+    let small = files.iter().filter(|(_, e)| !is_large(e.size)).count();
+    let count = small.clamp(REQUESTS, REQUESTS_FOR_SMALL);
+    let count = cfg.web_connections.unwrap_or(count);
     let sender = Arc::new(Sender {
         cache: Mutex::new(Cache::load(&scope)),
         base: tree.base.clone(),

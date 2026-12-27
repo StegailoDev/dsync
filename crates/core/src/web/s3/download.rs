@@ -6,7 +6,7 @@ use super::super::source::Source;
 use super::super::tree::{Remote, Tree};
 use super::client::S3;
 use super::known::Cache;
-use super::{Known, Object, Place, REQUESTS, is_large, part_size};
+use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
 use crate::error::{Context, Result};
 use crate::scan::{has_trailing_separator, join_safe};
 use crate::session::Config;
@@ -54,6 +54,9 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         cfg,
         cfg.options.preserve_perms,
     );
+    if cfg.web_connections.is_none() {
+        pool.allow_for_small(REQUESTS_FOR_SMALL);
+    }
     let tree = Tree::new(&root, cfg, stats.clone(), pool.clone())?;
     let loading = {
         let pool = pool.clone();
@@ -68,6 +71,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         base,
         exists: HashSet::new(),
         checksum: cfg.options.checksum,
+        questions: cfg.web_connections.unwrap_or(REQUESTS_FOR_SMALL),
     };
     let mut page = first;
     let listed = loop {
@@ -113,6 +117,8 @@ struct Planner<'a> {
     base: String,
     exists: HashSet<String>,
     checksum: bool,
+    /// How many to ask at the same time.
+    questions: usize,
 }
 
 impl Planner<'_> {
@@ -151,7 +157,7 @@ impl Planner<'_> {
         let mut questions = JoinSet::new();
         let mut unknown = unknown.into_iter();
         loop {
-            while questions.len() < REQUESTS {
+            while questions.len() < self.questions {
                 let Some((rel, object)) = unknown.next() else {
                     break;
                 };

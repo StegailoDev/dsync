@@ -44,6 +44,9 @@ pub const FIRST_REQUEST: u64 = 8 << 20;
 const SHORT: f64 = 0.5;
 /// While they all deliver, there may be this many times more connections.
 const GROWTH: usize = 4;
+/// Files up to this size are small: most of the time goes into waiting for
+/// the server's answer.
+pub const SMALL: u64 = 8 << 20;
 /// Pause after a connection failed before the number grows again. It doubles
 /// every time.
 const HOLD: Duration = Duration::from_secs(10);
@@ -108,6 +111,8 @@ struct Queue {
     /// Those that got data.
     delivering: usize,
     most: usize,
+    /// The same while there are enough small files for all of them.
+    most_for_small: usize,
     /// No more connections before this.
     hold: Option<Instant>,
     refusals: u32,
@@ -171,12 +176,24 @@ impl Queue {
     /// How many connections there may be now.
     fn allowed(&self) -> usize {
         let growing = self.hold.is_none_or(|until| until < Instant::now());
+        let small = self.items.iter().take(self.workers + 1);
+        let most = match small.filter(|item| item.size <= SMALL).count() > self.workers {
+            true => self.most.max(self.most_for_small),
+            false => self.most,
+        };
         match self.refusals {
             _ if self.workers == 0 => 1,
             _ if !growing || self.delivering < self.workers => self.workers,
-            0 => (self.workers * GROWTH).min(self.most),
-            _ => (self.workers + 1).min(self.most),
+            0 => (self.workers * GROWTH).min(most).max(self.workers),
+            _ => (self.workers + 1).min(most).max(self.workers),
         }
+    }
+
+    /// Adds as many as may be started now and returns their number.
+    fn grow(&mut self) -> usize {
+        let new = self.allowed() - self.workers;
+        self.workers += new;
+        new
     }
 
     fn is_finished(&self) -> bool {
@@ -289,6 +306,11 @@ impl Pool {
         self.permissions
     }
 
+    /// Allows more connections for many small files.
+    pub fn allow_for_small(&self, count: usize) {
+        self.queue().most_for_small = count;
+    }
+
     pub fn source(&self) -> &Source {
         &self.source
     }
@@ -322,8 +344,7 @@ impl Pool {
                 if q.is_finished() {
                     break;
                 }
-                while q.workers < q.allowed() {
-                    q.workers += 1;
+                for _ in 0..q.grow() {
                     workers.spawn(self.clone().work(first.take()));
                 }
             }
@@ -920,5 +941,33 @@ impl Link {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connections_grow_while_all_deliver() {
+        let mut q = Queue {
+            most: 10,
+            ..Queue::default()
+        };
+        let mut started = Vec::new();
+        for _ in 0..4 {
+            started.push(q.grow());
+            // The new ones have not received anything yet.
+            assert_eq!(q.grow(), 0);
+            q.delivering = q.workers;
+        }
+        assert_eq!(started, [1, 3, 6, 0]);
+
+        q.most = 20;
+        q.refusals = 1;
+        assert_eq!(q.grow(), 1);
+        q.delivering = q.workers;
+        q.hold = Some(Instant::now() + HOLD);
+        assert_eq!(q.grow(), 0);
     }
 }
