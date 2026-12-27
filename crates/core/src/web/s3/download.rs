@@ -6,7 +6,7 @@ use super::super::source::Source;
 use super::super::tree::{Remote, Tree};
 use super::client::S3;
 use super::known::Cache;
-use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
+use super::{AT_FIRST, Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
 use crate::error::{Context, Result};
 use crate::scan::{has_trailing_separator, join_safe};
 use crate::session::Config;
@@ -29,6 +29,9 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     let count = cfg.web_connections.unwrap_or(REQUESTS);
     let key = place.key.trim_end_matches('/');
     let whole = key.is_empty() || place.key.ends_with('/');
+    if is_new(&root) {
+        s3.connect_early(count.min(AT_FIRST));
+    }
     if !whole {
         if let Some((object, known)) = s3.head(key).await? {
             return one(s3, object, known, dst, root, cfg, stats).await;
@@ -54,6 +57,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         cfg,
         cfg.options.preserve_perms,
     );
+    pool.start_with(AT_FIRST);
     if cfg.web_connections.is_none() {
         pool.allow_for_small(REQUESTS_FOR_SMALL);
     }
@@ -106,6 +110,15 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         cfg.events.info(format!("cannot write the cache: {e}"));
     }
     Ok(pool.peak())
+}
+
+/// Whether there is nothing yet, so that everything has to be loaded.
+fn is_new(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => path.read_dir().is_ok_and(|mut d| d.next().is_none()),
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
 struct Planner<'a> {
@@ -256,6 +269,7 @@ async fn one(
         cfg,
         cfg.options.preserve_perms,
     );
+    pool.start_with(AT_FIRST);
     // Other files in the directory have nothing to do with this one.
     let mut only = cfg.clone();
     only.options.delete = false;

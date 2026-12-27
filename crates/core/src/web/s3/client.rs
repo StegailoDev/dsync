@@ -10,9 +10,11 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{HeaderMap, Request, Response};
-use std::sync::Mutex;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use tokio::task::JoinHandle;
 
 const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
 /// Longest answer that is not file data.
@@ -31,6 +33,8 @@ pub struct S3 {
     /// Seconds that the clock of the server is ahead.
     skew: AtomicI64,
     idle: Mutex<Vec<Conn>>,
+    /// Connections that are being made before anyone needs them.
+    early: Mutex<VecDeque<JoinHandle<Result<Conn>>>>,
     retries: u32,
 }
 
@@ -117,6 +121,7 @@ impl S3 {
             region: Mutex::new(region.unwrap_or_else(|| "us-east-1".into())),
             skew: AtomicI64::new(0),
             idle: Mutex::default(),
+            early: Mutex::default(),
             retries: cfg.retries,
         })
     }
@@ -217,6 +222,7 @@ impl S3 {
             if *current != region {
                 *current = region;
                 self.idle.lock().expect("idle").clear();
+                self.early.lock().expect("early").clear();
                 return true;
             }
         }
@@ -253,6 +259,28 @@ impl S3 {
             error,
         };
         (failure, again || http::is_temporary(status))
+    }
+
+    /// Starts to connect, for requests that will probably follow.
+    pub fn connect_early(self: &Arc<Self>, count: usize) {
+        let mut early = self.early.lock().expect("early");
+        for _ in 0..count {
+            let s3 = self.clone();
+            early.push_back(tokio::spawn(async move { s3.connect().await }));
+        }
+    }
+
+    /// A connection that nothing was sent through yet.
+    pub async fn connect_for_data(&self) -> Result<Conn> {
+        loop {
+            let Some(early) = self.early.lock().expect("early").pop_front() else {
+                return self.connect().await;
+            };
+            match early.await {
+                Ok(Ok(conn)) if !conn.is_closed() => return Ok(conn),
+                _ => {}
+            }
+        }
     }
 
     /// Sends a request and reads the whole answer. Tries again if that may help.

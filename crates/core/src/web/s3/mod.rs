@@ -25,7 +25,9 @@ const PART: u64 = 8 << 20;
 const MOST_PARTS: u64 = 9_000;
 /// Requests at once, unless the user wants another number.
 const REQUESTS: usize = 32;
-/// The same for many small files.
+/// Connections for downloads to start with.
+const AT_FIRST: usize = 16;
+/// Requests at the same time for many small files.
 const REQUESTS_FOR_SMALL: usize = 128;
 
 /// `s3://bucket/key`

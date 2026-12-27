@@ -96,7 +96,7 @@ impl Source {
                 Ok(Connection::Http(conn))
             }
             Source::S3(s3) => {
-                let conn = s3.connect().await;
+                let conn = s3.connect_for_data().await;
                 conn.map(Connection::Http).map_err(Failure::Connection)
             }
             Source::Ftp { client } => {

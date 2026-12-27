@@ -111,7 +111,9 @@ struct Queue {
     /// Those that got data.
     delivering: usize,
     most: usize,
-    /// The same while there are enough small files for all of them.
+    /// How many to start with.
+    at_first: usize,
+    /// The same as `most` while there are enough small files for all of them.
     most_for_small: usize,
     /// No more connections before this.
     hold: Option<Instant>,
@@ -182,7 +184,7 @@ impl Queue {
             false => self.most,
         };
         match self.refusals {
-            _ if self.workers == 0 => 1,
+            _ if self.workers == 0 => self.at_first.clamp(1, most.max(1)),
             _ if !growing || self.delivering < self.workers => self.workers,
             0 => (self.workers * GROWTH).min(most).max(self.workers),
             _ => (self.workers + 1).min(most).max(self.workers),
@@ -304,6 +306,11 @@ impl Pool {
     /// Whether files get the mode that came with them.
     pub fn permissions(&self) -> bool {
         self.permissions
+    }
+
+    /// Starts with more than one connection, for servers that do not mind.
+    pub fn start_with(&self, count: usize) {
+        self.queue().at_first = count;
     }
 
     /// Allows more connections for many small files.
