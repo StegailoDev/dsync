@@ -30,33 +30,43 @@ pub fn hash_file(file: &File, size: u64, part: u64) -> Result<Hashes> {
             parts: Vec::new(),
         });
     }
+    let parts = in_parallel(count, |i| {
+        let (offset, len) = segment(size, part, i);
+        hash_part(file, offset, len)
+    })?;
+    Ok(Hashes {
+        whole: whole_of(&parts),
+        parts,
+    })
+}
+
+/// Does something for all numbers below `count`, with several threads. Returns
+/// the results in this order.
+pub fn in_parallel<T: Send>(count: u64, work: impl Fn(u64) -> Result<T> + Sync) -> Result<Vec<T>> {
     let next = AtomicU64::new(0);
-    let parts = Mutex::new(vec![[0; 32]; count as usize]);
+    let results = Mutex::new(Vec::with_capacity(count as usize));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::thread::scope(|s| {
-        let work = || -> Result<()> {
-            loop {
-                let i = next.fetch_add(1, Relaxed);
-                if i >= count {
-                    return Ok(());
-                }
-                let (offset, len) = segment(size, part, i);
-                let hash = hash_part(file, offset, len)?;
-                parts.lock().expect("hashes")[i as usize] = hash;
+    let work = || -> Result<()> {
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= count {
+                return Ok(());
             }
-        };
+            let result = work(i)?;
+            results.lock().expect("results").push((i, result));
+        }
+    };
+    std::thread::scope(|s| {
         let threads: Vec<_> = (0..threads.min(THREADS).min(count as usize))
             .map(|_| s.spawn(work))
             .collect();
         threads
             .into_iter()
-            .try_for_each(|t| t.join().expect("hashing does not panic"))
+            .try_for_each(|t| t.join().expect("the work does not panic"))
     })?;
-    let parts = parts.into_inner().expect("hashes");
-    Ok(Hashes {
-        whole: whole_of(&parts),
-        parts,
-    })
+    let mut results = results.into_inner().expect("results");
+    results.sort_by_key(|(i, _)| *i);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
 /// The hash of a file from those of its parts, at least two.

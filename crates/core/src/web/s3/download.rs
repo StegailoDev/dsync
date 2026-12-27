@@ -208,15 +208,14 @@ impl Planner<'_> {
         true
     }
 
-    /// Whether the metadata is needed first: the local file looks as if it could
-    /// be the same.
+    /// Whether the metadata is needed first: the local file could be the same or
+    /// have something in common.
     fn needs_to_know(&self, rel: &str, object: &Object) -> bool {
         // There is nothing to load of an empty one.
-        object.size == 0
-            || join_safe(&self.root, rel)
-                .ok()
-                .and_then(|path| path.symlink_metadata().ok())
-                .is_some_and(|local| local.is_file() && local.len() == object.size)
+        let local = || join_safe(&self.root, rel).ok()?.symlink_metadata().ok();
+        // Of a large one, it may have parts.
+        let is_similar = |len: u64| len == object.size || is_large(len) && is_large(object.size);
+        object.size == 0 || local().is_some_and(|l| l.is_file() && is_similar(l.len()))
     }
 
     fn file(&mut self, rel: String, object: Object, known: Option<Known>) {
@@ -250,6 +249,7 @@ fn remote(s3: &S3, rel: String, object: &Object, known: Option<Known>, checksum:
         digest,
         key: Some(object.key.clone()),
         late,
+        known: Some(known).filter(|known| !known.blocks.is_empty()),
     }
 }
 
@@ -325,5 +325,6 @@ pub fn verify(path: &Path, size: u64, known: Known) -> Result<Known> {
         meta: known.meta,
         hash: Some(hashes.whole),
         parts: hashes.parts,
+        blocks: known.blocks,
     })
 }

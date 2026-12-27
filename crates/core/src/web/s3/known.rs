@@ -14,7 +14,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-const MAGIC: &[u8] = b"DSYNCS31";
+const MAGIC: &[u8] = b"DSYNCS32";
 
 pub struct Cache {
     path: PathBuf,
@@ -85,6 +85,7 @@ fn encode(entries: &HashMap<String, (String, Known)>) -> Vec<u8> {
         for part in &known.parts {
             f.raw(part);
         }
+        f.str(&known.blocks);
     }
     std::mem::take(f.vec_mut())
 }
@@ -110,6 +111,7 @@ fn decode(data: &[u8]) -> Result<HashMap<String, (String, Known)>> {
         for _ in 0..d.var()? {
             known.parts.push(d.hash32()?);
         }
+        known.blocks = d.str()?.to_string();
         entries.insert(key, (etag, known));
     }
     Ok(entries)
@@ -167,6 +169,7 @@ mod tests {
             }),
             hash: Some([1; 32]),
             parts: vec![[2; 32], [3; 32]],
+            blocks: "1AAAA".into(),
         };
         let mut entries = HashMap::new();
         entries.insert("a".to_string(), ("x".to_string(), known));

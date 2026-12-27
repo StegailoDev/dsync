@@ -15,13 +15,17 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
 /// Longest answer that is not file data.
 const ANSWER: usize = 64 << 20;
-/// Objects that one request can delete.
-pub const DELETE_BATCH: usize = 1000;
+/// Objects that one request deletes. It could be 1000, but some storages delete
+/// one after the other and take a minute for that.
+const DELETE_BATCH: usize = 100;
+const DELETE_REQUESTS: usize = 16;
+/// Objects to delete before telling about it.
+pub const DELETE_AT_ONCE: usize = DELETE_BATCH * DELETE_REQUESTS;
 
 /// A bucket.
 pub struct S3 {
@@ -528,8 +532,25 @@ impl S3 {
         Ok(xml::text(&answer.body, "ETag").map(|e| plain_etag(&e)))
     }
 
-    /// Deletes up to [`DELETE_BATCH`] objects. Returns those that remain.
-    pub async fn delete(&self, keys: &[String]) -> Result<Vec<(String, String)>> {
+    /// Deletes objects. Returns those that remain.
+    pub async fn delete(self: &Arc<Self>, keys: &[String]) -> Result<Vec<(String, String)>> {
+        let mut batches = keys.chunks(DELETE_BATCH);
+        let mut running = JoinSet::new();
+        let mut failed = Vec::new();
+        loop {
+            while running.len() < DELETE_REQUESTS {
+                let Some(batch) = batches.next() else { break };
+                let (s3, batch) = (self.clone(), batch.to_vec());
+                running.spawn(async move { s3.delete_batch(&batch).await });
+            }
+            match running.join_next().await {
+                Some(result) => failed.extend(result??),
+                None => return Ok(failed),
+            }
+        }
+    }
+
+    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<(String, String)>> {
         let list: String = keys
             .iter()
             .map(|k| format!("<Object><Key>{}</Key></Object>", xml::escape(k)))

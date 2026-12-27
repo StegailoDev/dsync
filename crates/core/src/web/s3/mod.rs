@@ -6,6 +6,7 @@
 
 mod auth;
 mod between;
+mod blocks;
 mod client;
 mod download;
 mod known;
@@ -14,6 +15,7 @@ mod upload;
 mod xml;
 
 pub use between::between;
+pub use blocks::{Match, search};
 pub use client::{Call, S3};
 pub use download::{download, split_target, verify};
 pub use known::name as cache_name;
@@ -86,6 +88,8 @@ pub struct Known {
     pub hash: Option<[u8; 32]>,
     /// See [`Hashes`](super::hash::Hashes). For the usual size of parts.
     pub parts: Vec<[u8; 32]>,
+    /// Of large files, see [`blocks`]. Empty if they are not known.
+    pub blocks: String,
 }
 
 const MTIME: &str = "x-amz-meta-mtime";
@@ -93,6 +97,7 @@ const BTIME: &str = "x-amz-meta-dsync-btime";
 const MODE: &str = "x-amz-meta-dsync-mode";
 const ATTRIBUTES: &str = "x-amz-meta-dsync-attributes";
 const HASH: &str = "x-amz-meta-dsync-blake3";
+const BLOCKS: &str = "x-amz-meta-dsync-blocks";
 /// For objects without a mode.
 const DEFAULT_MODE: u32 = 0o644;
 
@@ -116,6 +121,9 @@ impl Known {
         if let Some(hash) = &self.hash {
             add(HASH, crate::wire::hex(hash));
         }
+        if !self.blocks.is_empty() {
+            add(BLOCKS, self.blocks.clone());
+        }
         out
     }
 
@@ -134,6 +142,7 @@ impl Known {
             meta,
             hash: hash.and_then(|h| h.try_into().ok()),
             parts: Vec::new(),
+            blocks: get(BLOCKS).unwrap_or_default().to_string(),
         }
     }
 
@@ -219,6 +228,7 @@ mod tests {
             }),
             hash: Some([9; 32]),
             parts: Vec::new(),
+            blocks: "1AAAA".into(),
         };
         let mut headers = HeaderMap::new();
         for (name, value) in known.to_headers() {

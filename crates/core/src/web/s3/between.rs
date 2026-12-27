@@ -6,7 +6,7 @@
 
 use super::super::hash::{hash_of_part, whole_of};
 use super::super::http::{both, parse_date};
-use super::client::{Call, DELETE_BATCH, S3};
+use super::client::{Call, DELETE_AT_ONCE, S3};
 use super::known::Started;
 use super::pair::{Action, Pair, Rules, Tags};
 use super::{HASH, Known, MTIME, Object, Place, REQUESTS, REQUESTS_FOR_SMALL};
@@ -45,7 +45,7 @@ const KEPT: [&str; 6] = [
 ];
 
 struct Side {
-    s3: S3,
+    s3: Arc<S3>,
     /// In front of the path, which may be empty for a single object.
     prefix: String,
 }
@@ -109,11 +109,11 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
     let copier = Arc::new(Copier {
         sides: [
             Side {
-                s3: a,
+                s3: Arc::new(a),
                 prefix: prefix_a,
             },
             Side {
-                s3: b,
+                s3: Arc::new(b),
                 prefix: prefix_b,
             },
         ],
@@ -777,8 +777,8 @@ impl Copier {
         paths: &[String],
         deleted: &mut HashSet<String>,
     ) -> Result<()> {
-        let Side { s3, .. } = &self.sides[side];
-        for batch in paths.chunks(DELETE_BATCH) {
+        let s3 = &self.sides[side].s3;
+        for batch in paths.chunks(DELETE_AT_ONCE) {
             let keys: Vec<_> = batch.iter().map(|p| self.sides[side].key(p)).collect();
             let failed: HashMap<_, _> = s3.delete(&keys).await?.into_iter().collect();
             for (path, key) in batch.iter().zip(&keys) {

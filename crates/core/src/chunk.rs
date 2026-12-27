@@ -34,7 +34,7 @@ const fn gear_table() -> [u64; 256] {
     table
 }
 
-static GEAR: [u64; 256] = gear_table();
+pub static GEAR: [u64; 256] = gear_table();
 
 pub const MIN_AVG_BITS: u8 = 13; // 8 KiB
 pub const MAX_AVG_BITS: u8 = 20; // 1 MiB

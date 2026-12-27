@@ -383,6 +383,7 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
         digest: None,
         key: None,
         late: false,
+        known: None,
     };
     let count = cfg.web_connections.unwrap_or(super::CONNECTIONS);
     let single = match trailing {

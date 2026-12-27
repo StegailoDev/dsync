@@ -3,6 +3,7 @@
 use super::digest::Digest;
 use super::fetch::{Item, Pool};
 use super::http::Url;
+use super::s3::Known;
 use crate::bail;
 use crate::error::{Context, Result};
 use crate::event::Event;
@@ -31,6 +32,8 @@ pub struct Remote {
     pub key: Option<String>,
     /// `meta` is only known when the file is loaded.
     pub late: bool,
+    /// If it tells which parts of the file may be there already.
+    pub known: Option<Known>,
 }
 
 pub struct Tree<'a> {
@@ -112,6 +115,7 @@ impl<'a> Tree<'a> {
     fn plan(&mut self, remote: Remote) -> Result<()> {
         let options = &self.cfg.options;
         let (dry_run, delete) = (options.dry_run, options.delete);
+        let whole_file = options.whole_file;
         let perms = self.pool.permissions();
         let target = self.target(&remote.rel)?;
         if let Ok(local) = fs::symlink_metadata(&target) {
@@ -153,6 +157,7 @@ impl<'a> Tree<'a> {
             digest: remote.digest,
             key: remote.key,
             late: remote.late,
+            known: remote.known.filter(|_| !whole_file),
         });
         Ok(())
     }

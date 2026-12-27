@@ -10,10 +10,11 @@
 //! enough that connections are rarely given up.
 
 use super::digest::Digest;
+use super::hash::in_parallel;
 use super::http::Url;
 use super::s3::{self, Known};
 use super::source::{Body, Connection, Failure, Source};
-use crate::chunk::write_at;
+use crate::chunk::{read_at, write_at};
 use crate::err;
 use crate::error::{Error, Result};
 use crate::event::{Event, Events};
@@ -23,7 +24,7 @@ use crate::session::Config;
 use crate::stats::Stats;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -68,6 +69,8 @@ pub struct Item {
     pub key: Option<String>,
     /// `meta` and the checksum come with the first answer.
     pub late: bool,
+    /// Of what is in S3, if it tells which parts the file at `target` has.
+    pub known: Option<Known>,
 }
 
 /// A file from S3 that is in place.
@@ -266,6 +269,40 @@ impl Loading {
     }
 }
 
+/// Copies the segments that are missing from the version of the file that is
+/// there. Returns which.
+fn copy_from(
+    old: &Path,
+    blocks: &str,
+    temp: &Temp,
+    size: u64,
+    segment: u64,
+    have: &[bool],
+) -> Result<Vec<bool>> {
+    let old = File::open(old)?;
+    let matches = s3::search(&old, old.metadata()?.len(), blocks, size)?;
+    in_parallel(have.len() as u64, |i| {
+        let (offset, len) = partial::segment(size, segment, i);
+        let covers = |m: &&s3::Match| m.object <= offset && offset + len <= m.object + m.len;
+        let Some(m) = matches.iter().find(covers).filter(|_| !have[i as usize]) else {
+            return Ok(false);
+        };
+        let from = m.file + (offset - m.object);
+        let mut buf = vec![0; BUFFER.min(len as usize)];
+        let mut hasher = blake3::Hasher::new();
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(BUFFER as u64) as usize;
+            read_at(&old, &mut buf[..n], from + done)?;
+            write_at(temp.file(), &buf[..n], offset + done)?;
+            hasher.update(&buf[..n]);
+            done += n as u64;
+        }
+        temp.complete(i, hasher.finalize().as_bytes());
+        Ok(true)
+    })
+}
+
 fn segment_size(size: u64) -> u64 {
     (size / SEGMENTS)
         .next_power_of_two()
@@ -435,7 +472,8 @@ impl Pool {
     async fn prepare(self: &Arc<Self>, item: Item) -> Option<(u64, Arc<Loading>)> {
         let segment = segment_size(item.size);
         let (target, size, identity) = (item.target.clone(), item.size, item.identity);
-        let create = move || -> Result<(Temp, Vec<bool>)> {
+        let blocks = item.known.as_ref().map(|known| known.blocks.clone());
+        let find = move || -> Result<(Temp, Vec<bool>)> {
             if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
                 fs::create_dir_all(dir)?;
             }
@@ -448,6 +486,19 @@ impl Pool {
                 return Ok((temp, vec![false; count]));
             }
             Ok((Temp::new(&target)?, vec![false; count]))
+        };
+        let target = item.target.clone();
+        let create = move || -> Result<(Temp, Vec<bool>)> {
+            let (temp, mut have) = find()?;
+            if let Some(blocks) = blocks {
+                // What cannot be used is loaded.
+                if let Ok(new) = copy_from(&target, &blocks, &temp, size, segment, &have) {
+                    for (have, new) in have.iter_mut().zip(new) {
+                        *have |= new;
+                    }
+                }
+            }
+            Ok((temp, have))
         };
         let created = match tokio::task::spawn_blocking(create).await {
             Ok(result) => result,
@@ -473,7 +524,7 @@ impl Pool {
             left: AtomicU64::new(have.iter().filter(|have| !**have).count() as u64),
             done: have.iter().map(|have| AtomicBool::new(*have)).collect(),
             failed: AtomicBool::new(false),
-            known: Mutex::new(None),
+            known: Mutex::new(item.known.clone()),
             item,
         });
         let mut parts = VecDeque::new();

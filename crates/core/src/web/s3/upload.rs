@@ -1,7 +1,8 @@
 //! From a local directory to S3.
 
 use super::super::hash::{Hashes, hash_file, hash_of_part};
-use super::client::{Call, DELETE_BATCH, S3};
+use super::blocks::{self, Match};
+use super::client::{Call, DELETE_AT_ONCE, S3};
 use super::known::{Cache, Started};
 use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, is_unwanted, part_size};
 use crate::chunk::read_at;
@@ -200,8 +201,9 @@ struct Large {
     part: u64,
     hashes: Hashes,
     upload: String,
-    /// Parts that the object has already.
-    old: Vec<bool>,
+    /// Where the object has these parts already.
+    old: Vec<Option<u64>>,
+    blocks: String,
     old_etag: String,
     etags: Mutex<Vec<Option<String>>>,
     left: AtomicUsize,
@@ -396,9 +398,28 @@ impl Sender {
         let count = hashes.parts.len();
         let same = old.is_some_and(|o| o.size == entry.size) && known.hash == Some(hashes.whole);
         let comparable = old.is_some_and(|o| part_size(o.size) == part);
-        let old_parts: Vec<_> = (0..count)
-            .map(|i| same || comparable && known.parts.get(i) == Some(&hashes.parts[i]))
+        let is_there = |i| same || comparable && known.parts.get(i) == Some(&hashes.parts[i]);
+        let offset = |i| i as u64 * part;
+        let mut old_parts: Vec<_> = (0..count)
+            .map(|i| is_there(i).then_some(offset(i)))
             .collect();
+        let search = old.filter(|_| old_parts.contains(&None) && !self.cfg.options.whole_file);
+        let (blocks, matches) = {
+            let (path, size) = (path.to_path_buf(), entry.size);
+            let old = search.map_or(0, |old| old.size);
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let file = File::open(path)?;
+                let matches = blocks::search(&file, size, &known.blocks, old)?;
+                Ok((blocks::describe(&file, size)?, matches))
+            })
+            .await??
+        };
+        for (i, place) in old_parts.iter_mut().enumerate() {
+            let (offset, len) = segment(entry.size, part, i as u64);
+            let covers = |m: &&Match| m.file <= offset && offset + len <= m.file + m.len;
+            let found = matches.iter().find(covers);
+            *place = place.or(found.map(|m| m.object + (offset - m.file)));
+        }
 
         let mut started = Started::load(&self.s3.identity(), &key);
         let mut etags = vec![None; count];
@@ -420,9 +441,9 @@ impl Sender {
             Some(id) => id,
             None => {
                 started.forget();
-                let hash = Some(hashes.whole);
                 let known = Known {
-                    hash,
+                    hash: Some(hashes.whole),
+                    blocks: blocks.clone(),
                     ..Known::default()
                 };
                 let mut headers = self.known(&entry, known).to_headers();
@@ -447,6 +468,7 @@ impl Sender {
             hashes,
             upload,
             old: old_parts,
+            blocks,
             old_etag: old.map_or(String::new(), |o| o.etag.clone()),
             etags: Mutex::new(etags),
             left: AtomicUsize::new(missing.len()),
@@ -466,8 +488,8 @@ impl Sender {
         let (offset, len) = segment(large.entry.size, large.part, index);
         let copied = match large.old[index as usize] {
             // Not every storage can do that.
-            true => self.copy(large, index, offset, len).await.ok(),
-            false => None,
+            Some(from) => self.copy(large, index, from, len).await.ok(),
+            None => None,
         };
         let etag = match copied {
             Some(etag) => {
@@ -506,7 +528,7 @@ impl Sender {
         self.s3.call(call).await?.etag()
     }
 
-    /// Has the storage copy a part from the current object.
+    /// Has the storage copy a part from the current object, where it is at `offset`.
     async fn copy(&self, large: &Large, index: u64, offset: u64, len: u64) -> Result<String> {
         let number = (index + 1).to_string();
         let query = [("partNumber", &number[..]), ("uploadId", &large.upload)];
@@ -541,6 +563,7 @@ impl Sender {
                 meta: None,
                 hash: Some(large.hashes.whole),
                 parts: large.hashes.parts.clone(),
+                blocks: large.blocks.clone(),
             };
             let known = self.known(&large.entry, known);
             let mut cache = self.cache.lock().expect("cache");
@@ -570,7 +593,7 @@ impl Sender {
             .cloned()
             .collect();
         extra.sort();
-        for batch in extra.chunks(DELETE_BATCH) {
+        for batch in extra.chunks(DELETE_AT_ONCE) {
             let failed = match self.cfg.options.dry_run {
                 true => Vec::new(),
                 false => self.s3.delete(batch).await?,

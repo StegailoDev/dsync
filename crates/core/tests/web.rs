@@ -595,8 +595,33 @@ fn copies_to_and_from_s3() {
     let r = run(&src, &remote);
     assert_eq!((r.literal_bytes, r.matched_bytes), (8 << 20, 32 << 20));
     assert_eq!(r.files_deleted, 1);
-    assert_eq!(run(&remote, &dst).files_deleted, 1);
+    let r = run(&remote, &dst);
+    assert_eq!(r.files_deleted, 1);
+    assert_eq!((r.literal_bytes, r.matched_bytes), (1 << 20, 39 << 20));
     assert!(fs::read(t.arg("dst/big.bin")).unwrap() == big);
+
+    // What has moved is found, too. New files are deleted afterwards.
+    big.splice(9_000_000..9_000_000, *b"inserted");
+    fs::write(t.arg("src/big.bin"), &big).unwrap();
+    fs::create_dir_all(t.arg("src/many")).unwrap();
+    for i in 0..1700 {
+        fs::write(t.arg("src/many/") + &i.to_string(), "small").unwrap();
+    }
+    let r = run(&src, &remote);
+    assert!(
+        (1..=3 << 23).contains(&r.literal_bytes),
+        "{}",
+        r.literal_bytes
+    );
+    let r = run(&remote, &dst);
+    assert!(
+        (1..=4 << 20).contains(&r.literal_bytes),
+        "{}",
+        r.literal_bytes
+    );
+    assert!(fs::read(t.arg("dst/big.bin")).unwrap() == big);
+    fs::remove_dir_all(t.arg("src/many")).unwrap();
+    assert!(run(&src, &remote).files_deleted >= 1700);
 
     fs::remove_dir_all(t.arg("src")).unwrap();
     fs::create_dir_all(t.arg("src")).unwrap();

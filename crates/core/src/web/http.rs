@@ -512,6 +512,26 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+pub fn unbase64(text: &str) -> Result<Vec<u8>> {
+    let digit = |b: u8| match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(err!("invalid base64")),
+    };
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for part in text.trim_end_matches('=').as_bytes().chunks(4) {
+        let mut n = 0;
+        for i in 0..4 {
+            n = n << 6 | u32::from(part.get(i).map_or(Ok(0), |b| digit(*b))?);
+        }
+        out.extend_from_slice(&n.to_be_bytes()[1..part.len()]);
+    }
+    Ok(out)
+}
+
 /// Nanoseconds since 1970 of a UTC date and the seconds of its day.
 pub fn from_civil(year: i64, month: i64, day: i64, seconds: i64) -> i64 {
     // Years that start in March have their leap day at the end.
@@ -574,6 +594,7 @@ mod tests {
         assert_eq!(iso, Some(784_111_777_000_000_000));
         for (data, text) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj")] {
             assert_eq!(base64(data.as_bytes()), text);
+            assert_eq!(unbase64(text).unwrap(), data.as_bytes());
         }
         for day in (-100_000..100_000).step_by(97) {
             let (year, month, day_of_month, seconds) = to_civil(day * 86_400 + 5);

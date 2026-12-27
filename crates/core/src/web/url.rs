@@ -177,6 +177,7 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
         digest: cfg.digest.clone(),
         key: None,
         late: false,
+        known: None,
     };
     let connections = cfg
         .web_connections
