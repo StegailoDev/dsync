@@ -579,7 +579,9 @@ fn planner(
         };
         if let Some((tmp, have)) = rest_of(&item, shared) {
             let done = (0..).zip(&have).filter(|(_, have)| **have);
-            let bytes = done.map(|(i, _)| partial::segment(item.size, i).1).sum();
+            let bytes = done
+                .map(|(i, _)| partial::segment(item.size, SEGMENT, i).1)
+                .sum();
             Stats::add(&shared.stats.matched_bytes, bytes);
             if bytes == item.size {
                 // It was interrupted at the very end.
@@ -679,6 +681,7 @@ fn rest_of(item: &PlanItem, shared: &Shared) -> Option<(Temp, Vec<bool>)> {
     Temp::resume(
         &item.target,
         item.size,
+        SEGMENT,
         &identity(item.size, item.meta.mtime),
     )
 }
@@ -907,7 +910,7 @@ fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Option<Arc<Mutex<Assem
             Some(rest) => Ok(rest),
             None => {
                 let id = identity(seg.size, seg.meta.mtime);
-                let tmp = Temp::resumable(&planned.target, seg.size, &id)?;
+                let tmp = Temp::resumable(&planned.target, seg.size, SEGMENT, &id)?;
                 Ok((tmp, vec![false; seg.count as usize]))
             }
         }

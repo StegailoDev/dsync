@@ -18,6 +18,7 @@ Locations:
   path                       local file or directory
   [user@]host:path           remote over SSH (dsync must be installed there)
   dsync://host[:port]/path   remote dsync daemon (default port 7444)
+  http://... https://...     file on a web server, only as SRC
 
   As with rsync, `src/` copies the contents of src, `src` copies the
   directory itself into DST.
@@ -45,6 +46,12 @@ Transfer:
       --cc cubic|bbr       congestion controller (default cubic)
       --retries N          attempts to reconnect without progress after a
                            connection broke (default 5)
+
+Downloads from web servers:
+      --connections N      connections per file (default 10)
+      --digest NAME:HEX    fail unless the file has this md5, sha1, sha256, sha512
+                           or blake3 checksum
+      --header 'NAME: VALUE'  send this, too (repeatable)
 
 Remote over SSH:
   -e, --ssh CMD            ssh command (default \"ssh\")
@@ -160,7 +167,8 @@ fn run() -> Result<ExitCode> {
                 "no-perms" => cfg.set("perms", "false")?,
                 "no-compress" => cfg.set("compress-level", "0")?,
                 "compress-level" | "jobs" | "exclude" | "ssh" | "remote-dsync" | "port" | "cc"
-                | "connections" | "transport" | "token" | "fingerprint" | "retries" => {
+                | "connections" | "transport" | "token" | "fingerprint" | "retries" | "header"
+                | "digest" => {
                     cfg.set(name, &args.value(&format!("--{name}"), inline)?)?;
                 }
                 "progress" => output.progress = true,

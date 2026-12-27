@@ -38,6 +38,8 @@ pub enum Location {
     Local(String),
     /// `[user@]host:path`, reached by starting `dsync --server` over SSH.
     Ssh { target: String, path: String },
+    /// `http://` or `https://`, only as a source.
+    Web(String),
     /// `dsync://host[:port]/path`, served by `dsync serve`.
     Daemon {
         host: String,
@@ -56,6 +58,10 @@ impl Location {
                 port: port.unwrap_or(DEFAULT_PORT),
                 path: path.to_string(),
             });
+        }
+        let scheme = s.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+        if matches!(scheme.as_deref(), Some("http" | "https")) {
+            return Ok(Location::Web(s.to_string()));
         }
         let b = s.as_bytes();
         let windows_drive = b.len() >= 2
@@ -76,7 +82,7 @@ impl Location {
     }
 }
 
-fn split_host_port(s: &str) -> Result<(String, Option<u16>)> {
+pub fn split_host_port(s: &str) -> Result<(String, Option<u16>)> {
     if let Some(rest) = s.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
@@ -122,6 +128,12 @@ pub struct Config {
     /// How often to try again after a connection broke, without getting any
     /// further. Large files continue where they were interrupted.
     pub retries: u32,
+    /// Connections for downloads from web servers and S3.
+    pub web_connections: usize,
+    /// Sent to web servers: names in lower case, and values.
+    pub headers: Vec<(String, String)>,
+    /// What a downloaded file must have.
+    pub(crate) digest: Option<crate::web::Digest>,
 }
 
 /// How to reach an SSH remote.
@@ -154,6 +166,9 @@ impl Default for Config {
             transport: TransportMode::Auto,
             connections: 4,
             retries: 5,
+            web_connections: 10,
+            headers: Vec::new(),
+            digest: None,
         }
     }
 }
@@ -186,7 +201,13 @@ impl Config {
                 "ssh" => self.ssh = split_command(value),
                 "remote-dsync" => self.remote_dsync = value.to_string(),
                 "port" => self.ports = Some(parse_ports(value)?),
-                "connections" => self.connections = value.parse::<usize>()?.clamp(1, 16),
+                "connections" => {
+                    let count = value.parse::<usize>()?.max(1);
+                    self.connections = count.min(16);
+                    self.web_connections = count.min(64);
+                }
+                "header" => self.headers.push(crate::web::parse_header(value)?),
+                "digest" => self.digest = Some(crate::web::Digest::parse(value)?),
                 "retries" => self.retries = value.parse()?,
                 "transport" => {
                     self.transport = match value {
@@ -336,6 +357,15 @@ struct Link {
 pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let src = Location::parse_inner(src)?;
     let dst = Location::parse_inner(dst)?;
+    match (&src, &dst) {
+        (Location::Web(url), Location::Local(path)) => {
+            return crate::web::download(url, path, cfg).await;
+        }
+        (Location::Web(_), _) | (_, Location::Web(_)) => {
+            bail!("files can only be downloaded from a web server, to a local path")
+        }
+        _ => {}
+    }
     let started = Instant::now();
     let mut failures = 0;
     let mut connected = false;
@@ -489,7 +519,7 @@ async fn run_session(
                 .unwrap_or_default();
             (ep, conn, token.into_bytes(), path)
         }
-        Some(Location::Local(_)) => unreachable!(),
+        Some(Location::Local(_) | Location::Web(_)) => unreachable!(),
     };
 
     // Extra connections start now, in parallel with the handshake, and join

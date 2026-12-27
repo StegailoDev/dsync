@@ -39,6 +39,7 @@ mod sender;
 mod session;
 mod stats;
 mod transport;
+mod web;
 mod wire;
 
 pub(crate) use error::{bail, err};

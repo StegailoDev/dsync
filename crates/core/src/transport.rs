@@ -88,7 +88,7 @@ pub fn fingerprint(cert: &CertificateDer<'_>) -> Fingerprint {
 // ring keeps the build free of cmake/NASM; post-quantum key exchange is not
 // needed for session keys that are discarded after one transfer.
 #[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
+pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

@@ -15,15 +15,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-/// Size of a segment. Part of the protocol.
+/// Size of a segment between two dsyncs. Part of the protocol.
 pub const SEGMENT: u64 = 8 << 20;
 
 const TMP: &str = "dsync-tmp";
 const PART: &str = "dsync-part";
 const LOG: &str = "dsync-log";
 const MAGIC: &[u8; 8] = b"DSYNLOG1";
-/// Magic, identity and size.
-const HEADER: usize = 8 + 32 + 8;
+/// Magic, identity, size of the file and of its segments.
+const HEADER: usize = 8 + 32 + 8 + 8;
 /// Number of a segment and its hash.
 const RECORD: usize = 4 + 32;
 /// Threads that check what an earlier attempt left.
@@ -61,7 +61,7 @@ impl Temp {
     /// Starts a file of `size` bytes that can be continued later. `identity`
     /// tells versions of its source apart. If another process works on the same
     /// file, this becomes an ordinary temporary file.
-    pub fn resumable(target: &Path, size: u64, identity: &[u8; 32]) -> Result<Self> {
+    pub fn resumable(target: &Path, size: u64, segment: u64, identity: &[u8; 32]) -> Result<Self> {
         let path = sibling(target, PART);
         let log_path = sibling(target, LOG);
         let start = || -> Result<(File, File)> {
@@ -71,6 +71,7 @@ impl Temp {
             header.extend_from_slice(MAGIC);
             header.extend_from_slice(identity);
             header.extend_from_slice(&size.to_le_bytes());
+            header.extend_from_slice(&segment.to_le_bytes());
             log.write_all(&header)?;
             let file = File::create(&path)?;
             Ok((log, file))
@@ -94,7 +95,12 @@ impl Temp {
 
     /// Finds what an earlier attempt left. Also returns which segments are
     /// complete, at least one of them. Deletes leftovers of another version.
-    pub fn resume(target: &Path, size: u64, identity: &[u8; 32]) -> Option<(Self, Vec<bool>)> {
+    pub fn resume(
+        target: &Path,
+        size: u64,
+        segment: u64,
+        identity: &[u8; 32],
+    ) -> Option<(Self, Vec<bool>)> {
         let path = sibling(target, PART);
         let log_path = sibling(target, LOG);
         let mut log = open_locked(&log_path, false).ok()?;
@@ -114,7 +120,8 @@ impl Temp {
             && data.len() >= HEADER
             && data[..8] == MAGIC[..]
             && data[8..40] == identity[..]
-            && data[40..HEADER] == size.to_le_bytes()
+            && data[40..48] == size.to_le_bytes()
+            && data[48..HEADER] == segment.to_le_bytes()
             && temp
                 .file
                 .as_ref()
@@ -124,7 +131,7 @@ impl Temp {
             // Dropping it deletes both files.
             return None;
         }
-        let mut hashes = vec![None; usize::try_from(size.div_ceil(SEGMENT)).ok()?];
+        let mut hashes = vec![None; usize::try_from(size.div_ceil(segment)).ok()?];
         for record in data[HEADER..].chunks_exact(RECORD) {
             let (index, hash) = record.split_at(4);
             let index = u32::from_le_bytes(index.try_into().expect("4 bytes"));
@@ -132,7 +139,7 @@ impl Temp {
                 *slot = Some(<[u8; 32]>::try_from(hash).expect("32 bytes"));
             }
         }
-        let have = check(temp.file(), size, &hashes);
+        let have = check(temp.file(), size, segment, &hashes);
         let count = have.iter().filter(|h| **h).count();
         temp.log.as_mut().expect("log").segments = AtomicU64::new(count as u64);
         // The crash may have left half a record at the end.
@@ -220,7 +227,7 @@ impl Drop for Temp {
 }
 
 /// Which segments of a file have the hashes from its log.
-fn check(file: &File, size: u64, hashes: &[Option<[u8; 32]>]) -> Vec<bool> {
+fn check(file: &File, size: u64, segment_size: u64, hashes: &[Option<[u8; 32]>]) -> Vec<bool> {
     let next = AtomicUsize::new(0);
     let have: Vec<_> = hashes.iter().map(|_| AtomicBool::new(false)).collect();
     let threads = std::thread::available_parallelism()
@@ -235,7 +242,7 @@ fn check(file: &File, size: u64, hashes: &[Option<[u8; 32]>]) -> Vec<bool> {
                     let i = next.fetch_add(1, Relaxed);
                     let Some(hash) = hashes.get(i) else { return };
                     let Some(hash) = hash else { continue };
-                    let (offset, len) = segment(size, i as u64);
+                    let (offset, len) = segment(size, segment_size, i as u64);
                     buf.resize(len as usize, 0);
                     let ok = read_at(file, &mut buf, offset).is_ok()
                         && blake3::hash(&buf).as_bytes() == hash;
@@ -248,9 +255,9 @@ fn check(file: &File, size: u64, hashes: &[Option<[u8; 32]>]) -> Vec<bool> {
 }
 
 /// Offset and length of a segment of a file.
-pub fn segment(size: u64, index: u64) -> (u64, u64) {
-    let offset = index * SEGMENT;
-    (offset, SEGMENT.min(size - offset))
+pub fn segment(size: u64, segment: u64, index: u64) -> (u64, u64) {
+    let offset = index * segment;
+    (offset, segment.min(size - offset))
 }
 
 /// A bit for each segment, for `WANT`.
@@ -341,23 +348,23 @@ mod tests {
         let size = 4 * SEGMENT + 5;
         let id = [1; 32];
         let write = |t: &Temp, i: u64| {
-            let (offset, len) = segment(size, i);
+            let (offset, len) = segment(size, SEGMENT, i);
             let data = vec![i as u8 + 1; len as usize];
             write_at(t.file(), &data, offset).unwrap();
             t.complete(i, blake3::hash(&data).as_bytes());
         };
 
         // Nothing complete, nothing left.
-        drop(Temp::resumable(&target, size, &id).unwrap());
+        drop(Temp::resumable(&target, size, SEGMENT, &id).unwrap());
         assert_eq!(files(), 0);
 
-        let t = Temp::resumable(&target, size, &id).unwrap();
+        let t = Temp::resumable(&target, size, SEGMENT, &id).unwrap();
         for i in [0, 2, 4] {
             write(&t, i);
         }
         // Someone else has to use another file.
-        assert!(Temp::resume(&target, size, &id).is_none());
-        let other = Temp::resumable(&target, size, &id).unwrap();
+        assert!(Temp::resume(&target, size, SEGMENT, &id).is_none());
+        let other = Temp::resumable(&target, size, SEGMENT, &id).unwrap();
         assert!(other.log.is_none());
         drop(other);
         // Damage after the segment was complete.
@@ -370,12 +377,12 @@ mod tests {
         let mut f = OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(&[7; 9]).unwrap();
         drop(f);
-        let (t, have) = Temp::resume(&target, size, &id).unwrap();
+        let (t, have) = Temp::resume(&target, size, SEGMENT, &id).unwrap();
         assert_eq!(have, [true, false, false, false, true]);
         assert_eq!(from_bits(&to_bits(&have), 5).unwrap(), have);
         write(&t, 1);
         drop(t);
-        let (t, have) = Temp::resume(&target, size, &id).unwrap();
+        let (t, have) = Temp::resume(&target, size, SEGMENT, &id).unwrap();
         assert_eq!(have, [true, true, false, false, true]);
         for i in [2, 3] {
             write(&t, i);
@@ -385,10 +392,10 @@ mod tests {
         assert_eq!(fs::metadata(&target).unwrap().len(), size);
 
         // Leftovers of another version are of no use.
-        let t = Temp::resumable(&target, size, &id).unwrap();
+        let t = Temp::resumable(&target, size, SEGMENT, &id).unwrap();
         write(&t, 0);
         drop(t);
-        assert!(Temp::resume(&target, size, &[2; 32]).is_none());
+        assert!(Temp::resume(&target, size, SEGMENT, &[2; 32]).is_none());
         assert_eq!(files(), 1);
         fs::remove_dir_all(dir).unwrap();
     }

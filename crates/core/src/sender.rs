@@ -182,7 +182,7 @@ pub async fn run_sender(
                 for (seg, have) in (0..segments).zip(have) {
                     let (offset, len) = match segments {
                         1 => (0, entry.size),
-                        _ => partial::segment(entry.size, seg),
+                        _ => partial::segment(entry.size, SEGMENT, seg),
                     };
                     if have {
                         Stats::add(&stats.matched_bytes, len);

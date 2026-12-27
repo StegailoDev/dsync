@@ -183,7 +183,7 @@ fn server_runs(t: &TempDir) -> bool {
 fn wait_for_segments(dir: &Path) {
     let start = Instant::now();
     let log = dir.join(".big.bin.dsync-log");
-    while fs::metadata(&log).map_or(0, |m| m.len()) < 48 + 3 * 36 {
+    while fs::metadata(&log).map_or(0, |m| m.len()) < 56 + 3 * 36 {
         assert!(start.elapsed() < Duration::from_secs(20), "nothing arrives");
         std::thread::sleep(Duration::from_millis(1));
     }
