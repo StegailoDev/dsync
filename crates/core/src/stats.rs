@@ -47,13 +47,28 @@ impl Stats {
 /// Emits [`Event::Progress`] a few times per second until aborted.
 pub async fn report_progress(stats: Arc<Stats>, events: Events) {
     let started = Instant::now();
+    let counts = || {
+        [
+            stats.literal_bytes.load(Relaxed) + stats.matched_bytes.load(Relaxed),
+            stats.bytes_planned.load(Relaxed),
+            stats.files_transferred.load(Relaxed),
+            stats.files_planned.load(Relaxed),
+        ]
+    };
+    // A session with many rounds has already counted some.
+    let before = counts();
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut now = counts();
+        for (now, before) in now.iter_mut().zip(before) {
+            *now = now.saturating_sub(before);
+        }
+        let [bytes_done, bytes_total, files_done, files_total] = now;
         events.emit(Event::Progress(Progress {
-            bytes_done: stats.literal_bytes.load(Relaxed) + stats.matched_bytes.load(Relaxed),
-            bytes_total: stats.bytes_planned.load(Relaxed),
-            files_done: stats.files_transferred.load(Relaxed),
-            files_total: stats.files_planned.load(Relaxed),
+            bytes_done,
+            bytes_total,
+            files_done,
+            files_total,
             list_complete: stats.list_done.load(Relaxed),
             elapsed: started.elapsed(),
         }));

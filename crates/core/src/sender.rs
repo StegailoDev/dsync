@@ -87,8 +87,21 @@ impl Want {
     }
 }
 
+/// What to send.
+pub enum Source {
+    Path(String),
+    /// Some entries, in one of many rounds on the same connections. Their
+    /// numbers start at `first`.
+    Round {
+        tree: SourceTree,
+        first: u64,
+    },
+}
+
 pub struct SenderOutcome {
     pub receiver: Totals,
+    /// What followed the totals.
+    pub rest: Vec<u8>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -96,15 +109,21 @@ pub async fn run_sender(
     lanes: Arc<Lanes>,
     cs: quinn::SendStream,
     mut cr: quinn::RecvStream,
-    path: String,
+    source: Source,
     opts: Arc<Options>,
     features: u64,
     stats: Arc<Stats>,
     events: Events,
 ) -> Result<SenderOutcome> {
-    let excludes = Excludes::new(&opts.excludes);
-    let tree = tokio::task::spawn_blocking(move || scan_source(&path, &excludes)).await??;
-    for e in &tree.entries {
+    let (tree, first_index, alone) = match source {
+        Source::Path(path) => {
+            let excludes = Excludes::new(&opts.excludes);
+            let tree = tokio::task::spawn_blocking(move || scan_source(&path, &excludes)).await??;
+            (tree, 0, true)
+        }
+        Source::Round { tree, first } => (tree, first, false),
+    };
+    for e in tree.entries.iter().filter(|_| alone) {
         match e.kind {
             Kind::File => {
                 Stats::add(&stats.files, 1);
@@ -122,10 +141,14 @@ pub async fn run_sender(
     let list_task = tokio::spawn(send_list(cs, tree.clone(), features));
     let path_choice = {
         let lanes = lanes.clone();
-        tokio::spawn(async move { lanes.choose_path().await })
+        tokio::spawn(async move {
+            if alone {
+                lanes.choose_path().await;
+            }
+        })
     };
 
-    lanes.slots.add_permits(opts.jobs.max(1));
+    lanes.allow(opts.jobs);
     let mut tasks = tokio::task::JoinSet::new();
     let mut buf = Vec::new();
     let abs_path = |entry: &Entry| {
@@ -137,7 +160,7 @@ pub async fn run_sender(
     };
     // Signatures that have not arrived completely.
     let mut signatures = HashMap::<u64, Sender<Vec<ChunkHash>>>::new();
-    let receiver_totals = loop {
+    let (receiver_totals, rest) = loop {
         let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
             bail!("receiver closed the control stream unexpectedly");
         };
@@ -156,9 +179,10 @@ pub async fn run_sender(
             T_WANT => {
                 let (want, later) = Want::decode(&buf)?;
                 let want = Arc::new(want);
-                let entry = tree
-                    .entries
-                    .get(want.index as usize)
+                let entry = want
+                    .index
+                    .checked_sub(first_index)
+                    .and_then(|i| tree.entries.get(i as usize))
                     .filter(|e| e.kind == Kind::File)
                     .ok_or_else(|| err!("receiver asked for an invalid entry"))?
                     .clone();
@@ -218,7 +242,10 @@ pub async fn run_sender(
                     done??;
                 }
             }
-            T_DONE => break Totals::decode(&mut Dec::new(&buf))?,
+            T_DONE => {
+                let mut d = Dec::new(&buf);
+                break (Totals::decode(&mut d)?, d.rest().to_vec());
+            }
             T_ERROR => bail!("receiver error: {}", Dec::new(&buf).str()?),
             T_WARN => events.warn(Dec::new(&buf).str()?),
             T_NOTE => {
@@ -240,6 +267,13 @@ pub async fn run_sender(
     stats.totals().encode(&mut bye);
     wire::write(&mut cs, bye.finish()).await?;
     cs.finish()?;
+    let outcome = SenderOutcome {
+        receiver: receiver_totals,
+        rest,
+    };
+    if !alone {
+        return Ok(outcome);
+    }
     // The receiver closes the connections once it has read BYE. That message
     // may get lost, but BYE is repeated until it arrives.
     let primary = lanes.connections().swap_remove(0);
@@ -251,9 +285,7 @@ pub async fn run_sender(
         primary.closed().await;
     };
     let _ = tokio::time::timeout(Duration::from_secs(10), first(closed, arrived)).await;
-    Ok(SenderOutcome {
-        receiver: receiver_totals,
-    })
+    Ok(outcome)
 }
 
 async fn send_list(

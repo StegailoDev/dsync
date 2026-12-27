@@ -8,7 +8,7 @@ use crate::proto::*;
 use crate::receiver::run_receiver;
 use crate::relay::{self, PIPE_CLIENT, PIPE_SERVER, PipeSocket};
 use crate::scan::join_safe;
-use crate::sender::run_sender;
+use crate::sender::{Source, run_sender};
 use crate::stats::{Stats, report_progress};
 use crate::transport::{self, Congestion, Fingerprint, Identity};
 use crate::wire::{self, Dec, Frame, hex, read_frame};
@@ -17,8 +17,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default UDP port of the daemon, and the first one tried by servers
@@ -146,8 +146,8 @@ pub struct Config {
     pub s3_source_endpoint: Option<String>,
     pub s3_source_region: Option<String>,
     pub s3_source_profile: Option<String>,
-    /// Copy what is new or was deleted on either side to the other one. Only
-    /// between two places in S3.
+    /// Copy what is new, changed or deleted on either side to the other one.
+    /// Both are directories, or places in S3.
     pub two_way: bool,
     /// What to do if a file has changed on both sides. By default, that is an
     /// error, and neither is overwritten.
@@ -398,6 +398,28 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+/// Waits for Ctrl-C, or to be asked to stop.
+pub(crate) async fn interrupted() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending().await
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let terminated = async {
+            match signal(SignalKind::terminate()) {
+                Ok(mut s) => drop(s.recv().await),
+                Err(_) => std::future::pending().await,
+            }
+        };
+        first(ctrl_c, terminated).await;
+    }
+    #[cfg(not(unix))]
+    ctrl_c.await;
+}
+
 pub fn sync(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     runtime()?.block_on(sync_async(src, dst, cfg))
 }
@@ -421,8 +443,11 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
         (Location::S3(_), Location::S3(_)) => {
             return crate::web::s3_sync(&src, &dst, cfg).await;
         }
-        _ if cfg.two_way || cfg.ignore_existing => {
-            bail!("--two-way and --ignore-existing only work between two places in S3")
+        _ if cfg.ignore_existing => {
+            bail!("--ignore-existing only works between two places in S3")
+        }
+        (Location::S3(_), _) | (_, Location::S3(_)) if cfg.two_way => {
+            bail!("--two-way works between two places in S3, or between two others")
         }
         (Location::S3(_), Location::Local(_)) | (Location::Local(_), Location::S3(_)) => {
             return crate::web::s3_sync(&src, &dst, cfg).await;
@@ -433,6 +458,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
         (Location::Web(_), _) | (_, Location::Web(_)) => {
             bail!("files can only be downloaded from a web server, to a local path")
         }
+        _ if cfg.two_way => return crate::watch::run(&src, &dst, cfg, true).await,
         _ => {}
     }
     let started = Instant::now();
@@ -476,24 +502,81 @@ async fn run_session(
 ) -> Result<Report> {
     let started = Instant::now();
     let (remote, server_role, local_path) = match (src, dst) {
-        (Location::Local(_), Location::Local(_)) => (None, Role::Sender, dst.clone()),
-        (r, Location::Local(_)) => (Some(r.clone()), Role::Sender, dst.clone()),
-        (Location::Local(_), r) => (Some(r.clone()), Role::Receiver, src.clone()),
+        // For two local paths, this process is the server as well.
+        (src, Location::Local(path)) => (src, Role::Sender, path.clone()),
+        (Location::Local(path), dst) => (dst, Role::Receiver, path.clone()),
         _ => bail!("either the source or the destination must be local"),
     };
-    let Location::Local(local_path) = local_path else {
-        unreachable!()
-    };
     let opts = Arc::new(cfg.options.clone());
+    let stats = Arc::new(Stats::default());
+    let mut session = Session::start(remote, server_role, 0, cfg, stats.clone()).await?;
+    let (cs, cr) = session.control.take().expect("not used yet");
+    let (lanes, features) = (session.lanes.clone(), session.features);
 
+    let progress = cfg
+        .progress
+        .then(|| tokio::spawn(report_progress(stats.clone(), cfg.events.clone())));
+    let events = cfg.events.clone();
+    let result = if server_role == Role::Sender {
+        let (stats, dest) = (stats.clone(), local_path);
+        run_receiver(
+            lanes, cs, cr, dest, opts, features, stats, events, false, None,
+        )
+        .await
+        .map(|o| (o.sender, true))
+    } else {
+        let (stats, source) = (stats.clone(), Source::Path(local_path));
+        run_sender(lanes, cs, cr, source, opts, features, stats, events)
+            .await
+            .map(|o| (o.receiver, false))
+    }
+    .map(|(theirs, receiving)| match receiving {
+        true => (stats.totals(), theirs),
+        false => (theirs, stats.totals()),
+    });
+    if let Some(progress) = progress {
+        progress.abort();
+        // Nothing may be reported after the final result.
+        let _ = progress.await;
+    }
+    link.lost = session.is_lost();
+    link.progress = stats.literal_bytes.load(Ordering::Relaxed) > 0;
+    let net = session.end(&cfg.events).await;
+    let (receiver, sender) = result?;
+    Ok(Report {
+        receiver,
+        sender,
+        elapsed: started.elapsed(),
+        udp_tx: net.udp_tx,
+        udp_rx: net.udp_rx,
+        rtt: net.rtt,
+        lost_packets: net.lost,
+        connections: net.connections,
+        push: server_role == Role::Receiver,
+    })
+}
+
+/// A connection to a server, before anything was said.
+struct Connected {
+    endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    token: Vec<u8>,
+    path: String,
+    routes: Routes,
+    /// The `ssh` command.
+    child: Option<Child>,
+    /// The server is in this process.
+    local_server: Option<LocalServer>,
+}
+
+type LocalServer = tokio::task::JoinHandle<Result<bool>>;
+
+async fn connect(remote: &Location, cfg: &Config) -> Result<Connected> {
     let mut child = None;
     let mut local_server = None;
     let mut routes = Routes::default();
-    let (endpoint, conn, token, remote_path) = match remote {
-        None => {
-            let Location::Local(src_path) = src else {
-                unreachable!()
-            };
+    let (endpoint, conn, token, path) = match remote.clone() {
+        Location::Local(path) => {
             let identity = Identity::generate()?;
             let token = transport::random_bytes::<32>()?;
             let server = transport::server_config(&identity, cfg.congestion, false)?;
@@ -507,9 +590,9 @@ async fn run_session(
             }));
             let (ep, conn, _) =
                 transport::connect(addr, Some(fp), cfg.congestion, CONNECT_TIMEOUT).await?;
-            (ep, conn, token.to_vec(), src_path.clone())
+            (ep, conn, token.to_vec(), path.clone())
         }
-        Some(Location::Ssh { target, path }) => {
+        Location::Ssh { target, path } => {
             let mut boot = {
                 let (cfg, target) = (cfg.clone(), target.clone());
                 tokio::task::spawn_blocking(move || ssh_bootstrap(&cfg, &target)).await??
@@ -564,7 +647,7 @@ async fn run_session(
             child = Some(boot.child);
             (ep, conn, boot.token, path)
         }
-        Some(Location::Daemon { host, port, path }) => {
+        Location::Daemon { host, port, path } => {
             let addr = resolve(&host, port)?;
             let key = format!("{host}:{port}");
             let pinned = cfg.fingerprint.or_else(|| known_host(&key));
@@ -588,119 +671,176 @@ async fn run_session(
                 .unwrap_or_default();
             (ep, conn, token.into_bytes(), path)
         }
-        Some(Location::Local(_) | Location::Web(_) | Location::S3(_)) => unreachable!(),
+        Location::Web(_) | Location::S3(_) => bail!("not a place for this"),
     };
-
-    // Extra connections start now, in parallel with the handshake, and join
-    // the session as soon as its id is known.
-    let lanes = Lanes::new(conn.clone());
-    let extra = Arc::new(ExtraLanes::default());
-    let stats = Arc::new(Stats::default());
-    let (id_tx, id_rx) = tokio::sync::watch::channel(None);
-    let joiner = tokio::spawn(open_lanes(
+    Ok(Connected {
+        endpoint,
+        conn,
+        token,
+        path,
         routes,
-        cfg.clone(),
-        token.clone(),
-        id_rx,
-        lanes.clone(),
-        extra.clone(),
-        stats.clone(),
-    ));
-
-    let (mut cs, mut cr) = conn.open_bi().await?;
-    let hello = Hello {
-        token: token.clone(),
-        server_role,
-        path: remote_path,
-        options: cfg.options.clone(),
-        features: FEATURES,
-    };
-    wire::write(&mut cs, hello.encode().finish()).await?;
-    let mut buf = Vec::new();
-    let (session_id, features): (SessionId, u64) = match read_frame(&mut cr, &mut buf).await? {
-        Some(T_HELLO_OK) => {
-            let mut d = Dec::new(&buf);
-            d.var()?;
-            (d.raw(16)?.try_into()?, decode_features(&mut d)?)
-        }
-        Some(T_ERROR) => bail!("server refused the session: {}", Dec::new(&buf).str()?),
-        _ => bail!("unexpected handshake reply"),
-    };
-
-    let _ = id_tx.send(Some(session_id));
-
-    let progress = cfg
-        .progress
-        .then(|| tokio::spawn(report_progress(stats.clone(), cfg.events.clone())));
-    let result = match server_role {
-        Role::Sender => run_receiver(
-            lanes.clone(),
-            cs,
-            cr,
-            local_path,
-            opts,
-            features,
-            stats.clone(),
-            cfg.events.clone(),
-            false,
-        )
-        .await
-        .map(|o| (stats.totals(), o.sender)),
-        Role::Receiver => run_sender(
-            lanes.clone(),
-            cs,
-            cr,
-            local_path,
-            opts,
-            features,
-            stats.clone(),
-            cfg.events.clone(),
-        )
-        .await
-        .map(|o| (o.receiver, stats.totals())),
-    };
-    if let Some(progress) = progress {
-        progress.abort();
-        // Nothing may be reported after the final result.
-        let _ = progress.await;
-    }
-    joiner.abort();
-    let conns = lanes.connections();
-    // Not if one side ended it.
-    link.lost = conns.iter().any(|c| {
-        use quinn::ConnectionError::*;
-        matches!(c.close_reason(), Some(TimedOut | Reset | TransportError(_)))
-    });
-    link.progress = stats.literal_bytes.load(Ordering::Relaxed) > 0;
-    let net = NetStats::of(&conns);
-    lanes.close_all(b"done");
-    let mut endpoints = std::mem::take(&mut *extra.endpoints.lock().expect("lanes lock"));
-    endpoints.push(endpoint);
-    // CONNECTION_CLOSE goes out at once; the draining period need not be
-    // waited out in full. At the end of a pipe, the peer notices anyway.
-    let udp = |e: &&quinn::Endpoint| e.local_addr().ok() != Some(PIPE_CLIENT);
-    let idle = endpoints.iter().filter(udp).map(|e| e.wait_idle());
-    let _ = tokio::time::timeout(CLOSE_GRACE, join_all(idle)).await;
-    if let Some(server) = local_server {
-        if let Ok(Err(e)) = server.await {
-            cfg.events.warn(format!("local peer: {e}"));
-        }
-    }
-    let mut children = std::mem::take(&mut *extra.children.lock().expect("lanes lock"));
-    children.extend(child);
-    let _ = tokio::task::spawn_blocking(move || finish_children(children)).await;
-    let (receiver, sender) = result?;
-    Ok(Report {
-        receiver,
-        sender,
-        elapsed: started.elapsed(),
-        udp_tx: net.udp_tx,
-        udp_rx: net.udp_rx,
-        rtt: net.rtt,
-        lost_packets: net.lost,
-        connections: conns.len(),
-        push: server_role == Role::Receiver,
+        child,
+        local_server,
     })
+}
+
+/// The client's side of a session.
+pub(crate) struct Session {
+    pub lanes: Arc<Lanes>,
+    /// What both sides know.
+    pub features: u64,
+    pub control: Option<(quinn::SendStream, quinn::RecvStream)>,
+    /// What a server that watches says about itself.
+    pub watch: u64,
+    extra: Arc<ExtraLanes>,
+    joiner: tokio::task::JoinHandle<()>,
+    endpoint: quinn::Endpoint,
+    child: Arc<Mutex<Option<Child>>>,
+    /// Notices when the `ssh` command ends.
+    child_watcher: tokio::task::JoinHandle<()>,
+    child_is_gone: Arc<AtomicBool>,
+    local_server: Option<LocalServer>,
+}
+
+/// Closes the connections if the `ssh` command ends before they do. Over UDP,
+/// it would take long to find out otherwise that there is no server any more.
+async fn watch_child(child: Arc<Mutex<Option<Child>>>, lanes: Arc<Lanes>, gone: Arc<AtomicBool>) {
+    let has_ended = || match &mut *child.lock().expect("child lock") {
+        Some(child) => !matches!(child.try_wait(), Ok(None)),
+        None => false,
+    };
+    while !has_ended() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // If the server has closed them, that arrives.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let open = |c: &quinn::Connection| c.close_reason().is_none();
+    if lanes.connections().first().is_some_and(open) {
+        gone.store(true, Ordering::Relaxed);
+        lanes.close_all(b"no server");
+    }
+}
+
+impl Session {
+    /// Connects to a server and tells it what to do. More connections follow if
+    /// `stats` shows that much is transferred.
+    pub async fn start(
+        remote: &Location,
+        role: Role,
+        watch: u64,
+        cfg: &Config,
+        stats: Arc<Stats>,
+    ) -> Result<Self> {
+        let Connected {
+            endpoint,
+            conn,
+            token,
+            path,
+            routes,
+            child,
+            local_server,
+        } = connect(remote, cfg).await?;
+        // Extra connections start now, in parallel with the handshake, and join
+        // the session as soon as its id is known.
+        let lanes = Lanes::new(conn.clone());
+        let extra = Arc::new(ExtraLanes::default());
+        let (id_tx, id_rx) = tokio::sync::watch::channel(None);
+        let joiner = tokio::spawn(open_lanes(
+            routes,
+            cfg.clone(),
+            token.clone(),
+            id_rx,
+            lanes.clone(),
+            extra.clone(),
+            stats,
+        ));
+        let child = Arc::new(Mutex::new(child));
+        let child_is_gone = Arc::new(AtomicBool::new(false));
+        let watcher = watch_child(child.clone(), lanes.clone(), child_is_gone.clone());
+        let mut session = Self {
+            lanes,
+            features: 0,
+            control: None,
+            watch: 0,
+            extra,
+            joiner,
+            endpoint,
+            child,
+            child_watcher: tokio::spawn(watcher),
+            child_is_gone,
+            local_server,
+        };
+        let hello = Hello {
+            token,
+            server_role: role,
+            path,
+            options: cfg.options.clone(),
+            features: FEATURES,
+            watch,
+        };
+        let (mut cs, mut cr) = conn.open_bi().await?;
+        wire::write(&mut cs, hello.encode().finish()).await?;
+        let mut buf = Vec::new();
+        let id: SessionId = match read_frame(&mut cr, &mut buf).await? {
+            Some(T_HELLO_OK) => {
+                let mut d = Dec::new(&buf);
+                d.var()?;
+                let id = d.raw(16)?.try_into()?;
+                session.features = decode_features(&mut d)?;
+                if role == Role::Watch {
+                    session.watch = d.var()?;
+                }
+                id
+            }
+            Some(T_ERROR) => {
+                let why = Dec::new(&buf).str()?.to_string();
+                session.end(&Events::default()).await;
+                if role == Role::Watch && why.starts_with("unknown role") {
+                    bail!(
+                        "the server runs a dsync that cannot do this; install 0.3 or later there"
+                    );
+                }
+                bail!("server refused the session: {why}");
+            }
+            _ => bail!("unexpected handshake reply"),
+        };
+        let _ = id_tx.send(Some(id));
+        session.control = Some((cs, cr));
+        Ok(session)
+    }
+
+    /// Whether a connection broke. Not if one side ended it.
+    pub fn is_lost(&self) -> bool {
+        let gone = self.child_is_gone.load(Ordering::Relaxed);
+        gone || self.lanes.connections().iter().any(|c| {
+            use quinn::ConnectionError::*;
+            matches!(c.close_reason(), Some(TimedOut | Reset | TransportError(_)))
+        })
+    }
+
+    pub async fn end(self, events: &Events) -> NetStats {
+        self.joiner.abort();
+        self.child_watcher.abort();
+        let conns = self.lanes.connections();
+        let net = NetStats::of(&conns);
+        self.lanes.close_all(b"done");
+        let mut endpoints = std::mem::take(&mut *self.extra.endpoints.lock().expect("lanes lock"));
+        endpoints.push(self.endpoint);
+        // CONNECTION_CLOSE goes out at once; the draining period need not be
+        // waited out in full. At the end of a pipe, the peer notices anyway.
+        let udp = |e: &&quinn::Endpoint| e.local_addr().ok() != Some(PIPE_CLIENT);
+        let idle = endpoints.iter().filter(udp).map(|e| e.wait_idle());
+        let _ = tokio::time::timeout(CLOSE_GRACE, join_all(idle)).await;
+        if let Some(server) = self.local_server {
+            if let Ok(Err(e)) = server.await {
+                events.warn(format!("local peer: {e}"));
+            }
+        }
+        let mut children = std::mem::take(&mut *self.extra.children.lock().expect("lanes lock"));
+        children.extend(self.child.lock().expect("child lock").take());
+        let _ = tokio::task::spawn_blocking(move || finish_children(children)).await;
+        net
+    }
 }
 
 /// Waits for all futures (sequentially polled; they run concurrently).
@@ -710,11 +850,12 @@ async fn join_all<F: std::future::Future>(futures: impl Iterator<Item = F>) {
     }
 }
 
-struct NetStats {
-    udp_tx: u64,
-    udp_rx: u64,
-    rtt: Duration,
-    lost: u64,
+pub(crate) struct NetStats {
+    pub udp_tx: u64,
+    pub udp_rx: u64,
+    pub rtt: Duration,
+    pub lost: u64,
+    pub connections: usize,
 }
 
 impl NetStats {
@@ -724,6 +865,7 @@ impl NetStats {
             udp_rx: 0,
             rtt: conns.first().map(|c| c.rtt()).unwrap_or_default(),
             lost: 0,
+            connections: conns.len(),
         };
         for c in conns {
             let s = c.stats();
@@ -1057,7 +1199,12 @@ pub async fn serve_connection(
     if !transport::constant_time_eq(&hello.token, token) {
         return refuse(&conn, &mut cs, "authentication failed").await;
     }
-    if read_only && hello.server_role == Role::Receiver {
+    let writes = match hello.server_role {
+        Role::Sender => false,
+        Role::Receiver => true,
+        Role::Watch => hello.watch & W_WRITES != 0,
+    };
+    if read_only && writes {
         return refuse(&conn, &mut cs, "server is read-only").await;
     }
     let path = match root {
@@ -1071,23 +1218,39 @@ pub async fn serve_connection(
         let msg = format!("source does not exist: {}", hello.path);
         return refuse(&conn, &mut cs, &msg).await;
     }
+    if hello.server_role == Role::Watch {
+        if let Err(e) = prepare_to_watch(&hello, Path::new(&path)) {
+            return refuse(&conn, &mut cs, &e.to_string()).await;
+        }
+    }
     // Joinable by extra connections from here on.
     let id: SessionId = transport::random_bytes::<16>()?;
-    let lanes = Lanes::new(conn);
+    let lanes = Lanes::new(conn.clone());
     let _registration = lanes::register(id, &lanes);
     let mut ok = Frame::new(T_HELLO_OK);
     ok.var(VERSION).raw(&id).var(FEATURES);
+    if hello.server_role == Role::Watch {
+        ok.var(if cfg!(windows) { W_NO_LINKS } else { 0 });
+    }
     wire::write(&mut cs, ok.finish()).await?;
     let mut options = hello.options;
     options.jobs = options.jobs.clamp(1, 64);
     let features = hello.features;
+    if hello.server_role == Role::Watch {
+        let watch = hello.watch;
+        crate::watch::serve(conn, lanes, cs, path, options, features, watch, events).await?;
+        return Ok(true);
+    }
     let opts = Arc::new(options);
     let stats = Arc::new(Stats::default());
     let result = match hello.server_role {
-        Role::Sender => run_sender(lanes.clone(), cs, cr, path, opts, features, stats, events)
-            .await
-            .map(drop),
-        Role::Receiver => run_receiver(
+        Role::Sender => {
+            let source = Source::Path(path);
+            run_sender(lanes, cs, cr, source, opts, features, stats, events)
+                .await
+                .map(drop)
+        }
+        _ => run_receiver(
             lanes.clone(),
             cs,
             cr,
@@ -1097,11 +1260,29 @@ pub async fn serve_connection(
             stats,
             events,
             true,
+            None,
         )
         .await
         .map(drop),
     };
     result.map(|()| true)
+}
+
+/// Checks that there is a directory at `path`, or may be one.
+fn prepare_to_watch(hello: &Hello, path: &Path) -> Result<()> {
+    let has = |flag| hello.watch & flag != 0;
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => bail!("not a directory: {}", hello.path),
+        Err(_) if has(W_WRITES) && has(W_EXISTS) => {
+            if !hello.options.dry_run {
+                std::fs::create_dir_all(path)
+                    .with_ctx(|| format!("cannot create {}", hello.path))?;
+            }
+            Ok(())
+        }
+        Err(e) => bail!("cannot read {}: {e}", hello.path),
+    }
 }
 
 /// Adds a connection to a running session (`T_JOIN`) and keeps it until it
@@ -1722,6 +1903,7 @@ mod tests {
                 path: arg("dst"),
                 options: options.clone(),
                 features: 0,
+                watch: 0,
             };
             wire::write(&mut cs, hello.encode().finish()).await.unwrap();
             let mut buf = Vec::new();
@@ -1747,7 +1929,7 @@ mod tests {
                 lanes.clone(),
                 cs,
                 cr,
-                arg("src/"),
+                Source::Path(arg("src/")),
                 options.into(),
                 0,
                 stats.clone(),

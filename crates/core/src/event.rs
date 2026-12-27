@@ -21,6 +21,27 @@ pub enum Event<'a> {
     Deleted(&'a str),
     /// Sent a few times per second when [`Config::progress`](crate::Config::progress) is set.
     Progress(Progress),
+    /// While watching: both sides are the same, as far as possible. Sent when
+    /// that is so for the first time, and again after a lost connection.
+    Watching { files: u64, bytes: u64 },
+    /// While watching: changes have been copied.
+    Synced(Synced),
+}
+
+/// What was done about some changes while watching.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub struct Synced {
+    /// Files copied to the destination.
+    pub to_dst: u64,
+    /// Files copied to the source, if that is allowed.
+    pub to_src: u64,
+    pub deleted: u64,
+    /// Files moved or renamed, without copying their contents.
+    pub moved: u64,
+    /// File bytes that had to be sent.
+    pub literal_bytes: u64,
+    pub elapsed: Duration,
 }
 
 /// A snapshot of a running transfer.

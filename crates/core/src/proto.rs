@@ -5,6 +5,7 @@
 //!   - client -> server: `HELLO`; server -> client: `HELLO_OK` or `ERROR`;
 //!   - sender -> receiver: `LIST_BEGIN`, `ENTRIES`*, `WARN`*, `LIST_END`, `BYE`;
 //!   - receiver -> sender: `WANT`*, `SIG`*, `WARN`*, `NOTE`*, `DONE`.
+//!   - a server that watches: see `watch::peer`.
 //! * one unidirectional stream per transferred file, opened by the sender:
 //!   `FILE`, then `DATA` / `DATA_Z` / `COPY` frames, then `END` or `FAIL`.
 //!   Large files are split into segments with a stream each. Such a stream may
@@ -50,6 +51,11 @@ pub const NOTE_DELETED: u8 = 1;
 /// because the old version of the file is still being read.
 pub const T_SIG: u8 = 13;
 
+/// Client -> server, on a stream of its own: something to do while watching.
+pub const T_ROUND: u8 = 14;
+/// Server -> client: what has changed in the directory it watches.
+pub const T_CHANGES: u8 = 15;
+
 pub const T_FILE: u8 = 20;
 pub const T_DATA: u8 = 21;
 pub const T_DATA_Z: u8 = 22;
@@ -77,7 +83,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn from_u8(v: u8) -> Result<Self> {
+    pub fn from_u8(v: u8) -> Result<Self> {
         Ok(match v {
             0 => Kind::File,
             1 => Kind::Dir,
@@ -150,7 +156,20 @@ impl Entry {
 pub enum Role {
     Sender = 0,
     Receiver = 1,
+    /// Tells what is there and what changes, and does what the client asks for
+    /// in `ROUND`s. Version 0.2 does not know it.
+    Watch = 2,
 }
+
+/// What a client that watches says after its features.
+/// It wants to change files on the server.
+pub const W_WRITES: u64 = 1;
+/// It ends when both sides are the same.
+pub const W_ONCE: u64 = 2;
+/// Its own directory exists, so the server may create the other one.
+pub const W_EXISTS: u64 = 4;
+/// And what the server says there: links are not supported.
+pub const W_NO_LINKS: u64 = 1;
 
 /// What to transfer and how; both peers follow it.
 #[derive(Clone, Debug)]
@@ -240,6 +259,8 @@ pub struct Hello {
     pub path: String,
     pub options: Options,
     pub features: u64,
+    /// `W_*`, only with `Role::Watch`.
+    pub watch: u64,
 }
 
 impl Hello {
@@ -252,6 +273,9 @@ impl Hello {
             .str(&self.path);
         self.options.encode(&mut f);
         f.var(self.features);
+        if self.server_role == Role::Watch {
+            f.var(self.watch);
+        }
         f
     }
 
@@ -268,17 +292,23 @@ impl Hello {
         let server_role = match d.u8()? {
             0 => Role::Sender,
             1 => Role::Receiver,
+            2 => Role::Watch,
             v => bail!("unknown role {v}"),
         };
         let path = d.str()?.to_string();
         let options = Options::decode(&mut d)?;
         let features = decode_features(&mut d)?;
+        let watch = match server_role {
+            Role::Watch => d.var()?,
+            _ => 0,
+        };
         Ok(Self {
             token,
             server_role,
             path,
             options,
             features,
+            watch,
         })
     }
 }

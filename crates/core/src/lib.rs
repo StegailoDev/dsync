@@ -39,12 +39,13 @@ mod sender;
 mod session;
 mod stats;
 mod transport;
+mod watch;
 mod web;
 mod wire;
 
 pub(crate) use error::{bail, err};
 
-pub use event::{Event, Events, Progress};
+pub use event::{Event, Events, Progress, Synced};
 pub use proto::{Options, Totals};
 pub use session::{Config, DEFAULT_PORT, Location, Prefer, Report, ServeConfig, TransportMode};
 pub use transport::{Congestion, Fingerprint};
@@ -96,6 +97,21 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     Ok(session::sync_async(src, dst, cfg).await?)
 }
 
+/// Keeps `src` and `dst` the same until something fails that trying again does
+/// not help with: every change on one side is copied to the other one.
+///
+/// Both are directories, one of which may be remote, or places in S3. With
+/// [`Config::two_way`], changes and deletions go in both directions, otherwise
+/// only from `src` to `dst`. Lost connections are made again.
+pub fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
+    session::runtime()?.block_on(watch_async(src, dst, cfg))
+}
+
+/// Like [`watch`], on the caller's Tokio runtime. Drop the future to stop.
+pub async fn watch_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
+    Ok(watch::watch(src, dst, cfg).await?)
+}
+
 /// Runs a daemon for `dsync://` clients. Returns only on failure.
 pub fn serve(cfg: ServeConfig) -> Result<()> {
     Ok(session::serve(cfg)?)
@@ -131,7 +147,30 @@ impl Config {
 /// part of the public API.
 #[doc(hidden)]
 pub mod internal {
-    use crate::{Congestion, Result, session};
+    use crate::{Config, Congestion, Report, Result, session};
+    use std::time::Duration;
+
+    /// Like [`crate::sync`] or [`crate::watch`], but returns `None` after Ctrl-C.
+    /// Temporary files are deleted then, except those of large files, which can
+    /// be continued.
+    pub fn run(src: &str, dst: &str, cfg: &Config, watch: bool) -> Result<Option<Report>> {
+        let runtime = session::runtime()?;
+        let work = async {
+            match watch {
+                true => crate::watch_async(src, dst, cfg).await.map(Some),
+                false => crate::sync_async(src, dst, cfg).await.map(Some),
+            }
+        };
+        let interrupted = async {
+            session::interrupted().await;
+            Ok(None)
+        };
+        let result = runtime.block_on(crate::lanes::first(work, interrupted));
+        if matches!(result, Ok(None)) {
+            runtime.shutdown_timeout(Duration::from_secs(3));
+        }
+        result
+    }
 
     pub fn run_ssh_server(ports: Option<(u16, u16)>, cc: Congestion) -> Result<()> {
         Ok(session::run_ssh_server(ports, cc)?)

@@ -1,6 +1,6 @@
 //! Terminal output.
 
-use dsync::{Event, Progress, Report};
+use dsync::{Event, Progress, Report, Synced};
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,6 +11,7 @@ pub struct Output {
     pub quiet: bool,
     pub progress: bool,
     pub dry_run: bool,
+    pub json: bool,
     /// Running as `dsync serve`.
     pub daemon: bool,
 }
@@ -53,6 +54,15 @@ impl Ui {
             Event::File(path) if o.verbose => self.line(path),
             Event::Deleted(path) if o.verbose => self.line(&format!("deleting {path}")),
             Event::Progress(p) => self.progress(p),
+            Event::Watching { files, bytes } if o.json => print_line(&format!(
+                "{{\"watching\":true,\"files\":{files},\"bytes\":{bytes}}}"
+            )),
+            Event::Watching { files, bytes } if !o.quiet => self.line(&format!(
+                "watching {files} files ({}), Ctrl-C to stop",
+                human_bytes(bytes as f64)
+            )),
+            Event::Synced(s) if o.json => print_line(&synced_as_json(&s)),
+            Event::Synced(s) if !o.quiet => self.line(&synced(&s)),
             _ => {}
         }
     }
@@ -115,6 +125,49 @@ impl Ui {
         }
         let _ = err.flush();
     }
+}
+
+/// "2 files ->, 1 file <-, 1 deleted, 3.20 KiB in 41 ms"
+fn synced(s: &Synced) -> String {
+    let files = |n: u64| format!("{n} file{}", if n == 1 { "" } else { "s" });
+    let mut parts = Vec::new();
+    if s.to_dst > 0 {
+        parts.push(format!("{} ->", files(s.to_dst)));
+    }
+    if s.to_src > 0 {
+        parts.push(format!("{} <-", files(s.to_src)));
+    }
+    if s.moved > 0 {
+        parts.push(format!("{} moved", s.moved));
+    }
+    if s.deleted > 0 {
+        parts.push(format!("{} deleted", s.deleted));
+    }
+    let took = match s.elapsed.as_millis() {
+        ms if ms < 1000 => format!("{ms} ms"),
+        _ => format!("{:.2} s", s.elapsed.as_secs_f64()),
+    };
+    if s.literal_bytes > 0 {
+        parts.push(format!("{} in {took}", human_bytes(s.literal_bytes as f64)));
+    } else {
+        parts.push(took);
+    }
+    parts.join(", ")
+}
+
+fn synced_as_json(s: &Synced) -> String {
+    format!(
+        concat!(
+            "{{\"to_dst\":{},\"to_src\":{},\"moved\":{},\"deleted\":{},",
+            "\"literal_bytes\":{},\"elapsed_s\":{:.3}}}"
+        ),
+        s.to_dst,
+        s.to_src,
+        s.moved,
+        s.deleted,
+        s.literal_bytes,
+        s.elapsed.as_secs_f64()
+    )
 }
 
 /// Unlike `println!`, survives `dsync -n ... | head`.

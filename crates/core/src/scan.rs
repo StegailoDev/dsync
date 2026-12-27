@@ -105,7 +105,7 @@ fn is_dot_path(p: &Path) -> bool {
     p.components().all(|c| matches!(c, Component::CurDir))
 }
 
-fn walk(
+pub fn walk(
     dir: &Path,
     prefix: &str,
     excludes: &Excludes,
@@ -211,7 +211,13 @@ fn walk(
 }
 
 /// `meta` belongs to the file `at`.
-fn entry_from_meta(kind: Kind, path: String, at: &Path, meta: &Metadata, link: String) -> Entry {
+pub fn entry_from_meta(
+    kind: Kind,
+    path: String,
+    at: &Path,
+    meta: &Metadata,
+    link: String,
+) -> Entry {
     Entry {
         kind,
         path,

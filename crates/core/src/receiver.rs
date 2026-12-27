@@ -5,13 +5,14 @@
 use crate::chunk::{self, Chunk, read_at, write_at};
 use crate::error::{Context, Result};
 use crate::event::{Event, Events};
-use crate::lanes::Lanes;
+use crate::lanes::{Lanes, first};
 use crate::meta::{self, Meta};
 use crate::partial::{self, SEGMENT, Temp};
 use crate::proto::*;
 use crate::scan::{Excludes, has_trailing_separator, join_safe};
 use crate::sender::{WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, hash_reader};
 use crate::stats::Stats;
+use crate::watch::Sig;
 use crate::wire::{self, Dec, Frame, read_frame};
 use crate::{bail, err};
 use bytes::Bytes;
@@ -89,6 +90,54 @@ struct Shared {
     assemblies: Mutex<HashMap<u64, Option<Arc<Mutex<Assembly>>>>>,
     large: Arc<Semaphore>,
     events: Events,
+    guard: Option<Guard>,
+}
+
+/// What a round may replace, see [`Round`].
+struct Guard {
+    first: u64,
+    expected: Expected,
+    /// The entries so far, and whether each is in place.
+    listed: Mutex<Vec<(Entry, bool)>>,
+}
+
+type Expected = Box<dyn Fn(usize, &str) -> Option<Sig> + Send + Sync>;
+type Finish = Box<dyn FnOnce(&[(Entry, bool)], &mut Frame) + Send>;
+
+/// One of many rounds on the same connections. Nothing is replaced that is not
+/// known, and an entry that cannot be written does not end the round.
+pub struct Round {
+    /// Number of the first entry. No two rounds share numbers.
+    pub first: u64,
+    /// What there is at the place of an entry, by its number in this round and
+    /// its path.
+    pub expected: Expected,
+    pub streams: Arc<tokio::sync::Mutex<DataStreams>>,
+    /// Adds to the last message, given the entries and which are in place.
+    pub finish: Finish,
+}
+
+impl Shared {
+    /// Whether the entry may replace what is there.
+    fn may_replace(&self, index: u64, target: &Path) -> bool {
+        let Some(guard) = &self.guard else {
+            return true;
+        };
+        let i = (index - guard.first) as usize;
+        let expected = {
+            let listed = guard.listed.lock().expect("list lock");
+            (guard.expected)(i, &listed[i].0.path)
+        };
+        Sig::is_at(expected.as_ref(), target)
+    }
+
+    /// The entry is as listed now.
+    fn in_place(&self, index: u64) {
+        if let Some(guard) = &self.guard {
+            let i = (index - guard.first) as usize;
+            guard.listed.lock().expect("list lock")[i].1 = true;
+        }
+    }
 }
 
 /// A file being written by several segment streams at once.
@@ -140,6 +189,44 @@ impl Dest {
 
 pub struct ReceiverOutcome {
     pub sender: Totals,
+    /// The entries of a round, and which are in place.
+    pub listed: Vec<(Entry, bool)>,
+}
+
+pub enum Incoming {
+    Stream(quinn::RecvStream),
+    /// The first connection of the session is gone.
+    Lost(String),
+}
+
+/// The data streams of a session, from all its connections.
+pub struct DataStreams {
+    rx: mpsc::UnboundedReceiver<Incoming>,
+    acceptor: tokio::task::JoinHandle<()>,
+}
+
+impl DataStreams {
+    pub fn new(lanes: &Lanes) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut new_lanes = lanes.watch();
+        let acceptor = tokio::spawn(async move {
+            let mut accepting = tokio::task::JoinSet::new();
+            let mut primary = true;
+            while let Some(conn) = new_lanes.recv().await {
+                accepting.spawn(accept_streams(conn, tx.clone(), primary));
+                primary = false;
+            }
+            // Keep accepting until aborted.
+            while accepting.join_next().await.is_some() {}
+        });
+        Self { rx, acceptor }
+    }
+}
+
+impl Drop for DataStreams {
+    fn drop(&mut self) {
+        self.acceptor.abort();
+    }
 }
 
 /// Events of a receiver that runs on the server, on their way to the client.
@@ -163,6 +250,7 @@ pub async fn run_receiver(
     stats: Arc<Stats>,
     events: Events,
     forward: bool,
+    round: Option<Round>,
 ) -> Result<ReceiverOutcome> {
     let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<Note>();
     let events = if forward {
@@ -194,6 +282,22 @@ pub async fn run_receiver(
     } else {
         events
     };
+    let (guard, streams, finish) = match round {
+        Some(round) => {
+            let guard = Guard {
+                first: round.first,
+                expected: round.expected,
+                listed: Mutex::default(),
+            };
+            (Some(guard), round.streams, Some(round.finish))
+        }
+        None => {
+            let streams = DataStreams::new(&lanes);
+            (None, Arc::new(tokio::sync::Mutex::new(streams)), None)
+        }
+    };
+    let alone = guard.is_none();
+    let first_index = guard.as_ref().map_or(0, |g| g.first);
     let shared = Arc::new(Shared {
         opts: opts.clone(),
         features,
@@ -202,6 +306,7 @@ pub async fn run_receiver(
         assemblies: Mutex::new(HashMap::new()),
         large: Arc::new(Semaphore::new(LARGE_AT_ONCE)),
         events: events.clone(),
+        guard,
     });
     let _large = CloseOnDrop(shared.large.clone());
     let excludes = Excludes::new(&opts.excludes);
@@ -236,36 +341,58 @@ pub async fn run_receiver(
         })
     };
 
-    // Data streams, from every lane of the session.
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Completion>();
-    let acceptor = {
-        let mut new_lanes = lanes.watch();
+    let receive = {
         let shared = shared.clone();
-        let done_tx = done_tx.clone();
-        tokio::spawn(async move {
-            let mut accepting = tokio::task::JoinSet::new();
-            let mut primary = true;
-            while let Some(conn) = new_lanes.recv().await {
-                let shared = shared.clone();
-                let done_tx = done_tx.clone();
-                accepting.spawn(accept_streams(conn, shared, done_tx, primary));
-                primary = false;
+        async move {
+            let mut streams = streams.lock().await;
+            while let Some(incoming) = streams.rx.recv().await {
+                match incoming {
+                    Incoming::Stream(stream) => {
+                        tokio::spawn(receive(stream, shared.clone(), done_tx.clone()));
+                    }
+                    Incoming::Lost(why) => {
+                        let _ = done_tx.send(Completion::ConnectionLost(why));
+                    }
+                }
             }
-            // Keep accepting until aborted.
-            while accepting.join_next().await.is_some() {}
-        })
+            std::future::pending().await
+        }
     };
-
-    let mut buf = Vec::new();
-    let Some(T_LIST_BEGIN) = read_frame(&mut cr, &mut buf).await? else {
-        bail!("expected file list from sender");
-    };
-    let mut d = Dec::new(&buf);
-    let single_file = d.u8()? != 0;
-    let dest_path = PathBuf::from(if dest.is_empty() { "." } else { dest.as_str() });
-    let dest_map = if single_file {
-        let target_is_dir = has_trailing_separator(&dest) || dest_path.is_dir();
-        if target_is_dir {
+    let main = async {
+        let mut buf = Vec::new();
+        let Some(T_LIST_BEGIN) = read_frame(&mut cr, &mut buf).await? else {
+            bail!("expected file list from sender");
+        };
+        let mut d = Dec::new(&buf);
+        let single_file = d.u8()? != 0;
+        let dest_path = PathBuf::from(if dest.is_empty() { "." } else { dest.as_str() });
+        let dest_map = if single_file {
+            let target_is_dir = has_trailing_separator(&dest) || dest_path.is_dir();
+            if target_is_dir {
+                if !opts.dry_run {
+                    fs::create_dir_all(&dest_path)
+                        .with_ctx(|| format!("cannot create {}", dest_path.display()))?;
+                }
+                Dest {
+                    root: dest_path,
+                    single: None,
+                }
+            } else {
+                if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if !opts.dry_run {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                Dest {
+                    root: dest_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default(),
+                    single: Some(dest_path),
+                }
+            }
+        } else {
             if !opts.dry_run {
                 fs::create_dir_all(&dest_path)
                     .with_ctx(|| format!("cannot create {}", dest_path.display()))?;
@@ -274,156 +401,165 @@ pub async fn run_receiver(
                 root: dest_path,
                 single: None,
             }
-        } else {
-            if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if !opts.dry_run {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            Dest {
-                root: dest_path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_default(),
-                single: Some(dest_path),
-            }
-        }
-    } else {
-        if !opts.dry_run {
-            fs::create_dir_all(&dest_path)
-                .with_ctx(|| format!("cannot create {}", dest_path.display()))?;
-        }
-        Dest {
-            root: dest_path,
-            single: None,
-        }
-    };
-
-    // Planners: hash / sign local basis files in parallel, then send WANTs.
-    let (plan_tx, plan_rx) = mpsc::channel::<PlanItem>(256);
-    let plan_rx = Arc::new(Mutex::new(plan_rx));
-    let planners: Vec<_> = (0..PLANNERS)
-        .map(|_| {
-            let shared = shared.clone();
-            let ctrl_tx = ctrl_tx.clone();
-            let plan_rx = plan_rx.clone();
-            tokio::task::spawn_blocking(move || planner(&plan_rx, &shared, &ctrl_tx))
-        })
-        .collect();
-
-    let mut keep = HashSet::<String>::new();
-    let mut dirs = Vec::<(PathBuf, Meta)>::new();
-    let mut safe_dirs = HashSet::<PathBuf>::new();
-    let mut index = 0u64;
-    let list_incomplete = loop {
-        let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
-            bail!("sender closed the control stream before the end of the list");
         };
-        match ty {
-            T_ENTRIES => {
-                let mut d = Dec::new(&buf);
-                let n = d.var()?;
-                for _ in 0..n {
-                    let entry = Entry::decode(&mut d, features)?;
-                    let i = index;
-                    index += 1;
-                    let target = dest_map.target(&entry.path)?;
-                    if opts.delete {
-                        keep.insert(entry.path.clone());
-                    }
-                    if dest_map.single.is_none() && !opts.dry_run {
-                        ensure_no_symlink_parents(&dest_map.root, &target, &mut safe_dirs)?;
-                    }
-                    match entry.kind {
-                        Kind::Dir => {
-                            Stats::add(&stats.dirs, 1);
-                            if !opts.dry_run {
-                                make_dir(&target, opts.delete)?;
-                                dirs.push((target, entry.meta));
-                            }
+
+        // Planners: hash / sign local basis files in parallel, then send WANTs.
+        let (plan_tx, plan_rx) = mpsc::channel::<PlanItem>(256);
+        let plan_rx = Arc::new(Mutex::new(plan_rx));
+        let planners: Vec<_> = (0..PLANNERS)
+            .map(|_| {
+                let shared = shared.clone();
+                let ctrl_tx = ctrl_tx.clone();
+                let plan_rx = plan_rx.clone();
+                tokio::task::spawn_blocking(move || planner(&plan_rx, &shared, &ctrl_tx))
+            })
+            .collect();
+
+        let mut keep = HashSet::<String>::new();
+        let mut dirs = Vec::<(PathBuf, Meta)>::new();
+        let mut safe_dirs = HashSet::<PathBuf>::new();
+        let mut index = first_index;
+        let list_incomplete = loop {
+            let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
+                bail!("sender closed the control stream before the end of the list");
+            };
+            match ty {
+                T_ENTRIES => {
+                    let mut d = Dec::new(&buf);
+                    let n = d.var()?;
+                    for _ in 0..n {
+                        let entry = Entry::decode(&mut d, features)?;
+                        let i = index;
+                        index += 1;
+                        if let Some(guard) = &shared.guard {
+                            let mut listed = guard.listed.lock().expect("list lock");
+                            listed.push((entry.clone(), false));
                         }
-                        Kind::Symlink => {
-                            if !opts.dry_run {
-                                if let Err(e) = make_symlink(&target, &entry.link) {
-                                    Stats::add(&stats.errors, 1);
-                                    events.warn(format!("{}: {e}", entry.path));
-                                }
+                        let target = match dest_map.target(&entry.path) {
+                            Ok(target) => target,
+                            Err(e) if !alone => {
+                                events.warn(e.to_string());
+                                continue;
                             }
+                            Err(e) => return Err(e),
+                        };
+                        if opts.delete {
+                            keep.insert(entry.path.clone());
                         }
-                        Kind::File => {
-                            Stats::add(&stats.files, 1);
-                            Stats::add(&stats.bytes, entry.size);
-                            if let Some(item) = plan_file(i, &entry, target, &shared)? {
-                                if opts.dry_run {
-                                    events.emit(Event::File(&entry.path));
+                        if dest_map.single.is_none() && !opts.dry_run {
+                            let root = &dest_map.root;
+                            match ensure_no_symlink_parents(root, &target, &mut safe_dirs) {
+                                Err(e) if !alone => {
+                                    events.warn(e.to_string());
                                     continue;
                                 }
-                                Stats::add(&stats.files_planned, 1);
-                                Stats::add(&stats.bytes_planned, entry.size);
-                                plan_tx
-                                    .send(item)
-                                    .await
-                                    .map_err(|_| err!("planner stopped"))?;
+                                result => result?,
+                            }
+                        }
+                        if entry.kind != Kind::Dir && !shared.may_replace(i, &target) {
+                            // It is looked at again.
+                            continue;
+                        }
+                        match entry.kind {
+                            Kind::Dir => {
+                                Stats::add(&stats.dirs, 1);
+                                if !opts.dry_run {
+                                    match make_dir(&target, opts.delete) {
+                                        Err(e) if !alone => {
+                                            events.warn(e.to_string());
+                                            continue;
+                                        }
+                                        result => result?,
+                                    }
+                                    shared.in_place(i);
+                                    dirs.push((target, entry.meta));
+                                }
+                            }
+                            Kind::Symlink => {
+                                if !opts.dry_run {
+                                    if let Err(e) = make_symlink(&target, &entry.link) {
+                                        Stats::add(&stats.errors, 1);
+                                        events.warn(format!("{}: {e}", entry.path));
+                                    } else {
+                                        shared.in_place(i);
+                                    }
+                                }
+                            }
+                            Kind::File => {
+                                Stats::add(&stats.files, 1);
+                                Stats::add(&stats.bytes, entry.size);
+                                if let Some(item) = plan_file(i, &entry, target, &shared)? {
+                                    if opts.dry_run {
+                                        events.emit(Event::File(&entry.path));
+                                        continue;
+                                    }
+                                    Stats::add(&stats.files_planned, 1);
+                                    Stats::add(&stats.bytes_planned, entry.size);
+                                    plan_tx
+                                        .send(item)
+                                        .await
+                                        .map_err(|_| err!("planner stopped"))?;
+                                }
                             }
                         }
                     }
                 }
+                T_WARN => shared.events.warn(Dec::new(&buf).str()?),
+                T_LIST_END => break Dec::new(&buf).u8()? != 0,
+                T_ERROR => bail!("sender error: {}", Dec::new(&buf).str()?),
+                other => bail!("unexpected frame {other} from sender"),
             }
-            T_WARN => shared.events.warn(Dec::new(&buf).str()?),
-            T_LIST_END => break Dec::new(&buf).u8()? != 0,
-            T_ERROR => bail!("sender error: {}", Dec::new(&buf).str()?),
-            other => bail!("unexpected frame {other} from sender"),
+        };
+        stats.list_done.store(true, Relaxed);
+        drop(plan_tx);
+        let mut expected = 0;
+        for planner in planners {
+            expected += planner.await??;
         }
+
+        let mut completed = 0u64;
+        while completed < expected {
+            match done_rx.recv().await {
+                Some(Completion::Done | Completion::Failed) => completed += 1,
+                Some(Completion::Partial) => {}
+                Some(Completion::Retry(i)) => {
+                    completed += 1;
+                    expected += 1;
+                    let mut f = Frame::new(T_WANT);
+                    f.var(i).u8(0);
+                    ctrl_tx
+                        .send(f.finish())
+                        .await
+                        .map_err(|_| err!("control stream closed"))?;
+                }
+                Some(Completion::ConnectionLost(e)) => bail!("connection lost: {e}"),
+                None => bail!("transfer tasks stopped unexpectedly"),
+            }
+        }
+        if !opts.dry_run {
+            // Directory times last: creating files inside touches them.
+            for (dir, meta) in dirs.iter().rev() {
+                let _ = meta.apply(dir, None, opts.preserve_perms);
+            }
+        }
+        if opts.delete && dest_map.single.is_none() {
+            if list_incomplete {
+                // What could not be read at the source is not gone from it.
+                events.warn("the source could not be read completely, nothing was deleted");
+            } else {
+                delete_extraneous(
+                    &dest_map.root,
+                    &keep,
+                    &excludes,
+                    opts.dry_run,
+                    &stats,
+                    &events,
+                );
+            }
+        }
+        Result::<()>::Ok(())
     };
-    stats.list_done.store(true, Relaxed);
-    drop(plan_tx);
-    let mut expected = 0;
-    for planner in planners {
-        expected += planner.await??;
-    }
-
-    let mut completed = 0u64;
-    while completed < expected {
-        match done_rx.recv().await {
-            Some(Completion::Done | Completion::Failed) => completed += 1,
-            Some(Completion::Partial) => {}
-            Some(Completion::Retry(i)) => {
-                completed += 1;
-                expected += 1;
-                let mut f = Frame::new(T_WANT);
-                f.var(i).u8(0);
-                ctrl_tx
-                    .send(f.finish())
-                    .await
-                    .map_err(|_| err!("control stream closed"))?;
-            }
-            Some(Completion::ConnectionLost(e)) => bail!("connection lost: {e}"),
-            None => bail!("transfer tasks stopped unexpectedly"),
-        }
-    }
-    acceptor.abort();
-
-    if !opts.dry_run {
-        // Directory times last: creating files inside touches them.
-        for (dir, meta) in dirs.iter().rev() {
-            let _ = meta.apply(dir, None, opts.preserve_perms);
-        }
-    }
-    if opts.delete && dest_map.single.is_none() {
-        if list_incomplete {
-            // What could not be read at the source is not gone from it.
-            events.warn("the source could not be read completely, nothing was deleted");
-        } else {
-            delete_extraneous(
-                &dest_map.root,
-                &keep,
-                &excludes,
-                opts.dry_run,
-                &stats,
-                &events,
-            );
-        }
-    }
+    first(main, receive).await?;
     let (flush_tx, flushed) = oneshot::channel();
     if notes_tx.send(Note::Flush(flush_tx)).is_ok() {
         let _ = flushed.await;
@@ -432,6 +568,17 @@ pub async fn run_receiver(
 
     let mut done = Frame::new(T_DONE);
     stats.totals().encode(&mut done);
+    let mut listed = Vec::new();
+    if let Some(guard) = &shared.guard {
+        listed = std::mem::take(&mut *guard.listed.lock().expect("list lock"));
+    }
+    if let Some(finish) = finish {
+        (listed, done) = tokio::task::spawn_blocking(move || {
+            finish(&listed, &mut done);
+            (listed, done)
+        })
+        .await?;
+    }
     ctrl_tx
         .send(done.finish())
         .await
@@ -439,6 +586,7 @@ pub async fn run_receiver(
     drop(ctrl_tx);
     writer.await??;
 
+    let mut buf = Vec::new();
     let sender_totals = loop {
         let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
             bail!("sender closed the session without a summary");
@@ -450,46 +598,50 @@ pub async fn run_receiver(
             other => bail!("unexpected frame {other} from sender"),
         }
     };
-    lanes.close_all(b"done");
+    if alone {
+        lanes.close_all(b"done");
+    }
     Ok(ReceiverOutcome {
         sender: sender_totals,
+        listed,
     })
 }
 
 async fn accept_streams(
     conn: quinn::Connection,
-    shared: Arc<Shared>,
-    done_tx: mpsc::UnboundedSender<Completion>,
+    tx: mpsc::UnboundedSender<Incoming>,
     primary: bool,
 ) {
     loop {
         match conn.accept_uni().await {
             Ok(stream) => {
-                let shared = shared.clone();
-                let done_tx = done_tx.clone();
-                tokio::spawn(async move {
-                    let completion = match receive_file(stream, &shared).await {
-                        Ok(c) => c,
-                        Err(e) => {
-                            Stats::add(&shared.stats.errors, 1);
-                            shared.events.warn(e.to_string());
-                            Completion::Failed
-                        }
-                    };
-                    let _ = done_tx.send(completion);
-                });
+                let _ = tx.send(Incoming::Stream(stream));
             }
             Err(e) => {
                 // Losing an extra lane only fails the streams it carried.
                 if primary {
-                    let _ = done_tx.send(Completion::ConnectionLost(crate::relay::describe(
-                        &conn, &e,
-                    )));
+                    let _ = tx.send(Incoming::Lost(crate::relay::describe(&conn, &e)));
                 }
                 return;
             }
         }
     }
+}
+
+async fn receive(
+    stream: quinn::RecvStream,
+    shared: Arc<Shared>,
+    done_tx: mpsc::UnboundedSender<Completion>,
+) {
+    let completion = match receive_file(stream, &shared).await {
+        Ok(c) => c,
+        Err(e) => {
+            Stats::add(&shared.stats.errors, 1);
+            shared.events.warn(e.to_string());
+            Completion::Failed
+        }
+    };
+    let _ = done_tx.send(completion);
 }
 
 /// Decides what to do with one file of the list. Returns `None` when the
@@ -517,6 +669,7 @@ fn plan_file(
                     entry.meta.correct(&target, &local, opts.preserve_perms);
                 }
                 Stats::add(&shared.stats.files_unchanged, 1);
+                shared.in_place(index);
                 return Ok(None);
             }
             check = opts.checksum && local.len() == entry.size;
@@ -592,7 +745,7 @@ fn planner(
             Stats::add(&shared.stats.matched_bytes, bytes);
             if bytes == item.size {
                 // It was interrupted at the very end.
-                install(tmp, &item.target, item.meta, shared)?;
+                install(tmp, &item.target, item.meta, shared, item.index)?;
                 shared.events.emit(Event::File(&item.path));
                 continue;
             }
@@ -796,6 +949,11 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     }
     let mut d = Dec::new(&buf);
     let index = d.var()?;
+    if shared.guard.as_ref().is_some_and(|g| index < g.first) {
+        // A copy of something that has already arrived in an earlier round.
+        let _ = stream.stop(MOVED.into());
+        return Ok(Completion::Partial);
+    }
     let rel = d.str()?.to_string();
     let mode = d.u8()?;
     let size = d.var()?;
@@ -841,7 +999,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     let writer = {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
-            write_file(rx, &mut planned, mode, meta, &shared).map(|c| (c, planned))
+            write_file(rx, &mut planned, mode, meta, &shared, index).map(|c| (c, planned))
         })
     };
     loop {
@@ -1046,7 +1204,7 @@ async fn receive_segment(
             return Completion::Failed;
         }
         let tmp = tmp.and_then(Arc::into_inner).expect("only used by writers");
-        match install(tmp, &a.planned.target, a.meta, &shared) {
+        match install(tmp, &a.planned.target, a.meta, &shared, seg.index) {
             Ok(()) => {
                 shared.events.emit(Event::File(&a.rel));
                 Completion::Done
@@ -1153,6 +1311,7 @@ fn write_file(
     mode: u8,
     meta: Meta,
     shared: &Shared,
+    index: u64,
 ) -> Result<Completion> {
     let stats = &shared.stats;
     if mode == MODE_UNCHANGED {
@@ -1162,6 +1321,7 @@ fn write_file(
                     let _ = meta.apply(&planned.target, None, shared.opts.preserve_perms);
                     Stats::add(&stats.files_unchanged, 1);
                     Stats::add(&stats.matched_bytes, planned.size);
+                    shared.in_place(index);
                     return Ok(Completion::Done);
                 }
                 T_FAIL => bail!("{}", Dec::new(&payload).str()?),
@@ -1179,7 +1339,7 @@ fn write_file(
         }
         bail!("content hash mismatch after transfer");
     }
-    install(tmp, &planned.target, meta, shared)?;
+    install(tmp, &planned.target, meta, shared, index)?;
     Ok(Completion::Done)
 }
 
@@ -1322,18 +1482,22 @@ fn copy_chunks(
 }
 
 /// Puts a finished file in its place.
-fn install(tmp: Temp, target: &Path, meta: Meta, shared: &Shared) -> Result<()> {
+fn install(tmp: Temp, target: &Path, meta: Meta, shared: &Shared, index: u64) -> Result<()> {
     if shared.opts.fsync {
         tmp.file().sync_all()?;
     }
     meta.apply(tmp.path(), Some(tmp.file()), shared.opts.preserve_perms)?;
+    if !shared.may_replace(index, target) {
+        bail!("changed here in the meantime");
+    }
     tmp.install(target)?;
+    shared.in_place(index);
     Stats::add(&shared.stats.files_transferred, 1);
     Ok(())
 }
 
 /// Deletes a file, on Windows also a read-only one.
-fn remove_file(path: &Path) -> std::io::Result<()> {
+pub fn remove_file(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Err(_) if meta::unprotect(path) => fs::remove_file(path),
         result => result,

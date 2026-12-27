@@ -12,6 +12,7 @@
 //! both at once: on a shared link, the UDP flows would leave little to TCP.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -47,6 +48,9 @@ impl Speed {
 
 struct Lane {
     conn: quinn::Connection,
+    /// If a broken connection is down to one handle after another was dropped,
+    /// quinn forgets why it broke and says that it was closed here.
+    _spare: quinn::Connection,
     tunnel: bool,
     streams: Mutex<Streams>,
 }
@@ -70,6 +74,7 @@ pub struct Lanes {
     inner: Mutex<Inner>,
     /// Limits the number of streams at a time. Empty until permits are added.
     pub slots: Arc<Semaphore>,
+    has_slots: AtomicBool,
     /// The kind of lanes (`Inner::tunnels`) that streams have to move to.
     move_to: watch::Sender<Option<bool>>,
 }
@@ -109,10 +114,18 @@ impl Lanes {
         let lanes = Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             slots: Arc::new(Semaphore::new(0)),
+            has_slots: AtomicBool::new(false),
             move_to: watch::Sender::new(None),
         });
         lanes.add(primary);
         lanes
+    }
+
+    /// Allows streams, `count` at a time. Only the first call has an effect.
+    pub fn allow(&self, count: usize) {
+        if !self.has_slots.swap(true, Relaxed) {
+            self.slots.add_permits(count.max(1));
+        }
     }
 
     pub fn add(&self, conn: quinn::Connection) {
@@ -120,6 +133,7 @@ impl Lanes {
         inner.watchers.retain(|w| w.send(conn.clone()).is_ok());
         inner.lanes.push(Arc::new(Lane {
             tunnel: crate::relay::is_pipe(&conn),
+            _spare: conn.clone(),
             conn,
             streams: Mutex::default(),
         }));
@@ -227,6 +241,7 @@ impl Lanes {
         for lane in &inner.lanes {
             let _ = tx.send(lane.conn.clone());
         }
+        inner.watchers.retain(|w| !w.is_closed());
         inner.watchers.push(tx);
         rx
     }

@@ -251,6 +251,7 @@ fn continues_large_files() {
 fn the_server_goes_away() {
     interrupt("ssh", true);
     interrupt("tcp", true);
+    interrupt("direct", true);
 }
 
 #[test]
@@ -258,6 +259,45 @@ fn the_client_goes_away() {
     interrupt("ssh", false);
     interrupt("tcp", false);
     interrupt("direct", false);
+}
+
+/// Watches while the server is killed, and ends with Ctrl-C.
+#[test]
+fn watches_until_interrupted() {
+    let t = TempDir::new("watch");
+    let remote = format!("me@test:{}", t.arg("remote"));
+    let client = t
+        .command(&["watch", "--json", &t.arg("src"), &remote])
+        .env("DSYNC_CACHE_DIR", t.arg("cache"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let there = |path: &str, contents: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while fs::read(t.0.join(path)).ok().as_deref() != Some(contents.as_bytes()) {
+            assert!(Instant::now() < end, "{path}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    fs::write(t.0.join("src/a"), "a").unwrap();
+    there("remote/a", "a");
+    let pids = fs::read_to_string(t.0.join("ssh.sh.pids")).unwrap();
+    let server = pids.lines().next().unwrap();
+    check(&Command::new("kill").args(["-9", server]).output().unwrap());
+    // Meanwhile, both sides change.
+    fs::write(t.0.join("src/a"), "changed").unwrap();
+    fs::write(t.0.join("remote/b"), "b").unwrap();
+    there("remote/a", "changed");
+    there("src/b", "b");
+    let id = client.id().to_string();
+    check(&Command::new("kill").args(["-INT", &id]).output().unwrap());
+    let output = client.wait_with_output().unwrap();
+    check(&output);
+    assert!(
+        stdout(&output).contains("\"to_src\":1"),
+        "{}",
+        stdout(&output)
+    );
 }
 
 #[test]
@@ -284,6 +324,19 @@ fn older_versions() {
         .collect();
     fs::write(t.0.join("src/sub/a.txt"), "hello").unwrap();
     let source = |data: &[u8]| fs::write(t.0.join("src/big.bin"), data).unwrap();
+    // It cannot do everything, and says so.
+    let o = t.dsync(&[
+        "watch",
+        "--remote-dsync",
+        &old,
+        &t.arg("src"),
+        &format!("me@test:{}", t.arg("remote")),
+    ]);
+    let text = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && text.contains("0.3 or later"),
+        "{text}"
+    );
     for (client, server) in [(DSYNC, old.as_str()), (&old, DSYNC)] {
         for transport in ["ssh", "direct", "tcp"] {
             let dir = t.arg("remote");

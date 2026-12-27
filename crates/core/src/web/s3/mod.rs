@@ -16,6 +16,7 @@ mod xml;
 pub use between::between;
 pub use client::{Call, S3};
 pub use download::{download, split_target, verify};
+pub use known::name as cache_name;
 pub use upload::upload;
 
 use crate::error::Result;

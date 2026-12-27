@@ -12,6 +12,7 @@ dsync: fast, verified file synchronization over QUIC
 
 Usage:
   dsync [OPTIONS] SRC DST
+  dsync watch [OPTIONS] A B            keep both the same until Ctrl-C
   dsync serve --root DIR [OPTIONS]     (see dsync serve --help)
 
 Locations:
@@ -62,11 +63,18 @@ S3:
       --s3-source-endpoint, --s3-source-region, --s3-source-profile
                            the same for SRC if both are in S3 and it differs
 
+Both directions:
+      --two-way            copy changes and deletions in both directions, between
+                           two directories or two places in S3; what has changed
+                           on both sides is reported and left alone
+      --prefer newer|src|dst  copy this version then
+
+  dsync watch does this for every change at once. A and B are directories, of
+  which one may be remote, or places in S3.
+      --one-way            only from A to B, deletions with --delete
+
 From S3 to S3:
       --ignore-existing    copy only what is missing in DST
-      --two-way            copy changes and deletions in both directions; what
-                           has changed on both sides is reported and left alone
-      --prefer newer|src|dst  copy this version then
 
 Remote over SSH:
   -e, --ssh CMD            ssh command (default \"ssh\")
@@ -165,6 +173,7 @@ fn run() -> Result<ExitCode> {
     }
 
     let mut cfg = Config::default();
+    let mut one_way = false;
     let mut output = ui::Output::default();
     let mut json = false;
     let mut positional = Vec::new();
@@ -178,6 +187,7 @@ fn run() -> Result<ExitCode> {
             match name {
                 "dry-run" | "checksum" | "delete" | "whole-file" | "fsync" | "two-way"
                 | "ignore-existing" => cfg.set(name, "true")?,
+                "one-way" => one_way = true,
                 "no-perms" => cfg.set("perms", "false")?,
                 "no-compress" => cfg.set("compress-level", "0")?,
                 "compress-level" | "jobs" | "exclude" | "ssh" | "remote-dsync" | "port" | "cc"
@@ -223,11 +233,19 @@ fn run() -> Result<ExitCode> {
             positional.push(arg);
         }
     }
+    let watch = positional.len() == 3 && positional[0] == "watch";
+    if watch {
+        positional.remove(0);
+        cfg.two_way = !one_way;
+    } else if one_way {
+        return Err("--one-way is for dsync watch".into());
+    }
     let [src, dst] = &positional[..] else {
         eprint!("{USAGE}");
         return Ok(ExitCode::from(2));
     };
     output.dry_run = cfg.options.dry_run;
+    output.json = json;
     let quiet = output.quiet;
     cfg.progress = output.progress;
     let ui = ui::Ui::new(output);
@@ -235,9 +253,12 @@ fn run() -> Result<ExitCode> {
         let ui = ui.clone();
         move |event| ui.event(event)
     });
-    let result = dsync::sync(src, dst, &cfg);
+    let result = dsync::internal::run(src, dst, &cfg, watch);
     ui.finish();
-    let report = result?;
+    let Some(report) = result? else {
+        // As if the signal had ended it, but for watching that is the way to end.
+        return Ok(ExitCode::from(if watch { 0 } else { 130 }));
+    };
     if json {
         println!("{}", report.to_json());
     } else if !quiet {
