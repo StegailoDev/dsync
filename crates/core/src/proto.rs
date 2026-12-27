@@ -23,7 +23,9 @@ pub const VERSION: u64 = 2;
 
 /// Windows attributes at the end of each list entry.
 pub const F_ATTRIBUTES: u64 = 1;
-pub const FEATURES: u64 = F_ATTRIBUTES;
+/// `WANT` may say which segments of a file the receiver has.
+pub const F_RESUME: u64 = 2;
+pub const FEATURES: u64 = F_ATTRIBUTES | F_RESUME;
 pub const MAGIC: &[u8; 4] = b"DSYN";
 pub const ALPN: &[u8] = b"dsync/1";
 

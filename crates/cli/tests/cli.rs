@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -138,7 +138,8 @@ fn interrupt(transport: &str, stop_server: bool) {
     let big = fs::File::create(t.0.join("src/big.bin")).unwrap();
     big.set_len(4 << 30).unwrap();
     let mut client = t
-        .command(&["--no-compress", "-j1", "--transport", transport])
+        .command(&["--no-compress", "-j1", "--retries=0"])
+        .args(["--transport", transport])
         .arg(t.arg("src/"))
         .arg(format!("me@test:{}", t.arg("remote")))
         .stderr(Stdio::piped())
@@ -152,8 +153,8 @@ fn interrupt(transport: &str, stop_server: bool) {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    // The directory for `sub` is there first.
-    wait_for("nothing was sent", &mut || files() == 2);
+    // The directory for `sub` is there first, then the file and its log.
+    wait_for("nothing was sent", &mut || files() == 3);
     if stop_server {
         let pids = fs::read_to_string(t.0.join("ssh.sh.pids")).unwrap();
         let server = pids.lines().next().unwrap();
@@ -165,7 +166,84 @@ fn interrupt(transport: &str, stop_server: bool) {
     } else {
         client.kill().unwrap();
         client.wait().unwrap();
-        wait_for("the temporary file is left", &mut || files() == 1);
+        // What is complete can be used by the next attempt.
+        wait_for("the server is left", &mut || !server_runs(&t));
+        assert!([1, 3].contains(&files()));
+    }
+}
+
+fn server_runs(t: &TempDir) -> bool {
+    let pids = fs::read_to_string(t.0.join("ssh.sh.pids")).unwrap();
+    pids.lines().any(|pid| {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+    })
+}
+
+/// Waits until some segments below `dir` are complete.
+fn wait_for_segments(dir: &Path) {
+    let start = Instant::now();
+    let log = dir.join(".big.bin.dsync-log");
+    while fs::metadata(&log).map_or(0, |m| m.len()) < 48 + 3 * 36 {
+        assert!(start.elapsed() < Duration::from_secs(20), "nothing arrives");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn matched(o: &Output) -> u64 {
+    let out = stdout(o);
+    let (_, rest) = out.split_once("\"matched_bytes\":").expect("a report");
+    rest.split_once(',').unwrap().0.parse().unwrap()
+}
+
+/// Interrupted transfers go on where they were, by themselves or started again.
+#[test]
+fn continues_large_files() {
+    let t = TempDir::new("continue");
+    let big: Vec<u8> = (0..100u32 << 18)
+        .flat_map(|i| i.wrapping_mul(0x9e37_79b1).to_le_bytes())
+        .collect();
+    fs::write(t.0.join("src/big.bin"), &big).unwrap();
+    let remote = format!("me@test:{}", t.arg("remote"));
+    let ways = [
+        (t.arg("src/"), remote.clone(), "remote"),
+        (format!("{remote}/"), t.arg("back"), "back"),
+    ];
+    for (from, to, dir) in ways {
+        let dir = t.0.join(dir);
+        let args = [
+            "--json",
+            "--no-compress",
+            "-j2",
+            "--transport",
+            "tcp",
+            &from,
+            &to,
+        ];
+        let start = || t.command(&args).stdout(Stdio::piped()).spawn().unwrap();
+        for kill_client in [true, false] {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_file(t.0.join("ssh.sh.pids"));
+            let mut client = start();
+            wait_for_segments(&dir);
+            let output = if kill_client {
+                client.kill().unwrap();
+                client.wait().unwrap();
+                while server_runs(&t) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                t.dsync(&args)
+            } else {
+                let pids = fs::read_to_string(t.0.join("ssh.sh.pids")).unwrap();
+                let server = pids.lines().next().unwrap();
+                check(&Command::new("kill").arg("-9").arg(server).output().unwrap());
+                client.wait_with_output().unwrap()
+            };
+            check(&output);
+            assert!(matched(&output) >= 3 * (8 << 20), "{}", stdout(&output));
+            assert!(fs::read(dir.join("big.bin")).unwrap() == big);
+            let left = fs::read_dir(&dir).unwrap().flatten();
+            assert_eq!(left.filter(|f| f.path().is_file()).count(), 1);
+        }
     }
 }
 

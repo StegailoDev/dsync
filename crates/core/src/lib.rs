@@ -30,6 +30,7 @@ mod error;
 mod event;
 mod lanes;
 mod meta;
+mod partial;
 mod proto;
 mod receiver;
 mod relay;

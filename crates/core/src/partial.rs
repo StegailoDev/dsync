@@ -10,7 +10,7 @@ use crate::chunk::read_at;
 use crate::error::{Context, Result};
 use crate::{bail, err, meta};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -138,7 +138,11 @@ impl Temp {
         // The crash may have left half a record at the end.
         let whole = data.len() - (data.len() - HEADER) % RECORD;
         let log = temp.log.as_ref().expect("log");
-        let cut = log.file.lock().expect("log lock").set_len(whole as u64);
+        let cut = {
+            let mut file = log.file.lock().expect("log lock");
+            file.set_len(whole as u64)
+                .and_then(|()| file.seek(SeekFrom::End(0)))
+        };
         (count > 0 && cut.is_ok()).then_some((temp, have))
     }
 
@@ -163,7 +167,13 @@ impl Temp {
         record[..4].copy_from_slice(&(segment as u32).to_le_bytes());
         record[4..].copy_from_slice(hash);
         // Without the record, the segment is sent again next time.
-        if log.file.lock().expect("log lock").write_all(&record).is_ok() {
+        if log
+            .file
+            .lock()
+            .expect("log lock")
+            .write_all(&record)
+            .is_ok()
+        {
             log.segments.fetch_add(1, Relaxed);
         }
     }
@@ -258,7 +268,9 @@ pub fn from_bits(bits: &[u8], count: usize) -> Result<Vec<bool>> {
     if bits.len() != count.div_ceil(8) {
         bail!("wrong number of segments");
     }
-    Ok((0..count).map(|i| bits[i / 8] >> (i % 8) & 1 != 0).collect())
+    Ok((0..count)
+        .map(|i| bits[i / 8] >> (i % 8) & 1 != 0)
+        .collect())
 }
 
 /// Opens a log only if no other process has it open.
@@ -299,19 +311,20 @@ fn sibling(target: &Path, suffix: &str) -> PathBuf {
 
 /// Whether a file is one of those above. They are never copied.
 pub fn is_temporary(name: &str) -> bool {
-    name.starts_with('.') && [TMP, PART, LOG].iter().any(|s| ends_with(name, s))
+    [TMP, PART, LOG]
+        .iter()
+        .any(|s| target_name(name, s).is_some())
 }
 
 /// The name of the file that `name` is an unfinished version of.
 pub fn unfinished(name: &str) -> Option<&str> {
-    let suffix = [PART, LOG].into_iter().find(|s| ends_with(name, s))?;
+    [PART, LOG].iter().find_map(|s| target_name(name, s))
+}
+
+fn target_name<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     name.strip_prefix('.')?
         .strip_suffix(suffix)?
         .strip_suffix('.')
-}
-
-fn ends_with(name: &str, suffix: &str) -> bool {
-    name.strip_suffix(suffix).is_some_and(|n| n.ends_with('.'))
 }
 
 #[cfg(test)]

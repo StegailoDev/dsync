@@ -5,6 +5,7 @@ use crate::error::{Context, Error, Result};
 use crate::event::{Event, Events};
 use crate::lanes::{Lanes, first};
 use crate::meta::Meta;
+use crate::partial::{self, SEGMENT};
 use crate::proto::*;
 use crate::scan::{Excludes, SourceTree, join_safe, scan_source};
 use crate::stats::Stats;
@@ -23,9 +24,6 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 /// Raw bytes per data frame.
 pub const BLOCK: usize = 512 * 1024;
-/// Files sent whole are split into segments of this size, each on its own
-/// stream (and possibly its own lane), written in parallel by the receiver.
-pub const SEGMENT: u64 = 8 << 20;
 /// Bytes that one reference stands for at most, roughly.
 const COPY: u64 = 32 << 20;
 const LIST_FRAME_BYTES: usize = 256 * 1024;
@@ -34,6 +32,8 @@ pub const WANT_CHECK: u8 = 1;
 pub const WANT_SIG: u8 = 2;
 /// With `WANT_SIG`: the hashes follow in `SIG` frames.
 pub const WANT_SIG_LATER: u8 = 4;
+/// The receiver has some segments already (`F_RESUME`). Not with `WANT_SIG`.
+pub const WANT_REST: u8 = 8;
 
 /// Hashes of the receiver's chunks as they arrive. Ends with the signature.
 type Hashes = Receiver<Vec<ChunkHash>>;
@@ -42,6 +42,8 @@ pub struct Want {
     pub index: u64,
     pub check: Option<[u8; 32]>,
     pub sig: Option<(u8, Mutex<Hashes>)>,
+    /// A bit for each segment the receiver has.
+    pub have: Option<Vec<u8>>,
 }
 
 fn decode_hashes(raw: &[u8]) -> Vec<ChunkHash> {
@@ -61,6 +63,11 @@ impl Want {
         } else {
             None
         };
+        let have = if flags & WANT_REST != 0 {
+            Some(d.bytes()?.to_vec())
+        } else {
+            None
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let sig = if flags & WANT_SIG != 0 {
             let bits = d.u8()?;
@@ -70,7 +77,13 @@ impl Want {
             None
         };
         let later = (flags & WANT_SIG_LATER != 0).then_some(tx);
-        Ok((Self { index, check, sig }, later))
+        let want = Self {
+            index,
+            check,
+            sig,
+            have,
+        };
+        Ok((want, later))
     }
 }
 
@@ -158,14 +171,26 @@ pub async fn run_sender(
                 } else {
                     1
                 };
-                for seg in 0..segments {
+                // Files sent whole are split into segments, each on its own
+                // stream (and possibly its own lane), written in parallel by
+                // the receiver.
+                let have = match &want.have {
+                    Some(bits) => partial::from_bits(bits, segments as usize)?,
+                    None => vec![false; segments as usize],
+                };
+                let mut first = true;
+                for (seg, have) in (0..segments).zip(have) {
+                    let (offset, len) = match segments {
+                        1 => (0, entry.size),
+                        _ => partial::segment(entry.size, seg),
+                    };
+                    if have {
+                        Stats::add(&stats.matched_bytes, len);
+                        continue;
+                    }
                     let part = Part {
-                        offset: seg * SEGMENT,
-                        len: if segments == 1 {
-                            entry.size
-                        } else {
-                            SEGMENT.min(entry.size - seg * SEGMENT)
-                        },
+                        offset,
+                        len,
                         count: segments,
                         size: entry.size,
                     };
@@ -178,6 +203,7 @@ pub async fn run_sender(
                     let job = Job {
                         want: want.clone(),
                         part,
+                        first: std::mem::take(&mut first),
                         rel: entry.path.clone(),
                         abs: abs.clone(),
                         opts: opts.clone(),
@@ -283,6 +309,8 @@ struct Part {
 struct Job {
     want: Arc<Want>,
     part: Part,
+    /// Whoever sends this part reports the file.
+    first: bool,
     rel: String,
     abs: PathBuf,
     opts: Arc<Options>,
@@ -349,7 +377,7 @@ async fn send_file(
         if matches!(attempt, Attempt::Sent) {
             let changed = result?;
             stream.finish()?;
-            if !counted && changed && job.part.offset == 0 {
+            if !counted && changed && job.first {
                 Stats::add(&job.stats.files_transferred, 1);
                 events.emit(Event::File(&job.rel));
             }
@@ -452,6 +480,7 @@ fn produce(job: &Job, sent: &Sent, tx: &mpsc::Sender<Bytes>) -> Result<bool> {
         abs,
         opts,
         stats,
+        ..
     } = job;
     let part = *part;
     let mut out = Out {

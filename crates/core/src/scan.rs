@@ -2,6 +2,7 @@
 
 use crate::error::{Context, Result};
 use crate::meta::Meta;
+use crate::partial::is_temporary;
 use crate::proto::{Entry, Kind};
 use crate::{bail, err};
 use std::fs::{self, Metadata};
@@ -136,6 +137,9 @@ fn walk(
                 *read_errors += 1;
                 continue;
             };
+            if is_temporary(&name) {
+                continue;
+            }
             let rel = if prefix.is_empty() {
                 name.clone()
             } else {

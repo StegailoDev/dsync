@@ -7,9 +7,10 @@ use crate::error::{Context, Result};
 use crate::event::{Event, Events};
 use crate::lanes::Lanes;
 use crate::meta::{self, Meta};
+use crate::partial::{self, SEGMENT, Temp};
 use crate::proto::*;
 use crate::scan::{Excludes, has_trailing_separator, join_safe};
-use crate::sender::{WANT_CHECK, WANT_SIG, WANT_SIG_LATER, hash_reader};
+use crate::sender::{WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, hash_reader};
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
 use crate::{bail, err};
@@ -19,7 +20,7 @@ use std::fs::{self, File};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex};
@@ -48,6 +49,8 @@ struct Planned {
     size: u64,
     /// What a delta refers to, when one was requested.
     basis: Option<Basis>,
+    /// What an earlier attempt left, and which segments are complete.
+    rest: Option<(Temp, Vec<bool>)>,
 }
 
 /// The old version of a file.
@@ -67,36 +70,6 @@ struct Old {
     complete: AtomicBool,
 }
 
-/// A temporary file, deleted when dropped.
-struct Temp {
-    path: PathBuf,
-    file: Option<File>,
-}
-
-impl Temp {
-    fn new(target: &Path) -> Result<Self> {
-        let path = temp_path(target);
-        let file = File::create(&path).with_ctx(|| format!("cannot create {}", path.display()))?;
-        Ok(Self {
-            path,
-            file: Some(file),
-        })
-    }
-
-    fn file(&self) -> &File {
-        self.file.as_ref().expect("open until dropped")
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        // Windows deletes only closed files. After an installation there is
-        // nothing left under this name.
-        self.file = None;
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 /// Wakes up planners that wait for their turn when a session ends early.
 struct CloseOnDrop(Arc<Semaphore>);
 
@@ -108,6 +81,7 @@ impl Drop for CloseOnDrop {
 
 struct Shared {
     opts: Arc<Options>,
+    features: u64,
     stats: Arc<Stats>,
     plans: Mutex<HashMap<u64, Planned>>,
     /// Files arriving in several segments, by list index.
@@ -122,7 +96,7 @@ struct Assembly {
     planned: Planned,
     rel: String,
     /// `None` once finished, or if it could not be created.
-    tmp: Option<Temp>,
+    tmp: Option<Arc<Temp>>,
     /// Which segments are complete. Locked while one is written to: the same
     /// segment may arrive again on another connection.
     done: Arc<[Mutex<bool>]>,
@@ -136,6 +110,7 @@ struct PlanItem {
     path: String,
     target: PathBuf,
     size: u64,
+    meta: Meta,
     check: bool,
     basis: bool,
 }
@@ -221,6 +196,7 @@ pub async fn run_receiver(
     };
     let shared = Arc::new(Shared {
         opts: opts.clone(),
+        features,
         stats: stats.clone(),
         plans: Mutex::new(HashMap::new()),
         assemblies: Mutex::new(HashMap::new()),
@@ -562,6 +538,7 @@ fn plan_file(
         path: entry.path.clone(),
         target,
         size: entry.size,
+        meta: entry.meta,
         check,
         basis,
     }))
@@ -573,6 +550,7 @@ fn dummy(index: u64, entry: &Entry, target: PathBuf) -> PlanItem {
         path: entry.path.clone(),
         target,
         size: entry.size,
+        meta: entry.meta,
         check: false,
         basis: false,
     }
@@ -599,6 +577,33 @@ fn planner(
             }
             f
         };
+        if let Some((tmp, have)) = rest_of(&item, shared) {
+            let done = (0..).zip(&have).filter(|(_, have)| **have);
+            let bytes = done.map(|(i, _)| partial::segment(item.size, i).1).sum();
+            Stats::add(&shared.stats.matched_bytes, bytes);
+            if bytes == item.size {
+                // It was interrupted at the very end.
+                install(tmp, &item.target, item.meta, shared)?;
+                shared.events.emit(Event::File(&item.path));
+                continue;
+            }
+            let mut f = want(WANT_REST, None);
+            f.bytes(&partial::to_bits(&have));
+            shared.plans.lock().expect("plans lock").insert(
+                item.index,
+                Planned {
+                    target: item.target,
+                    size: item.size,
+                    basis: None,
+                    rest: Some((tmp, have)),
+                },
+            );
+            ctrl_tx
+                .blocking_send(f.finish())
+                .map_err(|_| err!("control stream closed"))?;
+            sent += 1;
+            continue;
+        }
         let mut basis = None;
         if item.check || item.basis {
             match File::open(&item.target) {
@@ -646,6 +651,7 @@ fn planner(
                 target: item.target,
                 size: item.size,
                 basis,
+                rest: None,
             },
         );
         ctrl_tx
@@ -654,6 +660,27 @@ fn planner(
         sent += 1;
     }
     Ok(sent)
+}
+
+/// Tells versions of a source file apart.
+fn identity(size: u64, mtime: i64) -> [u8; 32] {
+    *blake3::hash(format!("dsync {size} {mtime}").as_bytes()).as_bytes()
+}
+
+/// Finds what an earlier attempt left of a large file.
+fn rest_of(item: &PlanItem, shared: &Shared) -> Option<(Temp, Vec<bool>)> {
+    // With `checksum`, size and modification time are not enough to tell that
+    // it still is the same version.
+    let possible =
+        shared.features & F_RESUME != 0 && !shared.opts.checksum && item.size > 2 * SEGMENT;
+    if !possible {
+        return None;
+    }
+    Temp::resume(
+        &item.target,
+        item.size,
+        &identity(item.size, item.meta.mtime),
+    )
 }
 
 /// Asks for a large file, and sends the signature of its old version while that
@@ -693,6 +720,7 @@ fn want_large(
                 copy: copy.filter(|_| copy_to.is_some()),
                 _permit: Some(permit),
             }),
+            rest: None,
         },
     );
     want.u8(bits);
@@ -864,38 +892,48 @@ fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Option<Arc<Mutex<Assem
     if let Some(a) = assemblies.get(&seg.index) {
         return Ok(a.clone());
     }
-    let planned = plans
+    let mut planned = plans
         .remove(&seg.index)
         .ok_or_else(|| err!("sender sent an unrequested file: {}", seg.rel))?;
     let valid = seg.mode == MODE_FULL
         && seg.size == planned.size
-        && seg.count == seg.size.div_ceil(crate::sender::SEGMENT)
+        && seg.count == seg.size.div_ceil(SEGMENT)
         && seg.count <= 1 << 20;
-    let create = || {
+    let mut create = || {
         if !valid {
             bail!("unexpected segments");
         }
-        let tmp = Temp::new(&planned.target)?;
-        tmp.file().set_len(seg.size)?;
-        Ok(tmp)
+        match planned.rest.take() {
+            Some(rest) => Ok(rest),
+            None => {
+                let id = identity(seg.size, seg.meta.mtime);
+                let tmp = Temp::resumable(&planned.target, seg.size, &id)?;
+                Ok((tmp, vec![false; seg.count as usize]))
+            }
+        }
     };
-    let tmp = match create() {
-        Ok(tmp) => Some(tmp),
+    let (tmp, have) = match create() {
+        Ok((tmp, have)) => (Some(Arc::new(tmp)), have),
         Err(e) => {
             Stats::add(&shared.stats.errors, 1);
             shared.events.warn(format!("{}: {e}", seg.rel));
-            None
+            (
+                None,
+                vec![false; if valid { seg.count as usize } else { 0 }],
+            )
         }
+    };
+    let remaining = match valid {
+        true => have.iter().filter(|have| !**have).count() as u64,
+        false => seg.count,
     };
     let a = Arc::new(Mutex::new(Assembly {
         planned,
         rel: seg.rel.clone(),
         failed: tmp.is_none(),
         tmp,
-        done: (0..if valid { seg.count } else { 0 })
-            .map(|_| Mutex::new(false))
-            .collect(),
-        remaining: seg.count,
+        done: have.into_iter().map(Mutex::new).collect(),
+        remaining,
         meta: seg.meta,
     }));
     assemblies.insert(seg.index, Some(a.clone()));
@@ -912,9 +950,9 @@ async fn receive_segment(
         return Ok(Completion::Partial);
     };
     let done = asm.lock().expect("assembly lock").done.clone();
-    let segment = (seg.offset / crate::sender::SEGMENT) as usize;
+    let segment = (seg.offset / SEGMENT) as usize;
     let in_range = seg.len > 0
-        && seg.offset % crate::sender::SEGMENT == 0
+        && seg.offset % SEGMENT == 0
         && seg
             .offset
             .checked_add(seg.len)
@@ -922,18 +960,20 @@ async fn receive_segment(
     let file = {
         let a = asm.lock().expect("assembly lock");
         if a.failed || !in_range {
-            None
+            Err(err!("skipped"))
+        } else if a.meta.mtime != seg.meta.mtime {
+            Err(err!("file changed while being sent"))
         } else {
-            a.tmp.as_ref().and_then(|t| t.file().try_clone().ok())
+            a.tmp.clone().ok_or_else(|| err!("skipped"))
         }
     };
     let result = match file {
-        None => Err(err!("skipped")),
-        Some(_) if *done[segment].lock().expect("segment lock") => {
+        Err(e) => Err(e),
+        Ok(_) if *done[segment].lock().expect("segment lock") => {
             let _ = stream.stop(MOVED.into());
             return Ok(Completion::Partial);
         }
-        Some(file) => {
+        Ok(file) => {
             let (tx, rx) = mpsc::channel::<Msg>(1);
             let writer = {
                 let shared = shared.clone();
@@ -995,7 +1035,7 @@ async fn receive_segment(
         if a.failed {
             return Completion::Failed;
         }
-        let tmp = tmp.expect("assembly file");
+        let tmp = tmp.and_then(Arc::into_inner).expect("only used by writers");
         match install(tmp, &a.planned.target, a.meta, &shared) {
             Ok(()) => {
                 shared.events.emit(Event::File(&a.rel));
@@ -1016,7 +1056,7 @@ async fn receive_segment(
 /// `false` if it arrives, or has arrived, on another connection.
 fn write_segment(
     mut rx: mpsc::Receiver<Msg>,
-    file: &File,
+    tmp: &Temp,
     offset: u64,
     len: u64,
     done: &Mutex<bool>,
@@ -1038,7 +1078,7 @@ fn write_segment(
                 if pos + data.len() as u64 > len {
                     bail!("segment longer than announced");
                 }
-                write_at(file, data, offset + pos)?;
+                write_at(tmp.file(), data, offset + pos)?;
                 hasher.update(data);
                 pos += data.len() as u64;
                 payload_bytes += wire_len as u64;
@@ -1053,6 +1093,7 @@ fn write_segment(
                 if *hasher.finalize().as_bytes() != expected {
                     bail!("content hash mismatch after transfer");
                 }
+                tmp.complete(offset / SEGMENT, &expected);
                 *done = true;
                 return Ok(true);
             }
@@ -1094,16 +1135,6 @@ impl Inflater {
         }
         Ok((&self.out, compressed.len()))
     }
-}
-
-fn temp_path(target: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let n = COUNTER.fetch_add(1, Relaxed);
-    target.with_file_name(format!(".{name}.{}-{n}.dsync-tmp", std::process::id()))
 }
 
 fn write_file(
@@ -1281,24 +1312,14 @@ fn copy_chunks(
 }
 
 /// Puts a finished file in its place.
-fn install(mut tmp: Temp, target: &Path, meta: Meta, shared: &Shared) -> Result<()> {
+fn install(tmp: Temp, target: &Path, meta: Meta, shared: &Shared) -> Result<()> {
     if shared.opts.fsync {
         tmp.file().sync_all()?;
     }
-    meta.apply(&tmp.path, Some(tmp.file()), shared.opts.preserve_perms)?;
-    tmp.file = None;
-    replace(&tmp.path, target)?;
+    meta.apply(tmp.path(), Some(tmp.file()), shared.opts.preserve_perms)?;
+    tmp.install(target)?;
     Stats::add(&shared.stats.files_transferred, 1);
     Ok(())
-}
-
-fn replace(tmp: &Path, target: &Path) -> Result<()> {
-    match fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        // Windows refuses to replace read-only files.
-        Err(_) if meta::unprotect(target) => Ok(fs::rename(tmp, target)?),
-        Err(e) => Err(err!("cannot install {}: {e}", target.display())),
-    }
 }
 
 /// Deletes a file, on Windows also a read-only one.
@@ -1395,17 +1416,19 @@ fn delete_extraneous(root: &Path, keep: &HashSet<String>, excludes: &Excludes, s
         };
         for item in read.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
-            let rel = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
+            let below = |name: &str| match prefix.as_str() {
+                "" => name.to_string(),
+                _ => format!("{prefix}/{name}"),
             };
+            let rel = below(&name);
             let Ok(ft) = item.file_type() else { continue };
             let is_dir = ft.is_dir() && !ft.is_symlink();
             if excludes.matches(&rel, &name, is_dir) {
                 continue;
             }
-            if keep.contains(&rel) {
+            // What is left of an interrupted transfer that will be continued.
+            let unfinished = partial::unfinished(&name).is_some_and(|of| keep.contains(&below(of)));
+            if keep.contains(&rel) || unfinished {
                 if is_dir {
                     stack.push((item.path(), rel));
                 }

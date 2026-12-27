@@ -43,6 +43,8 @@ Transfer:
   -j, --jobs N             files transferred in parallel (default 8)
       --connections N      parallel connections per session (default 4)
       --cc cubic|bbr       congestion controller (default cubic)
+      --retries N          attempts to reconnect without progress after a
+                           connection broke (default 5)
 
 Remote over SSH:
   -e, --ssh CMD            ssh command (default \"ssh\")
@@ -158,7 +160,7 @@ fn run() -> Result<ExitCode> {
                 "no-perms" => cfg.set("perms", "false")?,
                 "no-compress" => cfg.set("compress-level", "0")?,
                 "compress-level" | "jobs" | "exclude" | "ssh" | "remote-dsync" | "port" | "cc"
-                | "connections" | "transport" | "token" | "fingerprint" => {
+                | "connections" | "transport" | "token" | "fingerprint" | "retries" => {
                     cfg.set(name, &args.value(&format!("--{name}"), inline)?)?;
                 }
                 "progress" => output.progress = true,

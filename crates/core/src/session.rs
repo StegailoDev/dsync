@@ -119,6 +119,9 @@ pub struct Config {
     /// Connections per session. Over TCP and through SSH, long transfers may
     /// use twice as many.
     pub connections: usize,
+    /// How often to try again after a connection broke, without getting any
+    /// further. Large files continue where they were interrupted.
+    pub retries: u32,
 }
 
 /// How to reach an SSH remote.
@@ -150,6 +153,7 @@ impl Default for Config {
             progress: false,
             transport: TransportMode::Auto,
             connections: 4,
+            retries: 5,
         }
     }
 }
@@ -183,6 +187,7 @@ impl Config {
                 "remote-dsync" => self.remote_dsync = value.to_string(),
                 "port" => self.ports = Some(parse_ports(value)?),
                 "connections" => self.connections = value.parse::<usize>()?.clamp(1, 16),
+                "retries" => self.retries = value.parse()?,
                 "transport" => {
                     self.transport = match value {
                         "auto" => TransportMode::Auto,
@@ -319,11 +324,59 @@ pub fn sync(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     runtime()?.block_on(sync_async(src, dst, cfg))
 }
 
+/// How far one attempt got.
+#[derive(Default)]
+struct Link {
+    /// The connection broke, so another attempt may help.
+    lost: bool,
+    /// File data arrived, some of which the next attempt can use.
+    progress: bool,
+}
+
 pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let src = Location::parse_inner(src)?;
     let dst = Location::parse_inner(dst)?;
     let started = Instant::now();
-    let (remote, server_role, local_path) = match (&src, &dst) {
+    let mut failures = 0;
+    let mut connected = false;
+    loop {
+        let mut link = Link::default();
+        let result = run_session(&src, &dst, cfg, &mut link).await;
+        if link.progress {
+            failures = 0;
+        }
+        connected |= link.lost;
+        // Once it has worked, not getting a connection again means the same.
+        let again = match &result {
+            Ok(report) => link.lost && report.errors() > 0,
+            Err(_) => connected,
+        };
+        if !again || failures >= cfg.retries {
+            return result.map(|report| Report {
+                elapsed: started.elapsed(),
+                ..report
+            });
+        }
+        let wait = Duration::from_secs(1 << failures.min(5));
+        failures += 1;
+        let why = match result {
+            Ok(_) => "a connection was lost".into(),
+            Err(e) => e.to_string(),
+        };
+        cfg.events
+            .warn(format!("{why}; trying again in {} s", wait.as_secs()));
+        tokio::time::sleep(wait).await;
+    }
+}
+
+async fn run_session(
+    src: &Location,
+    dst: &Location,
+    cfg: &Config,
+    link: &mut Link,
+) -> Result<Report> {
+    let started = Instant::now();
+    let (remote, server_role, local_path) = match (src, dst) {
         (Location::Local(_), Location::Local(_)) => (None, Role::Sender, dst.clone()),
         (r, Location::Local(_)) => (Some(r.clone()), Role::Sender, dst.clone()),
         (Location::Local(_), r) => (Some(r.clone()), Role::Receiver, src.clone()),
@@ -339,7 +392,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let mut routes = Routes::default();
     let (endpoint, conn, token, remote_path) = match remote {
         None => {
-            let Location::Local(src_path) = &src else {
+            let Location::Local(src_path) = src else {
                 unreachable!()
             };
             let identity = Identity::generate()?;
@@ -514,6 +567,12 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     }
     joiner.abort();
     let conns = lanes.connections();
+    // Not if one side ended it.
+    link.lost = conns.iter().any(|c| {
+        use quinn::ConnectionError::*;
+        matches!(c.close_reason(), Some(TimedOut | Reset | TransportError(_)))
+    });
+    link.progress = stats.literal_bytes.load(Ordering::Relaxed) > 0;
     let net = NetStats::of(&conns);
     lanes.close_all(b"done");
     let mut endpoints = std::mem::take(&mut *extra.endpoints.lock().expect("lanes lock"));
