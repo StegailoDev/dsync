@@ -142,8 +142,30 @@ pub struct Config {
     pub s3_region: Option<String>,
     /// Section of the AWS configuration files.
     pub s3_profile: Option<String>,
+    /// The same for the source, if both places are in S3 and it needs others.
+    pub s3_source_endpoint: Option<String>,
+    pub s3_source_region: Option<String>,
+    pub s3_source_profile: Option<String>,
+    /// Copy what is new or was deleted on either side to the other one. Only
+    /// between two places in S3.
+    pub two_way: bool,
+    /// What to do if a file has changed on both sides. By default, that is an
+    /// error, and neither is overwritten.
+    pub prefer: Option<Prefer>,
+    /// Leave files alone that exist in the destination, even if they differ.
+    /// Only between two places in S3.
+    pub ignore_existing: bool,
     /// What a downloaded file must have.
     pub(crate) digest: Option<crate::web::Digest>,
+}
+
+/// Which version of a file wins, with [`Config::two_way`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefer {
+    /// The one that was stored last.
+    Newer,
+    Src,
+    Dst,
 }
 
 /// How to reach an SSH remote.
@@ -180,6 +202,12 @@ impl Default for Config {
             s3_endpoint: None,
             s3_region: None,
             s3_profile: None,
+            s3_source_endpoint: None,
+            s3_source_region: None,
+            s3_source_profile: None,
+            two_way: false,
+            prefer: None,
+            ignore_existing: false,
             headers: Vec::new(),
             digest: None,
         }
@@ -224,6 +252,19 @@ impl Config {
                 "s3-endpoint" => self.s3_endpoint = Some(value.into()),
                 "s3-region" => self.s3_region = Some(value.into()),
                 "s3-profile" => self.s3_profile = Some(value.into()),
+                "s3-source-endpoint" => self.s3_source_endpoint = Some(value.into()),
+                "s3-source-region" => self.s3_source_region = Some(value.into()),
+                "s3-source-profile" => self.s3_source_profile = Some(value.into()),
+                "two-way" => self.two_way = flag()?,
+                "ignore-existing" => self.ignore_existing = flag()?,
+                "prefer" => {
+                    self.prefer = Some(match value {
+                        "newer" => Prefer::Newer,
+                        "src" => Prefer::Src,
+                        "dst" => Prefer::Dst,
+                        _ => bail!("expected newer, src or dst, got {value:?}"),
+                    })
+                }
                 "retries" => self.retries = value.parse()?,
                 "transport" => {
                     self.transport = match value {
@@ -377,11 +418,17 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
         (Location::Web(url), Location::Local(path)) => {
             return crate::web::download(url, path, cfg).await;
         }
+        (Location::S3(_), Location::S3(_)) => {
+            return crate::web::s3_sync(&src, &dst, cfg).await;
+        }
+        _ if cfg.two_way || cfg.ignore_existing => {
+            bail!("--two-way and --ignore-existing only work between two places in S3")
+        }
         (Location::S3(_), Location::Local(_)) | (Location::Local(_), Location::S3(_)) => {
             return crate::web::s3_sync(&src, &dst, cfg).await;
         }
         (Location::S3(_), _) | (_, Location::S3(_)) => {
-            bail!("files can only be copied between S3 and a local path")
+            bail!("files in S3 can only be copied to and from a local path or S3")
         }
         (Location::Web(_), _) | (_, Location::Web(_)) => {
             bail!("files can only be downloaded from a web server, to a local path")

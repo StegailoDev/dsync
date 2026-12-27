@@ -53,12 +53,16 @@ pub fn hash_file(file: &File, size: u64, part: u64) -> Result<Hashes> {
             .try_for_each(|t| t.join().expect("hashing does not panic"))
     })?;
     let parts = parts.into_inner().expect("hashes");
-    let (left, right) = parts.split_at(left_len(parts.len()));
-    let whole = merge_subtrees_root(&merge(left), &merge(right), Mode::Hash);
     Ok(Hashes {
-        whole: *whole.as_bytes(),
+        whole: whole_of(&parts),
         parts,
     })
+}
+
+/// The hash of a file from those of its parts, at least two.
+pub fn whole_of(parts: &[[u8; 32]]) -> [u8; 32] {
+    let (left, right) = parts.split_at(left_len(parts.len()));
+    *merge_subtrees_root(&merge(left), &merge(right), Mode::Hash).as_bytes()
 }
 
 /// The hash of one of several parts that is read from a file.

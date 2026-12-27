@@ -59,6 +59,14 @@ S3:
       --s3-endpoint URL    storage other than AWS
       --s3-region REGION   region of the bucket
       --s3-profile NAME    section of the AWS configuration files
+      --s3-source-endpoint, --s3-source-region, --s3-source-profile
+                           the same for SRC if both are in S3 and it differs
+
+From S3 to S3:
+      --ignore-existing    copy only what is missing in DST
+      --two-way            copy changes and deletions in both directions; what
+                           has changed on both sides is reported and left alone
+      --prefer newer|src|dst  copy this version then
 
 Remote over SSH:
   -e, --ssh CMD            ssh command (default \"ssh\")
@@ -168,14 +176,14 @@ fn run() -> Result<ExitCode> {
         if let Some(long) = arg.strip_prefix("--") {
             let (name, inline) = split_inline(long);
             match name {
-                "dry-run" | "checksum" | "delete" | "whole-file" | "fsync" => {
-                    cfg.set(name, "true")?
-                }
+                "dry-run" | "checksum" | "delete" | "whole-file" | "fsync" | "two-way"
+                | "ignore-existing" => cfg.set(name, "true")?,
                 "no-perms" => cfg.set("perms", "false")?,
                 "no-compress" => cfg.set("compress-level", "0")?,
                 "compress-level" | "jobs" | "exclude" | "ssh" | "remote-dsync" | "port" | "cc"
                 | "connections" | "transport" | "token" | "fingerprint" | "retries" | "header"
-                | "digest" | "s3-endpoint" | "s3-region" | "s3-profile" => {
+                | "digest" | "s3-endpoint" | "s3-region" | "s3-profile" | "s3-source-endpoint"
+                | "s3-source-region" | "s3-source-profile" | "prefer" => {
                     cfg.set(name, &args.value(&format!("--{name}"), inline)?)?;
                 }
                 "progress" => output.progress = true,

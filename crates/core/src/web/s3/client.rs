@@ -5,6 +5,7 @@ use super::auth::{Credentials, Settings, Signed, encode, sha256, sign};
 use super::{Known, Object, Place, missing, no_bucket, xml};
 use crate::err;
 use crate::error::{Error, Result};
+use crate::partial::segment;
 use crate::session::Config;
 use bytes::Bytes;
 use http_body_util::Full;
@@ -93,6 +94,13 @@ impl Answer {
         self.headers.get(name)?.to_str().ok()
     }
 
+    /// Of what the storage has copied itself.
+    pub fn etag_of_copy(&self) -> Result<String> {
+        xml::text(&self.body, "ETag")
+            .map(|e| plain_etag(&e))
+            .ok_or_else(|| err!("the answer has no ETag"))
+    }
+
     pub fn etag(&self) -> Result<String> {
         self.header("etag")
             .map(plain_etag)
@@ -124,6 +132,16 @@ impl S3 {
             early: Mutex::default(),
             retries: cfg.retries,
         })
+    }
+
+    /// Whether the other bucket is in the same storage.
+    pub fn same_storage(&self, other: &Self) -> bool {
+        let place = |s3: &Self| {
+            s3.endpoint
+                .as_ref()
+                .map(|e| (e.authority(), e.path.clone()))
+        };
+        place(self) == place(other)
     }
 
     /// Tells storages and buckets apart in the local cache.
@@ -285,6 +303,22 @@ impl S3 {
 
     /// Sends a request and reads the whole answer. Tries again if that may help.
     pub async fn call(&self, call: Call<'_>) -> Result<Answer, Failure> {
+        let (headers, body) = self.exchange(&call, None).await?;
+        let body = String::from_utf8(body).map_err(Error::from)?;
+        Ok(Answer { headers, body })
+    }
+
+    /// Loads `len` bytes. Tries again if that may help.
+    pub async fn load(&self, call: Call<'_>, len: u64) -> Result<Bytes, Failure> {
+        let (_, body) = self.exchange(&call, Some(len)).await?;
+        Ok(body.into())
+    }
+
+    async fn exchange(
+        &self,
+        call: &Call<'_>,
+        data: Option<u64>,
+    ) -> Result<(HeaderMap, Vec<u8>), Failure> {
         let mut failures = 0;
         loop {
             let idle = self.idle.lock().expect("idle").pop();
@@ -294,7 +328,7 @@ impl S3 {
                 Some(conn) => conn,
                 None => self.connect().await?,
             };
-            let e = match self.attempt(&mut conn, &call).await {
+            let e = match self.attempt(&mut conn, call, data).await {
                 Ok(Ok(answer)) => {
                     self.idle.lock().expect("idle").push(conn);
                     return Ok(answer);
@@ -317,16 +351,24 @@ impl S3 {
         &self,
         conn: &mut Conn,
         call: &Call<'_>,
-    ) -> Result<Result<Answer, (Failure, bool)>> {
+        data: Option<u64>,
+    ) -> Result<Result<(HeaderMap, Vec<u8>), (Failure, bool)>> {
         let response = self.send(conn, call).await?;
         if !response.status().is_success() {
             return Ok(Err(self.failure(response).await));
         }
         let headers = response.headers().clone();
+        if let Some(len) = data {
+            let body = http::read_all(response.into_body(), len as usize).await?;
+            if body.len() as u64 != len {
+                return Err(err!("the answer is too short"));
+            }
+            return Ok(Ok((headers, body)));
+        }
         let body = http::read_all(response.into_body(), ANSWER).await?;
-        let body = String::from_utf8(body)?;
         // Long operations answer before they know how they end.
-        let root = body.split_once("?>").map_or(&body[..], |(_, rest)| rest);
+        let text = std::str::from_utf8(&body)?;
+        let root = text.split_once("?>").map_or(text, |(_, rest)| rest);
         if root.trim_start().starts_with("<Error>") {
             let code = xml::text(root, "Code").unwrap_or_default();
             let message = xml::text(root, "Message").unwrap_or_default();
@@ -342,11 +384,16 @@ impl S3 {
                 again,
             )));
         }
-        Ok(Ok(Answer { headers, body }))
+        Ok(Ok((headers, body)))
     }
 
     /// `None` if there is no such object.
     pub async fn head(&self, key: &str) -> Result<Option<(Object, Known)>> {
+        let found = self.head_with_headers(key).await?;
+        Ok(found.map(|(object, headers)| (object, Known::from_headers(&headers))))
+    }
+
+    pub async fn head_with_headers(&self, key: &str) -> Result<Option<(Object, HeaderMap)>> {
         let answer = match self.call(Call::new("HEAD", key)).await {
             Ok(answer) => answer,
             Err(e) if missing(&e) => return Ok(None),
@@ -360,7 +407,7 @@ impl S3 {
             etag: answer.etag()?,
             modified: modified.unwrap_or(0),
         };
-        Ok(Some((object, Known::from_headers(&answer.headers))))
+        Ok(Some((object, answer.headers)))
     }
 
     /// One page of a listing, and where the next one starts.
@@ -396,6 +443,89 @@ impl S3 {
         let more = xml::text(&xml, "IsTruncated").as_deref() == Some("true");
         let next = xml::text(&xml, "NextContinuationToken").filter(|_| more);
         Ok((objects.collect(), next))
+    }
+
+    /// Starts an upload in parts and returns its ID.
+    pub async fn start_upload(&self, key: &str, headers: Vec<(String, String)>) -> Result<String> {
+        let mut call = Call::new("POST", key);
+        call.query = &[("uploads", "")];
+        call.headers = headers;
+        let answer = self.call(call).await?;
+        xml::text(&answer.body, "UploadId").ok_or_else(|| err!("the answer has no upload ID"))
+    }
+
+    /// The parts that there are of an upload, `None` if the storage knows nothing
+    /// of it.
+    pub async fn uploaded(
+        &self,
+        key: &str,
+        upload: &str,
+        size: u64,
+        part: u64,
+    ) -> Result<Option<Vec<(usize, String)>>> {
+        let mut out = Vec::new();
+        let mut marker = "0".to_string();
+        loop {
+            let mut call = Call::new("GET", key);
+            let query = [("uploadId", upload), ("part-number-marker", &marker[..])];
+            call.query = &query;
+            let xml = match self.call(call).await {
+                Ok(answer) => answer.body,
+                Err(e) if missing(&e) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            for p in xml::all(&xml, "Part") {
+                let number = |name: &str| xml::text(p, name)?.parse::<u64>().ok();
+                let index = number("PartNumber").unwrap_or(0).wrapping_sub(1);
+                if index >= size.div_ceil(part) {
+                    return Ok(None);
+                }
+                if number("Size") == Some(segment(size, part, index).1) {
+                    let etag = xml::text(p, "ETag").unwrap_or_default();
+                    out.push((index as usize, plain_etag(&etag)));
+                }
+            }
+            let more = xml::text(&xml, "IsTruncated").as_deref() == Some("true");
+            match xml::text(&xml, "NextPartNumberMarker").filter(|next| more && *next != marker) {
+                Some(next) => marker = next,
+                None => return Ok(Some(out)),
+            }
+        }
+    }
+
+    /// Gives up on an upload. The storage would keep, and charge for, its parts.
+    pub async fn abort(&self, key: &str, upload: &str) {
+        let mut call = Call::new("DELETE", key);
+        let query = [("uploadId", upload)];
+        call.query = &query;
+        let _ = self.call(call).await;
+    }
+
+    /// Makes an object of the parts. Returns its `ETag`, if the storage tells.
+    pub async fn complete_upload(
+        &self,
+        key: &str,
+        upload: &str,
+        etags: &[String],
+    ) -> Result<Option<String>> {
+        let parts: String = (1..)
+            .zip(etags)
+            .map(|(number, etag)| {
+                let etag = xml::escape(etag);
+                format!(
+                    "<Part><PartNumber>{number}</PartNumber><ETag>&quot;{etag}&quot;</ETag></Part>"
+                )
+            })
+            .collect();
+        let ns = "http://s3.amazonaws.com/doc/2006-03-01/";
+        let query = [("uploadId", upload)];
+        let mut call = Call::new("POST", key);
+        call.query = &query;
+        call.body =
+            format!("<CompleteMultipartUpload xmlns=\"{ns}\">{parts}</CompleteMultipartUpload>")
+                .into();
+        let answer = self.call(call).await?;
+        Ok(xml::text(&answer.body, "ETag").map(|e| plain_etag(&e)))
     }
 
     /// Deletes up to [`DELETE_BATCH`] objects. Returns those that remain.

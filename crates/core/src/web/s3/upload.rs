@@ -1,11 +1,9 @@
 //! From a local directory to S3.
 
 use super::super::hash::{Hashes, hash_file, hash_of_part};
-use super::client::{Call, DELETE_BATCH, S3, plain_etag};
+use super::client::{Call, DELETE_BATCH, S3};
 use super::known::{Cache, Started};
-use super::{
-    Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, missing, part_size, xml,
-};
+use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, is_unwanted, part_size};
 use crate::chunk::read_at;
 use crate::err;
 use crate::error::{Error, Result};
@@ -407,7 +405,7 @@ impl Sender {
         let mut upload = None;
         if let Some((id, hash)) = started.upload.clone() {
             if hash == hashes.whole {
-                if let Some(parts) = self.parts(&key, &id, entry.size, part).await? {
+                if let Some(parts) = self.s3.uploaded(&key, &id, entry.size, part).await? {
                     for (index, etag) in parts {
                         etags[index] = Some(etag);
                     }
@@ -415,10 +413,7 @@ impl Sender {
                 }
             } else {
                 // The storage would keep, and charge for, its parts forever.
-                let mut call = Call::new("DELETE", &key);
-                let query = [("uploadId", id.as_str())];
-                call.query = &query;
-                let _ = self.s3.call(call).await;
+                self.s3.abort(&key, &id).await;
             }
         }
         let upload = match upload {
@@ -430,13 +425,9 @@ impl Sender {
                     hash,
                     ..Known::default()
                 };
-                let mut call = Call::new("POST", &key);
-                call.query = &[("uploads", "")];
-                call.headers = self.known(&entry, known).to_headers();
-                call.headers.push(content_type(&key));
-                let answer = self.s3.call(call).await?;
-                let id = xml::text(&answer.body, "UploadId");
-                let id = id.ok_or_else(|| err!("the answer has no upload ID"))?;
+                let mut headers = self.known(&entry, known).to_headers();
+                headers.push(content_type(&key));
+                let id = self.s3.start_upload(&key, headers).await?;
                 if let Err(e) = started.save(&id, hashes.whole) {
                     self.cfg.events.info(format!("cannot write the cache: {e}"));
                 }
@@ -469,45 +460,6 @@ impl Sender {
         let parts = missing.into_iter().map(|i| (large.clone(), i as u64));
         q.parts.extend(parts);
         Ok(())
-    }
-
-    /// The parts that the storage has of an upload, `None` if it knows nothing
-    /// of the upload.
-    async fn parts(
-        &self,
-        key: &str,
-        upload: &str,
-        size: u64,
-        part: u64,
-    ) -> Result<Option<Vec<(usize, String)>>> {
-        let mut out = Vec::new();
-        let mut marker = "0".to_string();
-        loop {
-            let mut call = Call::new("GET", key);
-            let query = [("uploadId", upload), ("part-number-marker", &marker[..])];
-            call.query = &query;
-            let xml = match self.s3.call(call).await {
-                Ok(answer) => answer.body,
-                Err(e) if missing(&e) => return Ok(None),
-                Err(e) => return Err(e.into()),
-            };
-            for p in xml::all(&xml, "Part") {
-                let number = |name: &str| xml::text(p, name)?.parse::<u64>().ok();
-                let index = number("PartNumber").unwrap_or(0).wrapping_sub(1);
-                if index >= size.div_ceil(part) {
-                    return Ok(None);
-                }
-                if number("Size") == Some(segment(size, part, index).1) {
-                    let etag = xml::text(p, "ETag").unwrap_or_default();
-                    out.push((index as usize, plain_etag(&etag)));
-                }
-            }
-            let more = xml::text(&xml, "IsTruncated").as_deref() == Some("true");
-            match xml::text(&xml, "NextPartNumberMarker").filter(|next| more && *next != marker) {
-                Some(next) => marker = next,
-                None => return Ok(Some(out)),
-            }
-        }
     }
 
     async fn part(&self, large: &Arc<Large>, index: u64) -> Result<()> {
@@ -571,34 +523,19 @@ impl Sender {
             "x-amz-copy-source-if-match",
             format!("\"{}\"", large.old_etag),
         );
-        let body = self.s3.call(call).await?.body;
-        let etag = xml::text(&body, "ETag");
-        etag.map(|e| plain_etag(&e))
-            .ok_or_else(|| err!("the answer has no ETag"))
+        self.s3.call(call).await?.etag_of_copy()
     }
 
     async fn complete(&self, large: &Large) -> Result<()> {
-        let parts: String = {
+        let etags: Vec<_> = {
             let etags = large.etags.lock().expect("etags");
-            let etags = etags.iter().flatten().enumerate();
-            etags
-                .map(|(i, etag)| {
-                    let number = i + 1;
-                    let etag = xml::escape(etag);
-                    format!("<Part><PartNumber>{number}</PartNumber><ETag>&quot;{etag}&quot;</ETag></Part>")
-                })
-                .collect()
+            etags.iter().flatten().cloned().collect()
         };
-        let ns = "http://s3.amazonaws.com/doc/2006-03-01/";
-        let query = [("uploadId", large.upload.as_str())];
-        let mut call = Call::new("POST", &large.key);
-        call.query = &query;
-        call.body =
-            format!("<CompleteMultipartUpload xmlns=\"{ns}\">{parts}</CompleteMultipartUpload>")
-                .into();
-        let answer = self.s3.call(call).await?;
+        let etag = self
+            .s3
+            .complete_upload(&large.key, &large.upload, &etags)
+            .await?;
         large.started.lock().expect("started").forget();
-        let etag = xml::text(&answer.body, "ETag").map(|e| plain_etag(&e));
         if let Some(etag) = etag {
             let known = Known {
                 meta: None,
@@ -623,13 +560,8 @@ impl Sender {
         let rel = |key: &str| key.strip_prefix(prefix).unwrap_or(key).to_string();
         let unwanted = |key: &str| {
             let rel = rel(key);
-            let path = rel.trim_end_matches('/');
-            let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-            let mut dirs = path.match_indices('/').map(|(at, _)| &path[..at]);
             // The directory that everything is copied to.
-            path.is_empty()
-                || dirs.any(|d| excludes.matches(d, &name(d), true))
-                || excludes.matches(path, &name(path), rel.ends_with('/'))
+            rel.trim_end_matches('/').is_empty() || is_unwanted(excludes, &rel)
         };
         let mut extra: Vec<_> = self
             .remote

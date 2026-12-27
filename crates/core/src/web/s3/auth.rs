@@ -75,14 +75,20 @@ impl Settings {
             Some(_) => from_files().or_else(from_vars),
             None => from_vars().or_else(from_files),
         };
+        let setting = |vars: [&str; 2], name: &str| {
+            let from_vars = || vars.iter().find_map(|name| var(name));
+            let from_files = || values.get(name).cloned();
+            match profile {
+                Some(_) => from_files().or_else(from_vars),
+                None => from_vars().or_else(from_files),
+            }
+        };
+        let region = setting(["AWS_REGION", "AWS_DEFAULT_REGION"], "region");
+        let endpoint = setting(["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"], "endpoint_url");
         Ok(Self {
             credentials,
-            region: var("AWS_REGION")
-                .or_else(|| var("AWS_DEFAULT_REGION"))
-                .or_else(|| values.get("region").cloned()),
-            endpoint: var("AWS_ENDPOINT_URL_S3")
-                .or_else(|| var("AWS_ENDPOINT_URL"))
-                .or_else(|| values.get("endpoint_url").cloned()),
+            region,
+            endpoint,
         })
     }
 }

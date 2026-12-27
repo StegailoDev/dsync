@@ -602,3 +602,143 @@ fn copies_to_and_from_s3() {
     fs::create_dir_all(t.arg("src")).unwrap();
     assert!(run(&src, &remote).files_deleted >= 2);
 }
+
+/// Like `copies_to_and_from_s3`. If `DSYNC_TEST_S3_SOURCE` is the name of a
+/// profile, the first place is in the bucket `DSYNC_TEST_S3_SOURCE_PLACE` there.
+#[test]
+#[ignore = "needs a storage in DSYNC_TEST_S3"]
+fn syncs_between_places_in_s3() {
+    let t = TempDir::new("s3-pair");
+    let var = |name: &str| std::env::var(name).ok();
+    let profile = var("DSYNC_TEST_S3_SOURCE");
+    let b = var("DSYNC_TEST_S3").unwrap();
+    let a = match &profile {
+        Some(_) => var("DSYNC_TEST_S3_SOURCE_PLACE").unwrap(),
+        None => b.clone(),
+    };
+    let test = format!("dsync-pair-{}", std::process::id());
+    let places = [format!("{a}/{test}/a/"), format!("{b}/{test}/b/")];
+    let local = [t.arg("a/"), t.arg("b/")];
+    let set = |side: usize, path: &str, content: &[u8]| {
+        let path = format!("{}{path}", local[side]);
+        fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    let remove = |side: usize, path: &str| fs::remove_file(t.arg(["a/", "b/"][side]) + path);
+    let direct = |side: usize| {
+        let (mut cfg, _) = config();
+        cfg.set("delete", "true").unwrap();
+        if let (0, Some(profile)) = (side, &profile) {
+            cfg.set("s3-profile", profile).unwrap();
+        }
+        cfg
+    };
+    // Changes are made in the local copies first.
+    let publish = |side: usize| {
+        let r = dsync::sync(&local[side], &places[side], &direct(side)).unwrap();
+        assert_eq!(r.errors(), 0);
+    };
+    let fetch = |side: usize| {
+        let r = dsync::sync(&places[side], &local[side], &direct(side)).unwrap();
+        assert_eq!(r.errors(), 0);
+    };
+    let run = |options: &[(&str, &str)]| {
+        let (mut cfg, _) = config();
+        for (name, value) in options {
+            cfg.set(name, value).unwrap();
+        }
+        if let Some(profile) = &profile {
+            cfg.set("s3-source-profile", profile).unwrap();
+        }
+        dsync::sync(&places[0], &places[1], &cfg)
+    };
+    let counts = |options: &[(&str, &str)]| {
+        let r = run(options).unwrap().receiver;
+        (r.files_transferred, r.files_deleted, r.errors)
+    };
+    let read = |side: usize, path: &str| fs::read(format!("{}{path}", local[side])).ok();
+    let two_way = [("two-way", "true")];
+
+    let big = noise(40 << 20);
+    set(0, "big.bin", &big);
+    set(0, "sub/a b+&%41;я.txt", b"odd");
+    set(0, "zero", b"");
+    set(0, "one", b"1");
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let file = fs::File::options().write(true).open(t.arg("a/one"));
+    file.unwrap().set_modified(old).unwrap();
+    publish(0);
+
+    // In one direction.
+    assert_eq!(counts(&[("dry-run", "true")]), (0, 0, 0));
+    assert_eq!(counts(&[]), (4, 0, 0));
+    assert_eq!(counts(&[]), (0, 0, 0));
+    fs::create_dir_all(&local[1]).unwrap();
+    fetch(1);
+    assert!(read(1, "big.bin").unwrap() == big);
+    assert_eq!(read(1, "sub/a b+&%41;я.txt").unwrap(), b"odd");
+    let copy = fs::metadata(t.arg("b/one")).unwrap();
+    assert_eq!(copy.modified().unwrap(), old);
+
+    set(0, "one", b"changed");
+    remove(0, "zero").unwrap();
+    set(0, "new", b"new");
+    publish(0);
+    assert_eq!(counts(&[("ignore-existing", "true")]), (1, 0, 0));
+    assert_eq!(counts(&[("delete", "true")]), (1, 1, 0));
+    fetch(1);
+    assert_eq!(read(1, "one").unwrap(), b"changed");
+    assert_eq!(read(1, "zero"), None);
+
+    // In both: a change, a deletion and something new on each side.
+    assert_eq!(counts(&two_way), (0, 0, 0));
+    set(0, "one", b"from a");
+    set(0, "from a", b"a");
+    remove(0, "new").unwrap();
+    publish(0);
+    set(1, "big.bin", b"no longer big");
+    set(1, "from b", b"b");
+    // An empty directory would become an object.
+    fs::remove_dir_all(t.arg("b/sub")).unwrap();
+    publish(1);
+    assert_eq!(counts(&two_way), (4, 2, 0));
+    assert_eq!(counts(&two_way), (0, 0, 0));
+    for side in 0..2 {
+        fetch(side);
+        assert_eq!(read(side, "one").unwrap(), b"from a");
+        assert_eq!(read(side, "big.bin").unwrap(), b"no longer big");
+        assert_eq!(read(side, "from a").unwrap(), b"a");
+        assert_eq!(read(side, "from b").unwrap(), b"b");
+        assert_eq!(read(side, "new"), None);
+        assert_eq!(read(side, "sub/a b+&%41;я.txt"), None);
+    }
+
+    // Changed on both sides. A change counts more than a deletion.
+    set(0, "one", b"left");
+    remove(0, "from b").unwrap();
+    publish(0);
+    set(1, "one", b"right");
+    set(1, "from b", b"b, changed");
+    publish(1);
+    assert_eq!(counts(&two_way), (1, 0, 1));
+    assert_eq!(counts(&two_way), (0, 0, 1));
+    fetch(0);
+    fetch(1);
+    assert_eq!(read(0, "from b").unwrap(), b"b, changed");
+    assert_eq!(read(0, "one").unwrap(), b"left");
+    assert_eq!(read(1, "one").unwrap(), b"right");
+    let prefer = [("two-way", "true"), ("prefer", "dst")];
+    assert_eq!(counts(&prefer), (1, 0, 0));
+    fetch(0);
+    assert_eq!(read(0, "one").unwrap(), b"right");
+    assert_eq!(counts(&two_way), (0, 0, 0));
+
+    // Someone empties one side.
+    for name in ["one", "from a", "from b", "big.bin"] {
+        remove(0, name).unwrap();
+    }
+    publish(0);
+    assert!(run(&two_way).unwrap_err().to_string().contains("empty"));
+    let everything = [("two-way", "true"), ("delete", "true")];
+    assert_eq!(counts(&everything), (0, 4, 0));
+}

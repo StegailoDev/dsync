@@ -24,7 +24,7 @@ pub struct Cache {
 }
 
 /// Name for a file that belongs to something.
-fn name(what: &str) -> String {
+pub fn name(what: &str) -> String {
     hex(&blake3::hash(what.as_bytes()).as_bytes()[..16])
 }
 

@@ -23,11 +23,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Copies between S3 and a local path.
+/// Copies between S3 and a local path, or from S3 to S3.
 pub async fn s3_sync(src: &Location, dst: &Location, cfg: &Config) -> Result<Report> {
     let work = async |stats: Arc<Stats>| match (src, dst) {
         (Location::S3(place), Location::Local(dst)) => s3::download(place, dst, cfg, &stats).await,
         (Location::Local(src), Location::S3(place)) => s3::upload(src, place, cfg, &stats).await,
+        (Location::S3(src), Location::S3(dst)) => s3::between(src, dst, cfg, &stats).await,
         _ => bail!("files can only be copied between S3 and a local path"),
     };
     let report = with_report(cfg, work).await?;

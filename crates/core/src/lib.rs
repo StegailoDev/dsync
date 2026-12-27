@@ -46,7 +46,7 @@ pub(crate) use error::{bail, err};
 
 pub use event::{Event, Events, Progress};
 pub use proto::{Options, Totals};
-pub use session::{Config, DEFAULT_PORT, Location, Report, ServeConfig, TransportMode};
+pub use session::{Config, DEFAULT_PORT, Location, Prefer, Report, ServeConfig, TransportMode};
 pub use transport::{Congestion, Fingerprint};
 
 use std::fmt;

@@ -5,18 +5,22 @@
 //! known about the objects is remembered locally, by their `ETag`.
 
 mod auth;
+mod between;
 mod client;
 mod download;
 mod known;
+mod pair;
 mod upload;
 mod xml;
 
+pub use between::between;
 pub use client::{Call, S3};
 pub use download::{download, split_target, verify};
 pub use upload::upload;
 
 use crate::error::Result;
 use crate::meta::Meta;
+use crate::scan::Excludes;
 use crate::{bail, err};
 use hyper::HeaderMap;
 
@@ -162,6 +166,15 @@ fn parse_seconds(s: &str) -> Option<i64> {
         .collect();
     let ns = whole.parse::<i64>().ok()?.checked_mul(1_000_000_000)? + digits.parse::<i64>().ok()?;
     Some(if negative { -ns } else { ns })
+}
+
+/// Whether excluded: an object, or a directory that it is in.
+fn is_unwanted(excludes: &Excludes, rel: &str) -> bool {
+    let path = rel.trim_end_matches('/');
+    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut dirs = path.match_indices('/').map(|(at, _)| &path[..at]);
+    dirs.any(|d| excludes.matches(d, &name(d), true))
+        || excludes.matches(path, &name(path), rel.ends_with('/'))
 }
 
 /// Tells an expected answer apart from a failure.
