@@ -6,8 +6,9 @@ use crate::chunk::{self, Chunk, read_at, write_at};
 use crate::error::{Context, Result};
 use crate::event::{Event, Events};
 use crate::lanes::Lanes;
+use crate::meta::{self, Meta};
 use crate::proto::*;
-use crate::scan::{Excludes, has_trailing_separator, join_safe, ns_to_system_time};
+use crate::scan::{Excludes, has_trailing_separator, join_safe};
 use crate::sender::{WANT_CHECK, WANT_SIG, WANT_SIG_LATER, hash_reader};
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
@@ -127,9 +128,7 @@ struct Assembly {
     done: Arc<[Mutex<bool>]>,
     remaining: u64,
     failed: bool,
-    mtime: i64,
-    btime: i64,
-    perm: u32,
+    meta: Meta,
 }
 
 struct PlanItem {
@@ -185,6 +184,7 @@ pub async fn run_receiver(
     mut cr: quinn::RecvStream,
     dest: String,
     opts: Arc<Options>,
+    features: u64,
     stats: Arc<Stats>,
     events: Events,
     forward: bool,
@@ -336,7 +336,7 @@ pub async fn run_receiver(
         .collect();
 
     let mut keep = HashSet::<String>::new();
-    let mut dirs = Vec::<(PathBuf, i64, u32)>::new();
+    let mut dirs = Vec::<(PathBuf, Meta)>::new();
     let mut safe_dirs = HashSet::<PathBuf>::new();
     let mut index = 0u64;
     let list_incomplete = loop {
@@ -348,7 +348,7 @@ pub async fn run_receiver(
                 let mut d = Dec::new(&buf);
                 let n = d.var()?;
                 for _ in 0..n {
-                    let entry = Entry::decode(&mut d)?;
+                    let entry = Entry::decode(&mut d, features)?;
                     let i = index;
                     index += 1;
                     let target = dest_map.target(&entry.path)?;
@@ -363,7 +363,7 @@ pub async fn run_receiver(
                             Stats::add(&stats.dirs, 1);
                             if !opts.dry_run {
                                 make_dir(&target, opts.delete)?;
-                                dirs.push((target, entry.mtime, entry.mode));
+                                dirs.push((target, entry.meta));
                             }
                         }
                         Kind::Symlink => {
@@ -429,11 +429,8 @@ pub async fn run_receiver(
 
     if !opts.dry_run {
         // Directory times last: creating files inside touches them.
-        for (dir, mtime, mode) in dirs.iter().rev() {
-            if opts.preserve_perms {
-                set_mode(dir, *mode);
-            }
-            let _ = set_dir_mtime(dir, *mtime);
+        for (dir, meta) in dirs.iter().rev() {
+            let _ = meta.apply(dir, None, opts.preserve_perms);
         }
     }
     if opts.delete && dest_map.single.is_none() {
@@ -526,28 +523,28 @@ fn plan_file(
     let mut check = false;
     match local {
         None => {}
-        Some(meta) if meta.is_file() => {
-            let same = meta.len() == entry.size
-                && meta
+        Some(local) if local.is_file() => {
+            let same = local.len() == entry.size
+                && local
                     .modified()
-                    .map(|t| (crate::scan::system_time_ns(t) - entry.mtime).abs() < 1_000)
+                    .map(|t| (meta::system_time_ns(t) - entry.meta.mtime).abs() < 1_000)
                     .unwrap_or(false);
             if same && !opts.checksum {
-                if opts.preserve_perms && !opts.dry_run {
-                    set_mode(&target, entry.mode);
+                if !opts.dry_run {
+                    entry.meta.correct(&target, &local, opts.preserve_perms);
                 }
                 Stats::add(&shared.stats.files_unchanged, 1);
                 return Ok(None);
             }
-            check = opts.checksum && meta.len() == entry.size;
+            check = opts.checksum && local.len() == entry.size;
             basis =
-                !opts.whole_file && entry.size >= DELTA_MIN_SIZE && meta.len() >= DELTA_MIN_SIZE;
+                !opts.whole_file && entry.size >= DELTA_MIN_SIZE && local.len() >= DELTA_MIN_SIZE;
         }
-        Some(meta) => {
+        Some(local) => {
             if opts.dry_run {
                 return Ok(Some(dummy(index, entry, target)));
             }
-            if meta.is_dir() {
+            if local.is_dir() {
                 if !opts.delete {
                     bail!(
                         "cannot replace directory {} with a file (use --delete)",
@@ -766,10 +763,22 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     let size = d.var()?;
     let mtime = d.i64()?;
     let btime = d.i64()?;
-    let perm = d.var()? as u32;
+    let mode_bits = d.var()? as u32;
     let offset = d.var()?;
     let len = d.var()?;
     let count = d.var()?;
+    // Version 0.2 does not send them.
+    let attributes = if d.is_empty() {
+        None
+    } else {
+        Meta::decode_attributes(&mut d)?
+    };
+    let meta = Meta {
+        mtime,
+        btime,
+        mode: mode_bits,
+        attributes,
+    };
     if count > 1 {
         let seg = Segment {
             index,
@@ -779,9 +788,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
             offset,
             len,
             count,
-            mtime,
-            btime,
-            perm,
+            meta,
         };
         return receive_segment(stream, seg, shared).await;
     }
@@ -796,7 +803,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     let writer = {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
-            write_file(rx, &mut planned, mode, mtime, btime, perm, &shared).map(|c| (c, planned))
+            write_file(rx, &mut planned, mode, meta, &shared).map(|c| (c, planned))
         })
     };
     loop {
@@ -845,9 +852,7 @@ struct Segment {
     offset: u64,
     len: u64,
     count: u64,
-    mtime: i64,
-    btime: i64,
-    perm: u32,
+    meta: Meta,
 }
 
 /// Finds or starts the assembly a segment belongs to. Every segment of a
@@ -891,9 +896,7 @@ fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Option<Arc<Mutex<Assem
             .map(|_| Mutex::new(false))
             .collect(),
         remaining: seg.count,
-        mtime: seg.mtime,
-        btime: seg.btime,
-        perm: seg.perm,
+        meta: seg.meta,
     }));
     assemblies.insert(seg.index, Some(a.clone()));
     Ok(Some(a))
@@ -993,7 +996,7 @@ async fn receive_segment(
             return Completion::Failed;
         }
         let tmp = tmp.expect("assembly file");
-        match install(tmp, &a.planned.target, a.mtime, a.btime, a.perm, &shared) {
+        match install(tmp, &a.planned.target, a.meta, &shared) {
             Ok(()) => {
                 shared.events.emit(Event::File(&a.rel));
                 Completion::Done
@@ -1107,9 +1110,7 @@ fn write_file(
     mut rx: mpsc::Receiver<Msg>,
     planned: &mut Planned,
     mode: u8,
-    mtime: i64,
-    btime: i64,
-    perm: u32,
+    meta: Meta,
     shared: &Shared,
 ) -> Result<Completion> {
     let stats = &shared.stats;
@@ -1117,10 +1118,7 @@ fn write_file(
         if let Some(Msg::Frame(ty, payload)) = rx.blocking_recv() {
             match ty {
                 T_END => {
-                    let _ = apply_times(&planned.target, None, mtime, btime);
-                    if shared.opts.preserve_perms {
-                        set_mode(&planned.target, perm);
-                    }
+                    let _ = meta.apply(&planned.target, None, shared.opts.preserve_perms);
                     Stats::add(&stats.files_unchanged, 1);
                     Stats::add(&stats.matched_bytes, planned.size);
                     return Ok(Completion::Done);
@@ -1140,7 +1138,7 @@ fn write_file(
         }
         bail!("content hash mismatch after transfer");
     }
-    install(tmp, &planned.target, mtime, btime, perm, shared)?;
+    install(tmp, &planned.target, meta, shared)?;
     Ok(Completion::Done)
 }
 
@@ -1283,21 +1281,11 @@ fn copy_chunks(
 }
 
 /// Puts a finished file in its place.
-fn install(
-    mut tmp: Temp,
-    target: &Path,
-    mtime: i64,
-    btime: i64,
-    perm: u32,
-    shared: &Shared,
-) -> Result<()> {
+fn install(mut tmp: Temp, target: &Path, meta: Meta, shared: &Shared) -> Result<()> {
     if shared.opts.fsync {
         tmp.file().sync_all()?;
     }
-    apply_times(&tmp.path, Some(tmp.file()), mtime, btime)?;
-    if shared.opts.preserve_perms {
-        set_mode(&tmp.path, perm);
-    }
+    meta.apply(&tmp.path, Some(tmp.file()), shared.opts.preserve_perms)?;
     tmp.file = None;
     replace(&tmp.path, target)?;
     Stats::add(&shared.stats.files_transferred, 1);
@@ -1307,73 +1295,18 @@ fn install(
 fn replace(tmp: &Path, target: &Path) -> Result<()> {
     match fs::rename(tmp, target) {
         Ok(()) => Ok(()),
-        Err(e) => {
-            // Windows refuses to replace read-only files.
-            if let Ok(meta) = fs::metadata(target) {
-                if meta.permissions().readonly() {
-                    let mut perms = meta.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    fs::set_permissions(target, perms)?;
-                    fs::rename(tmp, target)?;
-                    return Ok(());
-                }
-            }
-            Err(err!("cannot install {}: {e}", target.display()))
-        }
+        // Windows refuses to replace read-only files.
+        Err(_) if meta::unprotect(target) => Ok(fs::rename(tmp, target)?),
+        Err(e) => Err(err!("cannot install {}: {e}", target.display())),
     }
 }
 
-#[cfg_attr(not(windows), allow(unused_mut))]
-fn apply_times(path: &Path, file: Option<&File>, mtime: i64, btime: i64) -> Result<()> {
-    let mut times = fs::FileTimes::new().set_modified(ns_to_system_time(mtime));
-    #[cfg(windows)]
-    if btime != 0 {
-        use std::os::windows::fs::FileTimesExt;
-        times = times.set_created(ns_to_system_time(btime));
+/// Deletes a file, on Windows also a read-only one.
+fn remove_file(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(_) if meta::unprotect(path) => fs::remove_file(path),
+        result => result,
     }
-    let _ = btime;
-    match file {
-        Some(f) => f.set_times(times)?,
-        None => fs::OpenOptions::new()
-            .write(true)
-            .open(path)?
-            .set_times(times)?,
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.file_type().is_symlink() && meta.permissions().mode() & 0o7777 != mode {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) {}
-
-#[cfg(unix)]
-fn set_dir_mtime(dir: &Path, mtime: i64) -> Result<()> {
-    let f = File::open(dir)?;
-    f.set_modified(ns_to_system_time(mtime))?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn set_dir_mtime(dir: &Path, mtime: i64) -> Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let f = fs::OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)?;
-    f.set_modified(ns_to_system_time(mtime))?;
-    Ok(())
 }
 
 fn make_dir(target: &Path, delete: bool) -> Result<()> {
@@ -1386,7 +1319,7 @@ fn make_dir(target: &Path, delete: bool) -> Result<()> {
                     target.display()
                 );
             }
-            fs::remove_file(target)?;
+            remove_file(target)?;
             fs::create_dir_all(target)?;
             Ok(())
         }
@@ -1483,7 +1416,7 @@ fn delete_extraneous(root: &Path, keep: &HashSet<String>, excludes: &Excludes, s
             } else if is_dir {
                 fs::remove_dir_all(item.path())
             } else {
-                fs::remove_file(item.path())
+                remove_file(&item.path())
             };
             match result {
                 Ok(()) => {

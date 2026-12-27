@@ -4,8 +4,9 @@ use crate::chunk::{self, Chunk, ChunkHash};
 use crate::error::{Context, Error, Result};
 use crate::event::{Event, Events};
 use crate::lanes::{Lanes, first};
+use crate::meta::Meta;
 use crate::proto::*;
-use crate::scan::{Excludes, SourceTree, join_safe, scan_source, system_time_ns};
+use crate::scan::{Excludes, SourceTree, join_safe, scan_source};
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
 use crate::{bail, err};
@@ -77,12 +78,14 @@ pub struct SenderOutcome {
     pub receiver: Totals,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_sender(
     lanes: Arc<Lanes>,
     cs: quinn::SendStream,
     mut cr: quinn::RecvStream,
     path: String,
     opts: Arc<Options>,
+    features: u64,
     stats: Arc<Stats>,
     events: Events,
 ) -> Result<SenderOutcome> {
@@ -103,7 +106,7 @@ pub async fn run_sender(
         events.warn(warning);
     }
     let tree = Arc::new(tree);
-    let list_task = tokio::spawn(send_list(cs, tree.clone()));
+    let list_task = tokio::spawn(send_list(cs, tree.clone(), features));
     let path_choice = {
         let lanes = lanes.clone();
         tokio::spawn(async move { lanes.choose_path().await })
@@ -227,7 +230,11 @@ pub async fn run_sender(
     })
 }
 
-async fn send_list(mut cs: quinn::SendStream, tree: Arc<SourceTree>) -> Result<quinn::SendStream> {
+async fn send_list(
+    mut cs: quinn::SendStream,
+    tree: Arc<SourceTree>,
+    features: u64,
+) -> Result<quinn::SendStream> {
     let mut begin = Frame::new(T_LIST_BEGIN);
     begin
         .u8(u8::from(tree.single_file))
@@ -242,7 +249,7 @@ async fn send_list(mut cs: quinn::SendStream, tree: Arc<SourceTree>) -> Result<q
     let mut count = 0u64;
     let mut body = Frame::with_capacity(0, LIST_FRAME_BYTES);
     for entry in &tree.entries {
-        entry.encode(&mut body);
+        entry.encode(&mut body, features);
         count += 1;
         if body.len() >= LIST_FRAME_BYTES {
             frame.var(count).raw(&body.finish()[5..]);
@@ -476,7 +483,12 @@ fn produce(job: &Job, sent: &Sent, tx: &mpsc::Sender<Bytes>) -> Result<bool> {
         Err(e) => {
             if !out.started {
                 out.send(file_header(
-                    want.index, rel, MODE_FULL, part, part.size, None,
+                    want.index,
+                    rel,
+                    MODE_FULL,
+                    part,
+                    part.size,
+                    Meta::default(),
                 ))?;
             }
             let mut f = Frame::new(T_FAIL);
@@ -487,28 +499,20 @@ fn produce(job: &Job, sent: &Sent, tx: &mpsc::Sender<Bytes>) -> Result<bool> {
     }
 }
 
-fn file_header(
-    index: u64,
-    rel: &str,
-    mode: u8,
-    part: Part,
-    size: u64,
-    meta: Option<&std::fs::Metadata>,
-) -> Frame {
-    let time = |t: Option<std::io::Result<std::time::SystemTime>>| {
-        t.and_then(|t| t.ok()).map(system_time_ns).unwrap_or(0)
-    };
+fn file_header(index: u64, rel: &str, mode: u8, part: Part, size: u64, meta: Meta) -> Frame {
     let mut f = Frame::new(T_FILE);
     f.var(index)
         .str(rel)
         .u8(mode)
         .var(size)
-        .i64(time(meta.map(|m| m.modified())))
-        .i64(time(meta.map(|m| m.created())))
-        .var(u64::from(meta.map(crate::scan::mode_of).unwrap_or(0)))
+        .i64(meta.mtime)
+        .i64(meta.btime)
+        .var(u64::from(meta.mode))
         .var(part.offset)
         .var(if part.count > 1 { part.len } else { size })
         .var(part.count);
+    // Version 0.2 does not read this far.
+    meta.encode_attributes(&mut f);
     f
 }
 
@@ -525,7 +529,10 @@ fn produce_inner(
     if part.count > 1 && meta.len() != part.size {
         bail!("file changed while being sent");
     }
-    let header = |mode: u8| file_header(want.index, rel, mode, part, meta.len(), Some(&meta));
+    let header = |mode: u8| {
+        let size = meta.len();
+        file_header(want.index, rel, mode, part, size, Meta::read(abs, &meta))
+    };
     if let Some(expected) = want.check {
         let hash = hash_reader(&mut file)?;
         if hash == expected {

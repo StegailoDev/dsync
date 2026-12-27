@@ -11,10 +11,19 @@
 //!   be reset (`MOVED`) and its segment sent again on another connection.
 
 use crate::error::Result;
+use crate::meta::Meta;
 use crate::wire::{Dec, Frame};
 use crate::{bail, err};
 
+/// Version of the messages every dsync since 0.2 understands. It stays as it is:
+/// whatever is new gets a bit in `FEATURES` instead, which both sides announce
+/// at the end of `HELLO` and `HELLO_OK`. Version 0.2 ignores what follows there,
+/// and so must every message be read. Only what both sides know is used.
 pub const VERSION: u64 = 2;
+
+/// Windows attributes at the end of each list entry.
+pub const F_ATTRIBUTES: u64 = 1;
+pub const FEATURES: u64 = F_ATTRIBUTES;
 pub const MAGIC: &[u8; 4] = b"DSYN";
 pub const ALPN: &[u8] = b"dsync/1";
 
@@ -82,28 +91,27 @@ pub struct Entry {
     pub kind: Kind,
     pub path: String,
     pub size: u64,
-    /// Modification time, nanoseconds since the Unix epoch.
-    pub mtime: i64,
-    /// Creation time in nanoseconds, 0 when unknown.
-    pub btime: i64,
-    pub mode: u32,
+    pub meta: Meta,
     pub link: String,
 }
 
 impl Entry {
-    pub fn encode(&self, f: &mut Frame) {
+    pub fn encode(&self, f: &mut Frame, features: u64) {
         f.u8(self.kind as u8)
             .str(&self.path)
             .var(self.size)
-            .i64(self.mtime)
-            .i64(self.btime)
-            .var(u64::from(self.mode));
+            .i64(self.meta.mtime)
+            .i64(self.meta.btime)
+            .var(u64::from(self.meta.mode));
         if self.kind == Kind::Symlink {
             f.str(&self.link);
         }
+        if features & F_ATTRIBUTES != 0 {
+            self.meta.encode_attributes(f);
+        }
     }
 
-    pub fn decode(d: &mut Dec<'_>) -> Result<Self> {
+    pub fn decode(d: &mut Dec<'_>, features: u64) -> Result<Self> {
         let kind = Kind::from_u8(d.u8()?)?;
         let path = d.str()?.to_string();
         let size = d.var()?;
@@ -115,13 +123,21 @@ impl Entry {
         } else {
             String::new()
         };
+        let attributes = if features & F_ATTRIBUTES != 0 {
+            Meta::decode_attributes(d)?
+        } else {
+            None
+        };
         Ok(Self {
             kind,
             path,
             size,
-            mtime,
-            btime,
-            mode,
+            meta: Meta {
+                mtime,
+                btime,
+                mode,
+                attributes,
+            },
             link,
         })
     }
@@ -221,6 +237,7 @@ pub struct Hello {
     pub server_role: Role,
     pub path: String,
     pub options: Options,
+    pub features: u64,
 }
 
 impl Hello {
@@ -232,6 +249,7 @@ impl Hello {
             .u8(self.server_role as u8)
             .str(&self.path);
         self.options.encode(&mut f);
+        f.var(self.features);
         f
     }
 
@@ -252,13 +270,20 @@ impl Hello {
         };
         let path = d.str()?.to_string();
         let options = Options::decode(&mut d)?;
+        let features = decode_features(&mut d)?;
         Ok(Self {
             token,
             server_role,
             path,
             options,
+            features,
         })
     }
+}
+
+/// Reads the end of `HELLO` or `HELLO_OK`. Returns what both sides know.
+pub fn decode_features(d: &mut Dec<'_>) -> Result<u64> {
+    Ok(if d.is_empty() { 0 } else { d.var()? } & FEATURES)
 }
 
 /// What one side of a transfer counted.

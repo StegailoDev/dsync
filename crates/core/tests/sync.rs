@@ -111,6 +111,71 @@ fn copies_then_sends_only_changes() {
 }
 
 /// Large files are scanned by several threads and copied ahead.
+/// Windows can change creation times, so there the copy can be looked at.
+#[cfg(windows)]
+#[test]
+fn keeps_creation_times_and_attributes() {
+    use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
+    use std::time::{Duration, SystemTime};
+    let t = TempDir::new("meta");
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000);
+    let set_created = |path: &Path, time: SystemTime| {
+        let file = fs::OpenOptions::new()
+            .access_mode(0x100)
+            .custom_flags(0x0200_0000)
+            .open(path)
+            .unwrap();
+        file.set_times(fs::FileTimes::new().set_created(time))
+            .unwrap();
+    };
+    fs::write(t.path("src/plain"), "x").unwrap();
+    const HIDDEN: u32 = 2;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .attributes(HIDDEN)
+        .open(t.path("src/hidden"))
+        .unwrap();
+    fs::write(t.path("src/locked"), "1").unwrap();
+    let lock = |locked: bool| {
+        let mut p = fs::metadata(t.path("src/locked")).unwrap().permissions();
+        p.set_readonly(locked);
+        fs::set_permissions(t.path("src/locked"), p).unwrap();
+    };
+    for name in ["src/plain", "src/deep", "src/locked"] {
+        set_created(&t.path(name), old);
+    }
+    lock(true);
+
+    let mut cfg = Config::default();
+    cfg.options.delete = true;
+    let sync = || dsync::sync(&t.arg("src/"), &t.arg("dst"), &cfg).unwrap();
+    let copy = |name: &str| fs::metadata(t.path("dst").join(name)).unwrap();
+    assert_eq!((sync().receiver.files_transferred, sync().errors()), (3, 0));
+    for name in ["plain", "deep", "locked"] {
+        assert_eq!(copy(name).created().unwrap(), old, "{name}");
+    }
+    assert_ne!(copy("hidden").file_attributes() & HIDDEN, 0);
+    assert!(copy("locked").permissions().readonly());
+
+    // Only the creation time differs.
+    let new = old + Duration::from_secs(5);
+    set_created(&t.path("src/plain"), new);
+    assert_eq!(sync().receiver.files_transferred, 0);
+    assert_eq!(copy("plain").created().unwrap(), new);
+
+    // Read-only files are updated and deleted like others.
+    lock(false);
+    fs::write(t.path("src/locked"), "22").unwrap();
+    lock(true);
+    assert_eq!((sync().receiver.files_transferred, sync().errors()), (1, 0));
+    assert_eq!(fs::read(t.path("dst/locked")).unwrap(), b"22");
+    lock(false);
+    fs::remove_file(t.path("src/locked")).unwrap();
+    assert_eq!((sync().receiver.files_deleted, sync().errors()), (1, 0));
+    assert!(!t.path("dst/locked").exists());
+}
+
 #[test]
 fn changes_in_large_files() {
     let t = TempDir::new("large");

@@ -23,6 +23,18 @@ jobs:
         with:
           name: test
       - run: cargo test --workspace --locked
+      - name: Work together with released versions
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for version in 0.2.0; do
+            name=dsync-$version-x86_64-unknown-linux-musl.tar.gz
+            gh release download "v$version" -p "$name" -D "$RUNNER_TEMP/$version"
+            tar -xzf "$RUNNER_TEMP/$version/$name" -C "$RUNNER_TEMP/$version"
+            DSYNC_OLD=$(find "$RUNNER_TEMP/$version" -name dsync -type f) \
+              cargo test --locked -p dsync-cli --test cli -- --ignored older_versions
+          done
 
   lint:
     runs-on: ubuntu-latest

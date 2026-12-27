@@ -1,11 +1,11 @@
 //! Source tree walking, path mapping and exclude patterns.
 
 use crate::error::{Context, Result};
+use crate::meta::Meta;
 use crate::proto::{Entry, Kind};
 use crate::{bail, err};
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Result of scanning a source path.
 pub struct SourceTree {
@@ -37,7 +37,7 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
             .ok_or_else(|| err!("source file name is not valid UTF-8: {}", root.display()))?
             .to_string();
         let base = root.parent().map(Path::to_path_buf).unwrap_or_default();
-        let entry = entry_from_meta(Kind::File, name, &meta, String::new());
+        let entry = entry_from_meta(Kind::File, name, &root, &meta, String::new());
         return Ok(SourceTree {
             base,
             entries: vec![entry],
@@ -65,6 +65,7 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
         entries.push(entry_from_meta(
             Kind::Dir,
             name.clone(),
+            &root,
             &meta,
             String::new(),
         ));
@@ -140,7 +141,8 @@ fn walk(
             } else {
                 format!("{prefix}/{name}")
             };
-            let meta = match fs::symlink_metadata(item.path()) {
+            let path = item.path();
+            let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
                     warnings.push(format!("cannot stat {rel}: {e}"));
@@ -158,11 +160,15 @@ fn walk(
                     warnings.push(format!("skipping symlink/junction {rel}"));
                     continue;
                 }
-                match fs::read_link(item.path()) {
+                match fs::read_link(&path) {
                     Ok(target) => match target.to_str() {
-                        Some(t) => {
-                            out.push(entry_from_meta(Kind::Symlink, rel, &meta, t.to_string()))
-                        }
+                        Some(t) => out.push(entry_from_meta(
+                            Kind::Symlink,
+                            rel,
+                            &path,
+                            &meta,
+                            t.to_string(),
+                        )),
                         None => warnings.push(format!("skipping symlink {rel}: target not UTF-8")),
                     },
                     Err(e) => {
@@ -174,12 +180,19 @@ fn walk(
                 out.push(entry_from_meta(
                     Kind::Dir,
                     rel.clone(),
+                    &path,
                     &meta,
                     String::new(),
                 ));
-                subdirs.push((item.path(), rel));
+                subdirs.push((path, rel));
             } else if ft.is_file() {
-                out.push(entry_from_meta(Kind::File, rel, &meta, String::new()));
+                out.push(entry_from_meta(
+                    Kind::File,
+                    rel,
+                    &path,
+                    &meta,
+                    String::new(),
+                ));
             } else {
                 warnings.push(format!("skipping special file {rel}"));
             }
@@ -189,45 +202,14 @@ fn walk(
     }
 }
 
-pub fn entry_from_meta(kind: Kind, path: String, meta: &Metadata, link: String) -> Entry {
+/// `meta` belongs to the file `at`.
+fn entry_from_meta(kind: Kind, path: String, at: &Path, meta: &Metadata, link: String) -> Entry {
     Entry {
         kind,
         path,
         size: if kind == Kind::File { meta.len() } else { 0 },
-        mtime: meta.modified().map(system_time_ns).unwrap_or(0),
-        btime: meta.created().map(system_time_ns).unwrap_or(0),
-        mode: mode_of(meta),
+        meta: Meta::read(at, meta),
         link,
-    }
-}
-
-pub fn system_time_ns(t: SystemTime) -> i64 {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
-        Err(e) => -i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX),
-    }
-}
-
-pub fn ns_to_system_time(ns: i64) -> SystemTime {
-    if ns >= 0 {
-        UNIX_EPOCH + std::time::Duration::from_nanos(ns as u64)
-    } else {
-        UNIX_EPOCH - std::time::Duration::from_nanos(ns.unsigned_abs())
-    }
-}
-
-#[cfg(unix)]
-pub fn mode_of(meta: &Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o7777
-}
-
-#[cfg(not(unix))]
-pub fn mode_of(meta: &Metadata) -> u32 {
-    match (meta.is_dir(), meta.permissions().readonly()) {
-        (true, _) => 0o755,
-        (false, true) => 0o444,
-        (false, false) => 0o644,
     }
 }
 

@@ -461,14 +461,15 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
         server_role,
         path: remote_path,
         options: cfg.options.clone(),
+        features: FEATURES,
     };
     wire::write(&mut cs, hello.encode().finish()).await?;
     let mut buf = Vec::new();
-    let session_id: SessionId = match read_frame(&mut cr, &mut buf).await? {
+    let (session_id, features): (SessionId, u64) = match read_frame(&mut cr, &mut buf).await? {
         Some(T_HELLO_OK) => {
             let mut d = Dec::new(&buf);
             d.var()?;
-            d.raw(16)?.try_into()?
+            (d.raw(16)?.try_into()?, decode_features(&mut d)?)
         }
         Some(T_ERROR) => bail!("server refused the session: {}", Dec::new(&buf).str()?),
         _ => bail!("unexpected handshake reply"),
@@ -486,6 +487,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             cr,
             local_path,
             opts,
+            features,
             stats.clone(),
             cfg.events.clone(),
             false,
@@ -498,6 +500,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             cr,
             local_path,
             opts,
+            features,
             stats.clone(),
             cfg.events.clone(),
         )
@@ -915,19 +918,30 @@ pub async fn serve_connection(
     let lanes = Lanes::new(conn);
     let _registration = lanes::register(id, &lanes);
     let mut ok = Frame::new(T_HELLO_OK);
-    ok.var(VERSION).raw(&id);
+    ok.var(VERSION).raw(&id).var(FEATURES);
     wire::write(&mut cs, ok.finish()).await?;
     let mut options = hello.options;
     options.jobs = options.jobs.clamp(1, 64);
+    let features = hello.features;
     let opts = Arc::new(options);
     let stats = Arc::new(Stats::default());
     let result = match hello.server_role {
-        Role::Sender => run_sender(lanes.clone(), cs, cr, path, opts, stats, events)
+        Role::Sender => run_sender(lanes.clone(), cs, cr, path, opts, features, stats, events)
             .await
             .map(drop),
-        Role::Receiver => run_receiver(lanes.clone(), cs, cr, path, opts, stats, events, true)
-            .await
-            .map(drop),
+        Role::Receiver => run_receiver(
+            lanes.clone(),
+            cs,
+            cr,
+            path,
+            opts,
+            features,
+            stats,
+            events,
+            true,
+        )
+        .await
+        .map(drop),
     };
     result.map(|()| true)
 }
@@ -1531,11 +1545,12 @@ mod tests {
                 server_role: Role::Receiver,
                 path: arg("dst"),
                 options: options.clone(),
+                features: 0,
             };
             wire::write(&mut cs, hello.encode().finish()).await.unwrap();
             let mut buf = Vec::new();
             read_frame(&mut cr, &mut buf).await.unwrap();
-            let session: SessionId = buf[buf.len() - 16..].try_into().unwrap();
+            let session: SessionId = buf[1..17].try_into().unwrap();
 
             let lanes = Lanes::new(conn);
             let extra = ExtraLanes::default();
@@ -1558,6 +1573,7 @@ mod tests {
                 cr,
                 arg("src/"),
                 options.into(),
+                0,
                 stats.clone(),
                 Events::default(),
             ));

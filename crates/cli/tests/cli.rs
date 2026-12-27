@@ -193,3 +193,49 @@ fn exit_codes() {
         Some(1)
     );
 }
+
+/// Both sides of a transfer need not have the same version. `DSYNC_OLD` is an
+/// older `dsync`, see checks.yml.
+#[test]
+#[ignore = "needs an older version in DSYNC_OLD"]
+fn older_versions() {
+    let old = std::env::var("DSYNC_OLD").expect("DSYNC_OLD");
+    let t = TempDir::new("old");
+    let mut big: Vec<u8> = (0..40u32 << 18)
+        .flat_map(|i| i.wrapping_mul(0x9e37_79b1).to_le_bytes())
+        .collect();
+    fs::write(t.0.join("src/sub/a.txt"), "hello").unwrap();
+    let source = |data: &[u8]| fs::write(t.0.join("src/big.bin"), data).unwrap();
+    for (client, server) in [(DSYNC, old.as_str()), (&old, DSYNC)] {
+        for transport in ["ssh", "direct", "tcp"] {
+            let dir = t.arg("remote");
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(t.0.join("back"));
+            // New, unchanged and changed files, in both directions.
+            for (step, transferred) in [2, 0, 1].into_iter().enumerate() {
+                if step == 2 {
+                    big[5 << 20] ^= 1;
+                }
+                if step != 1 {
+                    source(&big);
+                }
+                for (from, to) in [
+                    (t.arg("src/"), format!("me@test:{dir}")),
+                    (format!("me@test:{dir}/"), t.arg("back")),
+                ] {
+                    let o = Command::new(client)
+                        .args(["--ssh", &format!("sh {}", t.arg("ssh.sh"))])
+                        .args(["--remote-dsync", server, "--json"])
+                        .args(["--transport", transport, &from, &to])
+                        .output()
+                        .unwrap();
+                    check(&o);
+                    let expected = format!("\"files_transferred\":{transferred},");
+                    assert!(stdout(&o).contains(&expected), "{step} {}", stdout(&o));
+                }
+                assert!(fs::read(t.0.join("back/big.bin")).unwrap() == big);
+            }
+            assert_eq!(fs::read(t.0.join("back/sub/a.txt")).unwrap(), b"hello");
+        }
+    }
+}

@@ -29,6 +29,7 @@ mod chunk;
 mod error;
 mod event;
 mod lanes;
+mod meta;
 mod proto;
 mod receiver;
 mod relay;

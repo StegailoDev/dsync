@@ -1,0 +1,394 @@
+//! Temporary files, and large files that survive an interruption.
+//!
+//! A large file is put together from segments that arrive in any order. Next to
+//! it lies a log with the hash of every segment that is complete. After an
+//! interruption both stay, and the next attempt only needs what is missing. The
+//! log is not trusted: a segment counts only if it still has its hash, so a
+//! crash of the whole computer in between does no harm either.
+
+use crate::chunk::read_at;
+use crate::error::{Context, Result};
+use crate::{bail, err, meta};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+/// Size of a segment. Part of the protocol.
+pub const SEGMENT: u64 = 8 << 20;
+
+const TMP: &str = "dsync-tmp";
+const PART: &str = "dsync-part";
+const LOG: &str = "dsync-log";
+const MAGIC: &[u8; 8] = b"DSYNLOG1";
+/// Magic, identity and size.
+const HEADER: usize = 8 + 32 + 8;
+/// Number of a segment and its hash.
+const RECORD: usize = 4 + 32;
+/// Threads that check what an earlier attempt left.
+const CHECKERS: usize = 8;
+
+/// A temporary file. Unless it is installed, it is deleted when dropped. One
+/// with a log stays if any segment of it is complete.
+pub struct Temp {
+    path: PathBuf,
+    file: Option<File>,
+    log: Option<Log>,
+}
+
+struct Log {
+    path: PathBuf,
+    /// Locked against other processes as long as it is open.
+    file: Mutex<File>,
+    segments: AtomicU64,
+    useless: AtomicBool,
+}
+
+impl Temp {
+    pub fn new(target: &Path) -> Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Relaxed);
+        let path = sibling(target, &format!("{}-{n}.{TMP}", std::process::id()));
+        let file = File::create(&path).with_ctx(|| format!("cannot create {}", path.display()))?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            log: None,
+        })
+    }
+
+    /// Starts a file of `size` bytes that can be continued later. `identity`
+    /// tells versions of its source apart. If another process works on the same
+    /// file, this becomes an ordinary temporary file.
+    pub fn resumable(target: &Path, size: u64, identity: &[u8; 32]) -> Result<Self> {
+        let path = sibling(target, PART);
+        let log_path = sibling(target, LOG);
+        let start = || -> Result<(File, File)> {
+            let mut log = open_locked(&log_path, true)?;
+            log.set_len(0)?;
+            let mut header = Vec::with_capacity(HEADER);
+            header.extend_from_slice(MAGIC);
+            header.extend_from_slice(identity);
+            header.extend_from_slice(&size.to_le_bytes());
+            log.write_all(&header)?;
+            let file = File::create(&path)?;
+            Ok((log, file))
+        };
+        let mut temp = match start() {
+            Ok((log, file)) => Self {
+                path,
+                file: Some(file),
+                log: Some(Log {
+                    path: log_path,
+                    file: Mutex::new(log),
+                    segments: AtomicU64::new(0),
+                    useless: AtomicBool::new(false),
+                }),
+            },
+            Err(_) => Self::new(target)?,
+        };
+        temp.allocate(size)?;
+        Ok(temp)
+    }
+
+    /// Finds what an earlier attempt left. Also returns which segments are
+    /// complete, at least one of them. Deletes leftovers of another version.
+    pub fn resume(target: &Path, size: u64, identity: &[u8; 32]) -> Option<(Self, Vec<bool>)> {
+        let path = sibling(target, PART);
+        let log_path = sibling(target, LOG);
+        let mut log = open_locked(&log_path, false).ok()?;
+        let mut data = Vec::new();
+        let read = log.read_to_end(&mut data);
+        let mut temp = Self {
+            file: OpenOptions::new().read(true).write(true).open(&path).ok(),
+            path,
+            log: Some(Log {
+                path: log_path,
+                file: Mutex::new(log),
+                segments: AtomicU64::new(0),
+                useless: AtomicBool::new(false),
+            }),
+        };
+        let valid = read.is_ok()
+            && data.len() >= HEADER
+            && data[..8] == MAGIC[..]
+            && data[8..40] == identity[..]
+            && data[40..HEADER] == size.to_le_bytes()
+            && temp
+                .file
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .is_some_and(|m| m.len() == size);
+        if !valid {
+            // Dropping it deletes both files.
+            return None;
+        }
+        let mut hashes = vec![None; usize::try_from(size.div_ceil(SEGMENT)).ok()?];
+        for record in data[HEADER..].chunks_exact(RECORD) {
+            let (index, hash) = record.split_at(4);
+            let index = u32::from_le_bytes(index.try_into().expect("4 bytes"));
+            if let Some(slot) = hashes.get_mut(index as usize) {
+                *slot = Some(<[u8; 32]>::try_from(hash).expect("32 bytes"));
+            }
+        }
+        let have = check(temp.file(), size, &hashes);
+        let count = have.iter().filter(|h| **h).count();
+        temp.log.as_mut().expect("log").segments = AtomicU64::new(count as u64);
+        // The crash may have left half a record at the end.
+        let whole = data.len() - (data.len() - HEADER) % RECORD;
+        let log = temp.log.as_ref().expect("log");
+        let cut = log.file.lock().expect("log lock").set_len(whole as u64);
+        (count > 0 && cut.is_ok()).then_some((temp, have))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn file(&self) -> &File {
+        self.file.as_ref().expect("open until dropped")
+    }
+
+    fn allocate(&mut self, size: u64) -> Result<()> {
+        self.file()
+            .set_len(size)
+            .with_ctx(|| format!("cannot create {}", self.path.display()))
+    }
+
+    /// Remembers that a segment is written completely.
+    pub fn complete(&self, segment: u64, hash: &[u8; 32]) {
+        let Some(log) = &self.log else { return };
+        let mut record = [0u8; RECORD];
+        record[..4].copy_from_slice(&(segment as u32).to_le_bytes());
+        record[4..].copy_from_slice(hash);
+        // Without the record, the segment is sent again next time.
+        if log.file.lock().expect("log lock").write_all(&record).is_ok() {
+            log.segments.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Nothing of it can be used later.
+    pub fn discard(&self) {
+        if let Some(log) = &self.log {
+            log.useless.store(true, Relaxed);
+        }
+    }
+
+    /// Puts the finished file in its place.
+    pub fn install(mut self, target: &Path) -> Result<()> {
+        // Windows renames only closed files.
+        self.file = None;
+        // From here on, dropping it deletes what is left, also after an error.
+        self.discard();
+        match fs::rename(&self.path, target) {
+            Ok(()) => Ok(()),
+            // Windows refuses to replace read-only files.
+            Err(_) if meta::unprotect(target) => Ok(fs::rename(&self.path, target)?),
+            Err(e) => Err(err!("cannot install {}: {e}", target.display())),
+        }
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // Windows deletes only closed files. After an installation there is
+        // nothing left under this name.
+        self.file = None;
+        match self.log.take() {
+            Some(log) if log.segments.load(Relaxed) > 0 && !log.useless.load(Relaxed) => {}
+            Some(log) => {
+                let _ = fs::remove_file(&self.path);
+                drop(log.file);
+                let _ = fs::remove_file(&log.path);
+            }
+            None => {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Which segments of a file have the hashes from its log.
+fn check(file: &File, size: u64, hashes: &[Option<[u8; 32]>]) -> Vec<bool> {
+    let next = AtomicUsize::new(0);
+    let have: Vec<_> = hashes.iter().map(|_| AtomicBool::new(false)).collect();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(CHECKERS)
+        .min(hashes.iter().flatten().count());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                let mut buf = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(hash) = hashes.get(i) else { return };
+                    let Some(hash) = hash else { continue };
+                    let (offset, len) = segment(size, i as u64);
+                    buf.resize(len as usize, 0);
+                    let ok = read_at(file, &mut buf, offset).is_ok()
+                        && blake3::hash(&buf).as_bytes() == hash;
+                    have[i].store(ok, Relaxed);
+                }
+            });
+        }
+    });
+    have.into_iter().map(AtomicBool::into_inner).collect()
+}
+
+/// Offset and length of a segment of a file.
+pub fn segment(size: u64, index: u64) -> (u64, u64) {
+    let offset = index * SEGMENT;
+    (offset, SEGMENT.min(size - offset))
+}
+
+/// A bit for each segment, for `WANT`.
+pub fn to_bits(have: &[bool]) -> Vec<u8> {
+    have.chunks(8)
+        .map(|bits| {
+            bits.iter()
+                .enumerate()
+                .fold(0, |byte, (i, set)| byte | u8::from(*set) << i)
+        })
+        .collect()
+}
+
+pub fn from_bits(bits: &[u8], count: usize) -> Result<Vec<bool>> {
+    if bits.len() != count.div_ceil(8) {
+        bail!("wrong number of segments");
+    }
+    Ok((0..count).map(|i| bits[i / 8] >> (i % 8) & 1 != 0).collect())
+}
+
+/// Opens a log only if no other process has it open.
+fn open_locked(path: &Path, create: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `append` alone would not allow to cut the file.
+        options.access_mode(0xC000_0000).share_mode(0);
+    }
+    let file = options.open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid file descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
+/// A hidden file next to `target`.
+fn sibling(target: &Path, suffix: &str) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // File systems allow about 255 bytes.
+    if name.len() > 200 {
+        let hash = blake3::hash(name.as_bytes()).to_hex();
+        return target.with_file_name(format!(".{}.{suffix}", &hash[..32]));
+    }
+    target.with_file_name(format!(".{name}.{suffix}"))
+}
+
+/// Whether a file is one of those above. They are never copied.
+pub fn is_temporary(name: &str) -> bool {
+    name.starts_with('.') && [TMP, PART, LOG].iter().any(|s| ends_with(name, s))
+}
+
+/// The name of the file that `name` is an unfinished version of.
+pub fn unfinished(name: &str) -> Option<&str> {
+    let suffix = [PART, LOG].into_iter().find(|s| ends_with(name, s))?;
+    name.strip_prefix('.')?
+        .strip_suffix(suffix)?
+        .strip_suffix('.')
+}
+
+fn ends_with(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix).is_some_and(|n| n.ends_with('.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::write_at;
+
+    #[test]
+    fn continues_with_what_is_intact() {
+        let dir = std::env::temp_dir().join(format!("dsync-partial-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("file");
+        let files = || fs::read_dir(&dir).unwrap().count();
+        let size = 4 * SEGMENT + 5;
+        let id = [1; 32];
+        let write = |t: &Temp, i: u64| {
+            let (offset, len) = segment(size, i);
+            let data = vec![i as u8 + 1; len as usize];
+            write_at(t.file(), &data, offset).unwrap();
+            t.complete(i, blake3::hash(&data).as_bytes());
+        };
+
+        // Nothing complete, nothing left.
+        drop(Temp::resumable(&target, size, &id).unwrap());
+        assert_eq!(files(), 0);
+
+        let t = Temp::resumable(&target, size, &id).unwrap();
+        for i in [0, 2, 4] {
+            write(&t, i);
+        }
+        // Someone else has to use another file.
+        assert!(Temp::resume(&target, size, &id).is_none());
+        let other = Temp::resumable(&target, size, &id).unwrap();
+        assert!(other.log.is_none());
+        drop(other);
+        // Damage after the segment was complete.
+        write_at(t.file(), b"x", 2 * SEGMENT + 9).unwrap();
+        drop(t);
+        assert_eq!(files(), 2);
+
+        // Half a record.
+        let log = sibling(&target, LOG);
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&[7; 9]).unwrap();
+        drop(f);
+        let (t, have) = Temp::resume(&target, size, &id).unwrap();
+        assert_eq!(have, [true, false, false, false, true]);
+        assert_eq!(from_bits(&to_bits(&have), 5).unwrap(), have);
+        write(&t, 1);
+        drop(t);
+        let (t, have) = Temp::resume(&target, size, &id).unwrap();
+        assert_eq!(have, [true, true, false, false, true]);
+        for i in [2, 3] {
+            write(&t, i);
+        }
+        t.install(&target).unwrap();
+        assert_eq!(files(), 1);
+        assert_eq!(fs::metadata(&target).unwrap().len(), size);
+
+        // Leftovers of another version are of no use.
+        let t = Temp::resumable(&target, size, &id).unwrap();
+        write(&t, 0);
+        drop(t);
+        assert!(Temp::resume(&target, size, &[2; 32]).is_none());
+        assert_eq!(files(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn names() {
+        let long = "x".repeat(250);
+        let log = sibling(Path::new(&long), LOG);
+        assert!(log.to_str().unwrap().len() < 100);
+        assert!(is_temporary(log.to_str().unwrap()));
+        assert_eq!(unfinished(".a.b.dsync-part"), Some("a.b"));
+        assert_eq!(unfinished(".a.1-2.dsync-tmp"), None);
+        assert!(is_temporary(".a.1-2.dsync-tmp"));
+        assert!(!is_temporary("a.dsync-tmp") && !is_temporary(".dsync-tmp"));
+    }
+}
