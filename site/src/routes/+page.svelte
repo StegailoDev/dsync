@@ -24,6 +24,10 @@
 	const doc = (slug) => resolve('/docs/[slug]', { slug }) + '/';
 	const benchmarks = resolve('/benchmarks') + '/';
 
+	const PLACES = [
+		['server', 'Another machine', 'Time between a Windows PC and a Linux server, 100 ms apart'],
+		['s3', 'S3', 'Time between a PC and an S3 bucket, over a line of 1 Gbit/s']
+	];
 	const DIRECTIONS = [
 		['push', 'Upload'],
 		['pull', 'Download']
@@ -34,6 +38,7 @@
 		['video/delta', 'Video, changed'],
 		['csv/delta', 'CSV, changed']
 	];
+	let place = $state('server');
 	let direction = $state('push');
 	let which = $state('video/full');
 	let sample = $state(0);
@@ -45,7 +50,7 @@
 
 <Seo
 	title="dsync: fast file sync for Linux and Windows, over QUIC"
-	description="Fast alternative to rsync for machines that are far apart: several connections at once, only the changes are sent. A command, a Rust crate and a C library."
+	description="Fast alternative to rsync for machines that are far apart, and to the AWS CLI for S3: several connections at once, only the changes are sent."
 	data={ABOUT}
 />
 
@@ -56,7 +61,8 @@
 			<div>
 				<p class="lead">
 					dsync is used like rsync, but sends data over several QUIC connections at once. The next time,
-					it sends only what changed.
+					it sends only what changed. It also speaks S3, downloads files, and keeps two directories the
+					same while you work.
 				</p>
 				<p class="links">
 					<a class="main" href={doc('getting-started')}>Get started</a>
@@ -68,6 +74,11 @@
 
 		<figure>
 			<div class="controls">
+				<div class="choice" role="group" aria-label="Between">
+					{#each PLACES as [id, label] (id)}
+						<button aria-pressed={place === id} onclick={() => (place = id)}>{label}</button>
+					{/each}
+				</div>
 				<div class="choice" role="group" aria-label="Direction">
 					{#each DIRECTIONS as [id, label] (id)}
 						<button aria-pressed={direction === id} onclick={() => (direction = id)}>{label}</button>
@@ -79,11 +90,9 @@
 					{/each}
 				</div>
 			</div>
-			<div class="bars"><Bars runs={data.bench[direction][which]} format={seconds} /></div>
+			<div class="bars"><Bars runs={data.bench[place][direction][which]} format={seconds} /></div>
 			<figcaption>
-				<span>
-					Time between a Windows PC and a Linux server, 100 ms apart, median of three runs. Less is better.
-				</span>
+				<span>{PLACES.find(([id]) => id === place)[2]}, median of three runs. Less is better.</span>
 				<a href={benchmarks}>All results, and how to run them yourself</a>
 			</figcaption>
 		</figure>
@@ -134,9 +143,24 @@
 			<h3>Never half a file</h3>
 			<p>
 				The old version stays until the new one is complete and verified. An interrupted transfer
-				breaks nothing.
+				breaks nothing, and large files continue where they were.
 			</p>
 		</article>
+	</section>
+
+	<section class="wrap more">
+		<h2>One command for all of it</h2>
+		<div>
+			{#each data.uses as u (u.title)}
+				<article>
+					<h3>{u.title}</h3>
+					<p>{u.text}</p>
+					<!-- Our own samples, highlighted at build time. -->
+					{@html u.html}
+					<a href={doc('cli') + u.anchor}>{u.link}</a>
+				</article>
+			{/each}
+		</div>
 	</section>
 
 	<section class="wrap use">
@@ -164,8 +188,8 @@
 			<div>
 				<dt>Nothing to configure</dt>
 				<dd>
-					dsync starts its other half over SSH, so it has to be installed there too. If UDP is blocked or
-					slow, it uses TCP or SSH connections instead.
+					dsync starts its other half over SSH, so it has to be installed there too, but not for S3 and
+					downloads. If UDP is blocked or slow, it uses TCP or SSH connections instead.
 				</dd>
 			</div>
 			<div>
@@ -177,7 +201,7 @@
 				<dd>40 to 150 MB on each side for new data in our runs, against 20 to 60 MB.</dd>
 			</div>
 			<div>
-				<dt>One way, contents first</dt>
+				<dt>Contents first</dt>
 				<dd>Owners, ACLs, extended attributes and hard links are not preserved.</dd>
 			</div>
 		</dl>
@@ -322,6 +346,37 @@
 		color: var(--bg);
 		font-weight: 500;
 	}
+	.more {
+		margin-top: clamp(72px, 10vw, 136px);
+	}
+	.more > div {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 44px clamp(32px, 5vw, 64px);
+		margin-top: 32px;
+	}
+	.more article {
+		display: flex;
+		flex-direction: column;
+		padding-top: 18px;
+		border-top: 1px solid var(--line);
+	}
+	.more h3 {
+		font-size: 18px;
+	}
+	.more p {
+		margin-top: 6px;
+		color: var(--soft);
+	}
+	.more article > :global(pre) {
+		margin-block: auto 12px;
+	}
+	.more p + :global(pre) {
+		margin-top: 16px;
+	}
+	.more a {
+		font-weight: 500;
+	}
 	.use {
 		display: grid;
 		grid-template-columns: minmax(0, 4fr) minmax(0, 7fr);
@@ -361,6 +416,7 @@
 		.start,
 		.use,
 		.ideas,
+		.more > div,
 		dl {
 			grid-template-columns: minmax(0, 1fr);
 		}

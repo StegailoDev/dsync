@@ -122,6 +122,10 @@ pre code {
 	margin: 32px 0 10px;
 }
 .prose :not(pre) > code {
+	/* Goes to the next line as a whole: options would break after `--`. */
+	display: inline-block;
+	max-width: 100%;
+	line-height: 1.45;
 	background: var(--raised);
 	border: 1px solid var(--line);
 	border-radius: 5px;

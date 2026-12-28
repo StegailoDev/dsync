@@ -20,27 +20,43 @@
 		['csv/delta', 'CSV, changed', '120 of the 1000 files are slightly older']
 	];
 	const DIRECTIONS = [
-		['push', 'Upload', 'From the PC to the server.'],
-		['pull', 'Download', 'From the server to the PC.']
+		['push', 'Upload'],
+		['pull', 'Download']
+	];
+	const PLACES = [
+		[
+			'server',
+			'To another machine',
+			'Between a Windows PC and a small Linux server, about 100 ms apart over the internet.'
+		],
+		['s3', 'S3', 'Between a PC and a bucket of an S3-compatible storage, over a line of 1 Gbit/s.']
+	];
+	const NOISE = [
+		['push', 'noise/full', 'Upload, new'],
+		['pull', 'noise/full', 'Download, new'],
+		['push', 'noise/delta', 'Upload, over another version'],
+		['pull', 'noise/delta', 'Download, over another version']
 	];
 	let metric = $state('time');
 	const format = $derived(METRICS.find(([id]) => id === metric)[2]);
 </script>
 
 <Seo
-	title="Benchmarks: dsync, rsync, rclone and mutagen compared"
-	description="dsync compared with rsync, rclone and mutagen over the internet: time, memory, CPU and traffic, with raw results and scripts to run it yourself."
+	title="Benchmarks: dsync, rsync, AWS CLI, rclone, mutagen and curl"
+	description="dsync compared with rsync, rclone and mutagen over the internet, with the AWS CLI and s5cmd for S3, and with curl, wget and aria2 for downloads."
 />
 
 <main class="wrap">
 	<header>
 		<h1>Benchmarks</h1>
 		<p class="lead">
-			dsync against rsync, rclone and mutagen between a Windows PC and a small Linux server, about 100 ms
-			apart over the internet. It is well ahead when much new data has to move. For small changes rsync
-			is about as good, and it needs less memory. Every bar is the median of three runs.
+			dsync against rsync, rclone and mutagen between two machines, against the AWS CLI, s5cmd and rclone
+			for S3, and against curl, wget and aria2 for a download. Every bar is the median of three runs.
 		</p>
 		<nav aria-label="On this page">
+			<a href="#server">Another machine</a>
+			<a href="#s3">S3</a>
+			<a href="#link">Downloads</a>
 			<a href="#run-it-yourself">Run it yourself</a>
 			<a href="#raw">Raw results</a>
 			<a href="{REPO}/tree/master/bench">Source code</a>
@@ -56,20 +72,51 @@
 		<span>Less is better.</span>
 	</div>
 
-	{#each DIRECTIONS as [direction, title, note] (direction)}
-		<section aria-labelledby={direction}>
-			<h2 id={direction}>{title}</h2>
+	{#snippet chart(runs, name, what)}
+		<figure>
+			<figcaption><h4>{name}</h4>{what}</figcaption>
+			{#if runs[0]?.[metric] === undefined}
+				<p class="unknown">Not measured: this server is not ours.</p>
+			{:else}
+				<Bars {runs} value={metric} {format} />
+			{/if}
+		</figure>
+	{/snippet}
+
+	{#each PLACES as [place, title, note] (place)}
+		<section aria-labelledby={place}>
+			<h2 id={place}>{title}</h2>
 			<p class="note">{note}</p>
-			<div class="charts">
-				{#each CASES as [id, name, what] (id)}
-					<figure>
-						<figcaption><h3>{name}</h3>{what}</figcaption>
-						<Bars runs={data.bench[direction][id]} value={metric} {format} />
-					</figure>
-				{/each}
-			</div>
+			{#each DIRECTIONS as [direction, name] (direction)}
+				<h3>{name}</h3>
+				<div class="charts">
+					{#each CASES as [id, what, about] (id)}
+						{@render chart(data.bench[place][direction][id], what, about)}
+					{/each}
+				</div>
+			{/each}
+			{#if place === 's3' && data.bench.s3.push['noise/full'].length}
+				<h3>Stress test: pure noise</h3>
+				<p class="note">
+					One file of 1 GiB of random bytes, and another version that has nothing in common with it.
+					Nothing can be compressed or reused, so all the work that dsync does to save time is in vain.
+				</p>
+				<div class="charts">
+					{#each NOISE as [direction, id, what] (what)}
+						{@render chart(data.bench.s3[direction][id], what, '')}
+					{/each}
+				</div>
+			{/if}
 		</section>
 	{/each}
+
+	<section aria-labelledby="link">
+		<h2 id="link">Downloads</h2>
+		<p class="note">One file of 1 GiB from an HTTPS link, over the same line of 1 Gbit/s.</p>
+		<div class="charts">
+			{@render chart(data.bench.link, 'Video', 'One file that does not compress')}
+		</div>
+	</section>
 
 	<div class="prose text">
 		<!-- Sections of docs/benchmarks.md, rendered at build time. -->
@@ -135,7 +182,7 @@
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 44px clamp(32px, 6vw, 72px);
-		margin-top: 28px;
+		margin-top: 24px;
 	}
 	figure {
 		margin: 0;
@@ -147,8 +194,24 @@
 		color: var(--soft);
 		font-size: 15px;
 	}
-	figcaption h3 {
+	section > h2 {
+		/* The page's header and the choice of what is shown stay on top. */
+		scroll-margin-top: 140px;
+	}
+	section > h3 {
+		margin-top: 48px;
+		font-size: 21px;
+	}
+	h4 {
+		margin: 0;
 		color: var(--ink);
+		font-size: 17px;
+		font-weight: 600;
+		line-height: 1.35;
+	}
+	.unknown {
+		color: var(--soft);
+		font-size: 15px;
 	}
 	.text {
 		max-width: 760px;

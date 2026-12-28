@@ -1,21 +1,38 @@
-// All numbers on the site come straight from the benchmark's results.
-import results from '../../../bench/results/2026-12-21-1gib.jsonl?raw';
+// All numbers on the site come straight from the benchmarks' results.
+import server from '../../../bench/results/2026-12-21-1gib.jsonl?raw';
+import s3 from '../../../bench/results/2026-12-27-s3-1gib.jsonl?raw';
 
 /** The published files, also served as they are. */
-export const files = { '2026-12-21-1gib.jsonl': results };
+export const files = { '2026-12-21-1gib.jsonl': server, '2026-12-27-s3-1gib.jsonl': s3 };
 
-const rows = results
-	.trim()
-	.split('\n')
-	.map((line) => JSON.parse(line));
+const parse = (text) =>
+	text
+		.trim()
+		.split('\n')
+		.map((line) => JSON.parse(line));
 
-const TOOLS = [
+const SERVER_TOOLS = [
 	['dsync', 'dsync'],
 	['dsync-ssh', 'dsync over SSH'],
 	['rsync', 'rsync'],
 	['rsync-z', 'rsync -z'],
 	['mutagen', 'mutagen'],
 	['rclone', 'rclone']
+];
+const S3_TOOLS = [
+	['dsync', 'dsync'],
+	['aws', 'aws s3 sync'],
+	['aws-crt', 'aws with CRT'],
+	['aws-cp', 'aws s3 cp'],
+	['s5cmd', 's5cmd'],
+	['rclone', 'rclone']
+];
+const LINK_TOOLS = [
+	['dsync', 'dsync'],
+	['aria2', 'aria2'],
+	['aria2-x10', 'aria2 -x10'],
+	['wget', 'wget'],
+	['curl', 'curl']
 ];
 const CASES = ['video/full', 'csv/full', 'video/delta', 'csv/delta'];
 
@@ -26,9 +43,9 @@ function median(values) {
 }
 
 /** The medians of every tool's runs. */
-function summary(direction, which) {
+function summary(rows, tools, direction, which) {
 	const [dataset, phase] = which.split('/');
-	return TOOLS.flatMap(([tool, label]) => {
+	return tools.flatMap(([tool, label]) => {
 		const runs = rows.filter(
 			(r) => r.tool === tool && r.dataset === dataset && r.direction === direction && r.phase === phase
 		);
@@ -36,20 +53,31 @@ function summary(direction, which) {
 		const failed = runs.find((r) => !r.ok || r.exit !== 0);
 		if (failed) throw new Error(`failed run in results: ${failed.key}`);
 		const of = (value) => median(runs.map(value));
+		const wire = (r) => (direction === 'push' ? r.server.net_rx : r.server.net_tx) / 1e6;
 		return [
 			{
 				label,
 				ours: tool.startsWith('dsync'),
 				time: of((r) => r.wall_s),
 				clientMemory: of((r) => r.client.peak_ws_mb ?? r.client.peak_rss_mb),
-				serverMemory: of((r) => r.server.peak_rss_mb),
-				cpu: of((r) => r.client.cpu_s + r.server.cpu_s),
-				wire: of((r) => (direction === 'push' ? r.server.net_rx : r.server.net_tx) / 1e6)
+				// Nobody can measure this for a storage or a web server.
+				serverMemory: runs[0].server && of((r) => r.server.peak_rss_mb),
+				cpu: of((r) => r.client.cpu_s + (r.server?.cpu_s ?? 0)),
+				wire: of((r) => r.wire_mb ?? wire(r))
 			}
 		];
 	});
 }
 
-const set = (direction) => Object.fromEntries(CASES.map((c) => [c, summary(direction, c)]));
+function set(rows, tools, cases) {
+	const direction = (d) => Object.fromEntries(cases.map((c) => [c, summary(rows, tools, d, c)]));
+	return { push: direction('push'), pull: direction('pull') };
+}
 
-export const bench = { push: set('push'), pull: set('pull') };
+const s3Rows = parse(s3);
+
+export const bench = {
+	server: set(parse(server), SERVER_TOOLS, CASES),
+	s3: set(s3Rows, S3_TOOLS, [...CASES, 'noise/full', 'noise/delta']),
+	link: summary(s3Rows, LINK_TOOLS, 'pull', 'link/full')
+};

@@ -27,7 +27,17 @@ Uploading 1 GiB from a Windows PC to a Linux server over the internet:
 | rclone (sftp) | 57 s | 55 s | 372 s | 72 s |
 | mutagen | 54 s | 13 s | 71 s | 5.2 s |
 
-Medians of three runs, on one network. For small changes rsync is about as good,
+The same data to an S3 bucket, over a line of 1 Gbit/s:
+
+| | video, new | video, changed | CSV, new | CSV, changed |
+|---|---|---|---|---|
+| **dsync** | 11.1 s | **2.8 s** | **10.3 s** | 3.4 s |
+| aws s3 sync | 12.5 s | 11.9 s | 38.6 s | 6.2 s |
+| aws s3 sync, CRT | **10.9 s** | 11.3 s | 15.1 s | 3.6 s |
+| s5cmd | 11.3 s | 13.1 s | **10.3 s** | **2.8 s** |
+| rclone | 34.7 s | 35.3 s | 119.8 s | 15.3 s |
+
+Medians of three runs, on one network each. For small changes rsync is about as good,
 and it uses less memory: see [all results](docs/benchmarks.md), including
 downloads.
 
@@ -37,7 +47,7 @@ downloads.
   one, in a single step.
 * **Continues** after an interruption, and connects again if the connection breaks.
 * **Small changes stay small,** even when they shift the rest of a file.
-* **Native on Windows and Linux,** as one binary of 3 to 4 MB.
+* **Native on Windows and Linux,** as one binary of about 6 MB.
 * **Embeddable**, as a [Rust crate](docs/rust.md) or a [C library](docs/c.md).
 
 ## Install

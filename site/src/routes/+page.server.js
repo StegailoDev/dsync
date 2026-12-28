@@ -60,7 +60,40 @@ if lib.dsync_sync(b"data/", b"backup@host:/srv/data", None, None) != 0:
 	}
 ];
 
+const USES = [
+	{
+		title: 'Keep two directories the same',
+		text: 'Both sides watch their files, and a change arrives within milliseconds plus the time over the network. If the connection breaks, dsync waits until it is back.',
+		code: `dsync watch ./project/ user@server:project/`,
+		link: 'More on both directions',
+		anchor: '#both-directions'
+	},
+	{
+		title: 'S3, in both directions',
+		text: 'Every file is an ordinary object. Of a large file, only the changed parts are transferred, and from bucket to bucket the storage copies by itself.',
+		code: `dsync ./photos/ s3://bucket/photos/
+dsync s3://bucket-a/x/ s3://bucket-b/x/`,
+		link: 'More on S3',
+		anchor: '#s3'
+	},
+	{
+		title: 'Download faster than a browser',
+		text: 'Ten connections for one file, from web and FTP servers. An interrupted download continues, and a checksum makes sure that it is the right file.',
+		code: `dsync https://example.com/image.iso .`,
+		link: 'More on downloads',
+		anchor: '#downloads'
+	},
+	{
+		title: 'See which way is the fastest',
+		text: 'UDP, TCP or SSH, HTTP/1.1, 2 or 3, one connection or many: dsync measures them all. Long transfers try them by themselves.',
+		code: `dsync probe user@server:`,
+		link: 'More on dsync probe',
+		anchor: '#which-way-is-the-fastest'
+	}
+];
+
 export const load = () => ({
-	bench,
+	bench: { server: bench.server, s3: bench.s3 },
+	uses: USES.map(({ code, ...rest }) => ({ ...rest, html: highlight(code, 'sh') })),
 	samples: SAMPLES.map(({ code, lang, ...rest }) => ({ ...rest, html: highlight(code, lang) }))
 });
