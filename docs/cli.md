@@ -1,8 +1,10 @@
 # Command line
 
 ```
-dsync [OPTIONS] SRC DST
-dsync serve --root DIR [OPTIONS]
+dsync [OPTIONS] SRC DST              copy
+dsync watch [OPTIONS] A B            keep both the same until Ctrl-C
+dsync probe [OPTIONS] SRC [DST]      measure which way is the fastest
+dsync serve --root DIR [OPTIONS]     run a daemon
 ```
 
 ## Locations
@@ -12,8 +14,11 @@ dsync serve --root DIR [OPTIONS]
 | `path` | local file or directory |
 | `[user@]host:path` | remote over SSH, using your SSH configuration |
 | `dsync://host[:port]/path` | remote [daemon](#daemon), port 7444 by default |
+| `s3://bucket/path` | [S3](#s3) and everything that speaks its protocol |
+| `http://…`, `https://…` | [a file on a web server](#downloads), only as `SRC` |
+| `ftp://[user:password@]host/path` | a file or directory on an FTP server, only as `SRC` |
 
-At most one side may be remote.
+One of the two must be local, except from S3 to S3.
 
 ## What to copy
 
@@ -62,9 +67,116 @@ files failed.
 | `-j N`, `--jobs N` | files and segments in flight, default 8 |
 | `--connections N` | parallel connections, default 4; [twice as many](how-it-works.md#several-connections) over TCP |
 | `--cc cubic\|bbr` | congestion controller of direct connections |
+| `--retries N` | attempts to connect again, without any progress in between, after a connection broke; default 5 |
 
 Compression turns itself off for data that does not compress, so there is
 rarely a reason to disable it.
+
+If a connection breaks, dsync connects again and goes on. If dsync itself is
+stopped, large files that are not complete stay next to their destination as
+`.dsync-part` files, and the same command continues them.
+
+## Both directions
+
+```sh
+dsync --two-way ./notes/ user@server:notes/     # once
+dsync watch ./project/ user@server:project/     # until Ctrl-C
+```
+
+`--two-way` copies changes and deletions in both directions. dsync remembers
+what was the same on both sides, so that it can tell a new file from one that
+was deleted on the other side.
+
+`dsync watch` does the same for as long as it runs: both sides watch their
+directory, and a change usually arrives a few milliseconds after it was made,
+plus the time over the network. If the connection breaks, dsync waits until it
+is back and goes on. Files that were moved or renamed are moved on the other
+side, too, instead of being copied again.
+
+| option | effect |
+|---|---|
+| `--one-way` | with `watch`: copy only from `A` to `B`; deletions only with `--delete` |
+| `--prefer newer\|src\|dst` | if a file has changed on both sides, copy this version |
+
+Without `--prefer`, a file that has changed on both sides is reported and left
+alone. Nothing else is held up by it.
+
+If one side is suddenly empty, dsync stops instead of emptying the other one.
+`--delete` says that this is what you want.
+
+Between S3 and a directory only `--one-way` is possible. S3 does not tell what
+changes, so `watch` lists it every 30 seconds.
+
+## S3
+
+```sh
+dsync ./photos/ s3://bucket/photos/              # upload
+dsync --delete s3://bucket/photos/ ./photos/     # download, as a mirror
+dsync s3://bucket-a/x/ s3://bucket-b/x/          # from bucket to bucket
+```
+
+Every file is one ordinary object with the same path, which other tools can read.
+Times, permission bits and a BLAKE3 hash are kept in the object's metadata.
+
+Of a large file that has changed, only the parts that are new are transferred, in
+both directions. That works for objects that dsync 0.3 or later has uploaded:
+their metadata says what they consist of.
+
+| option | effect |
+|---|---|
+| `--s3-endpoint URL` | storage other than AWS |
+| `--s3-region REGION` | region of the bucket |
+| `--s3-profile NAME` | section of the AWS configuration files |
+| `--s3-source-endpoint`, `--s3-source-region`, `--s3-source-profile` | the same for `SRC`, if both are in S3 and it differs |
+| `--ignore-existing` | from S3 to S3: copy only what is missing |
+| `--connections N` | requests at the same time |
+
+Keys and settings come from the same places as those of the AWS tools:
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`,
+`AWS_ENDPOINT_URL`, `AWS_PROFILE` and the files in `~/.aws`.
+
+From S3 to S3, the storage copies the objects itself if it can. If both sides are
+in different storages, the contents go through your computer. `--two-way` works
+between buckets as well. Tags, ACLs and storage classes are not copied.
+
+## Downloads
+
+```sh
+dsync https://example.com/image.iso .
+dsync --digest sha256:9f86d0… https://example.com/image.iso ~/Downloads/
+```
+
+A file is loaded over several connections at once, and an interrupted download
+continues where it was. Run the command again, and nothing is loaded if the file
+has not changed.
+
+| option | effect |
+|---|---|
+| `--digest NAME:HEX` | fail unless the file has this checksum: `md5`, `sha1`, `sha256`, `sha512` or `blake3` |
+| `--header 'NAME: VALUE'` | send this header, too; repeatable |
+| `--connections N` | connections for one file, default 10 |
+| `--http VERSION` | `1.1`, `2` or `3` |
+
+Without `--http`, dsync starts with HTTP/1.1. If a file has at least 1 GiB and
+still needs 20 seconds or more, it [tries the others](how-it-works.md#choosing-a-route)
+and stays with the fastest.
+
+## Which way is the fastest?
+
+```sh
+dsync probe ./dataset/ user@server:             # as for this upload
+dsync probe user@server:                        # both directions
+dsync probe https://example.com/image.iso
+```
+
+`dsync probe` sends data for a few seconds in every way it knows and prints a
+table: UDP, TCP and SSH for another machine, HTTP/1.1, 2 and 3 for web servers,
+different numbers of connections for S3 and FTP. If the source is local, it
+also tells how well a sample of it can be compressed. Nothing is written anywhere.
+Use `--json` in scripts.
+
+dsync chooses by itself, so this is for finding out why something is slow, and for
+options such as `--transport` and `--connections`.
 
 ## Remote over SSH
 
@@ -105,8 +217,9 @@ pass the fingerprint that the daemon prints: `--fingerprint HEX`.
 
 ## What is preserved
 
-Contents, modification times, creation times (on Windows), permission bits and
-symlinks (on Unix), empty directories.
+Contents, modification times, permission bits and symlinks (on Unix), creation
+times and the attributes *hidden*, *system* and *read-only* (on Windows), empty
+directories. S3 has no symlinks, so they are skipped there with a warning.
 
 Not preserved: owners, ACLs, extended attributes, hard links, and names that
 are not valid UTF-8. On Windows, symlinks and junctions are skipped with a

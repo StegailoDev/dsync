@@ -1,7 +1,29 @@
 # Changelog
 
-Versions follow [Semantic Versioning](https://semver.org). Before 1.0, both
-ends of a transfer should run the same version.
+Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
+different versions work together.
+
+## 0.3.0
+
+Works together with 0.2.0 on the other side. `watch`, `probe` and `--two-way`
+need 0.3.0 on both.
+
+* **`dsync watch A B`** keeps two directories the same until Ctrl-C, in both
+  directions, also with a remote one. Changes arrive within milliseconds, and it
+  connects again after the connection broke. `--two-way` does the same once.
+* **S3**: `dsync ./photos/ s3://bucket/photos/` and back, with AWS and everything
+  that speaks its protocol. Only the changed parts of large files are transferred.
+  Also from bucket to bucket, in one direction or both.
+* **Downloads** from web and FTP servers over many connections, with `--digest`
+  to check them.
+* **`dsync probe`** measures every way to a place: UDP, TCP and SSH, or HTTP/1.1, 2
+  and 3. Long downloads try the versions of HTTP by themselves and stay with the
+  fastest.
+* Large files continue after an interruption, and dsync connects again if the
+  connection breaks.
+* Creation times and the attributes *hidden*, *system* and *read-only* are copied
+  between Windows computers.
+* After Ctrl-C, temporary files are deleted.
 
 ## 0.2.0
 

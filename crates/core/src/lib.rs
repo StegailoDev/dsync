@@ -1,8 +1,9 @@
 //! dsync: fast, verified, delta-capable file synchronization over QUIC.
 //!
 //! This is the library behind the `dsync` command. It copies a file or a
-//! directory tree one way, between two local paths or between a local path
-//! and a remote one, and transfers only what changed.
+//! directory tree between this computer and another one, S3, or a web or FTP
+//! server, and transfers only what changed. [`watch`] keeps two directories the
+//! same, and [`probe`] tells which way to a place is the fastest.
 //!
 //! ```no_run
 //! use dsync::{Config, Event, Events};
@@ -82,9 +83,10 @@ impl From<error::Error> for Error {
 
 /// Synchronizes `src` into `dst` and blocks until done.
 ///
-/// Each is a local path, `[user@]host:path` or `dsync://host[:port]/path`;
-/// at most one may be remote. As with rsync, `src/` means the contents of
-/// `src`, and `src` the directory itself.
+/// Each is a local path, `[user@]host:path`, `dsync://host[:port]/path` or
+/// `s3://bucket/path`; `src` may also be a URL with `https`, `http` or `ftp`. One
+/// of them must be local, except from S3 to S3. As with rsync, `src/` means the
+/// contents of `src`, and `src` the directory itself.
 ///
 /// Starts its own runtime, so call [`sync_async`] from async code instead.
 pub fn sync(src: &str, dst: &str, cfg: &Config) -> Result<Report> {

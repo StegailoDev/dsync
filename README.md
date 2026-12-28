@@ -3,14 +3,18 @@
 [![crates.io](https://img.shields.io/crates/v/dsync-cli.svg)](https://crates.io/crates/dsync-cli)
 [![docs.rs](https://img.shields.io/docsrs/dsync-core)](https://docs.rs/dsync-core)
 
-Copies files and directory trees to another machine, and next time sends only
-what changed. Used like rsync, but it runs over several QUIC connections at
+Copies files and directory trees to another machine or to S3, and next time sends
+only what changed. Used like rsync, but it runs over several QUIC connections at
 once, which makes a large difference on long-distance links.
 
 ```sh
 dsync -P ./dataset/ user@server:/srv/dataset/   # push
 dsync user@server:/srv/logs/ ./logs/            # pull
 dsync --delete ./site/ user@server:/www/        # mirror
+dsync watch ./project/ user@server:project/     # keep both the same
+dsync ./photos/ s3://bucket/photos/             # to S3, or from it
+dsync https://example.com/image.iso .           # download over 10 connections
+dsync probe user@server:                        # which way is the fastest?
 ```
 
 Uploading 1 GiB from a Windows PC to a Linux server over the internet:
@@ -31,6 +35,7 @@ downloads.
   it uses TCP or SSH connections instead.
 * **Verified.** Every file is checked with BLAKE3 before it replaces the old
   one, in a single step.
+* **Continues** after an interruption, and connects again if the connection breaks.
 * **Small changes stay small,** even when they shift the rest of a file.
 * **Native on Windows and Linux,** as one binary of 3 to 4 MB.
 * **Embeddable**, as a [Rust crate](docs/rust.md) or a [C library](docs/c.md).
@@ -52,7 +57,7 @@ irm https://dsync.stegailo.com/install.ps1 | iex
 Or download any version from the [releases page](https://dsync.stegailo.com/releases/),
 or build it with `cargo install dsync-cli`.
 
-Install it on the remote machine as well.
+Install it on the remote machine as well. S3 and downloads do not need that.
 
 ## Documentation
 
@@ -65,9 +70,8 @@ Install it on the remote machine as well.
 
 The same pages are on the [website](https://dsync.stegailo.com/).
 
-dsync copies one way, and does not preserve owners, ACLs, extended attributes
-or hard links. It is young: until 1.0, use the same version on both ends. If
-the versions do not fit together, dsync says so and copies nothing.
+dsync does not preserve owners, ACLs, extended attributes or hard links. Versions
+from 0.2 on work together; what only one side knows is refused with a message.
 
 ## Development
 

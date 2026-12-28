@@ -23,6 +23,21 @@ same QUIC with the same encryption as over UDP.
 
 `-v` prints which paths were taken, and `--transport` chooses one.
 
+## Choosing a route
+
+`dsync probe` measures all ways to a place and prints a table. A normal transfer
+does not wait for that: it starts with what usually works and tries the rest
+while it is running, so whatever is loaded meanwhile counts.
+
+* **Between two dsyncs** that is UDP first, then TCP or SSH, as described above.
+* **Downloads over HTTPS** start with several HTTP/1.1 connections, because many
+  servers limit each connection. For files from 1 GiB on that need at least 20 more
+  seconds, dsync tries HTTP/3 if the server announces it, and HTTP/2 if the server
+  refused some of the connections. It changes only if that is at least 1.2 times as
+  fast, and gives up early on what is clearly slower.
+* **Compression** is only used between two dsyncs, and only for data that gets
+  smaller by it.
+
 ## Several connections
 
 A session uses four connections by default. Each is its own UDP flow, TCP
@@ -57,6 +72,32 @@ copies the old one while reading it.
 Because the cuts follow the contents, inserting a byte at the start of a file
 moves the following chunks but does not change them.
 
+## Watching
+
+With `dsync watch`, each side keeps an index of its directory and is told by the
+system what changes. The client compares the changes of both sides with what was
+the same before, and has files copied, moved or deleted. A file is only replaced
+or deleted if it is still what the client thinks it is, so an edit that was made
+in the meantime is never lost.
+
+What was the same on both sides is stored in `~/.cache/dsync`
+(`%LOCALAPPDATA%\dsync\cache` on Windows). Without it, dsync would take what was
+deleted on one side for something new on the other.
+
+## S3
+
+Storage of this kind cannot run dsync, so there is nobody on the other side to
+compare files with. Instead, every large object says in its metadata what it
+consists of: up to 56 blocks, each with a hash and with a place in it by which it
+can be recognized. Whoever has another version of the file looks for these blocks
+in it, also at other offsets.
+
+An upload then sends only the parts that are new and has the storage copy the
+others from the object that is there. A download takes them from the local file.
+There is little space for metadata, so a block is large: 19 MiB for a file of 1 GiB.
+Changes that are spread over the whole file touch every block, and then all of it
+is transferred.
+
 ## Writing safely
 
 Every file, or every segment of a large one, carries a BLAKE3 hash. Data is
@@ -65,7 +106,16 @@ permissions, and only then renamed over the old version. An interrupted
 transfer leaves the old file intact. A delta that does not check out is
 repeated as a full copy.
 
+While a large file arrives, a log next to it says which segments are complete, with
+their hashes. After an interruption, dsync checks them and asks only for the rest.
+
 This also means that updating a file needs free space for a second copy of it.
+
+## Versions
+
+Both sides say which version of the protocol and which features they know, and
+use what they have in common. dsync 0.3 works together with 0.2. What only one
+of them knows is left out, or refused with a message, such as `watch`.
 
 ## Security
 

@@ -20,7 +20,7 @@ in `/usr/local/bin` (for root), `~/.local/bin` or `%LOCALAPPDATA%\Programs\dsync
 or directory:
 
 ```sh
-curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.2.0 sh
+curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.3.0 sh
 ```
 
 You can also download an archive from the
@@ -54,7 +54,20 @@ dsync --delete ./site/ user@server:/www/        # mirror
 As with rsync, a trailing slash matters: `src/` copies the *contents* of
 `src`, while `src` copies the directory itself into the destination.
 
-Run the same command again and only changes are sent.
+Run the same command again and only changes are sent. If a transfer was
+interrupted, it continues.
+
+## More than copying once
+
+```sh
+dsync watch ./project/ user@server:project/       # keep both the same until Ctrl-C
+dsync ./photos/ s3://bucket/photos/               # to S3, or from it
+dsync https://example.com/image.iso .             # download, over 10 connections
+dsync probe user@server:                          # which way is the fastest?
+```
+
+All of this is described in [Command line](cli.md#both-directions). S3 and
+downloads need no dsync on the other side.
 
 ## Firewall
 

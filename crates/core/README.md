@@ -1,8 +1,9 @@
 # dsync-core
 
-The library behind [dsync](https://github.com/StegailoDev/dsync): one-way file
+The library behind [dsync](https://github.com/StegailoDev/dsync): file
 synchronization over QUIC that sends only what changed. Works between local
-paths, over SSH, and with a dsync daemon.
+paths, over SSH, with a dsync daemon and with S3, downloads from web and FTP
+servers, and can keep two directories the same.
 
 ```rust,no_run
 let cfg = dsync::Config::default();

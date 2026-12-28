@@ -35,7 +35,13 @@ fn main() -> Result<(), dsync::Error> {
 * A transfer in which some files failed is `Ok`: check `Report::errors()`.
 * `Config::set("jobs", "4")` sets options by the name of the command-line
   flag, for settings that come from a file or a form.
+* `watch` and `watch_async` keep two directories [the same](cli.md#both-directions),
+  in both directions with `cfg.two_way = true`. They return only if something
+  fails for good; to stop earlier, drop the future of `watch_async`.
+* `probe` and `probe_async` measure [which way is the fastest](cli.md#which-way-is-the-fastest).
 * `serve` and `serve_async` run the [daemon](cli.md#daemon) in your process.
+
+Locations may also be in [S3](cli.md#s3) or on a [web or FTP server](cli.md#downloads).
 
 For `[user@]host:path` locations the remote host needs the `dsync` command and
 this one an `ssh` client.
