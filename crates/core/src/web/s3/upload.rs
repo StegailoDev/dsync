@@ -5,7 +5,8 @@ use super::super::payload::{Contents, Range};
 use super::blocks::{self, Match};
 use super::client::{Call, DELETE_AT_ONCE, S3};
 use super::known::{Cache, Started};
-use super::{BULK, Known, Object, PARTS, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
+use super::{BULK, COPIES, Known, Object, PARTS, Place};
+use super::{REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
 use crate::chunk::read_at;
 use crate::err;
 use crate::error::{Error, Result};
@@ -64,7 +65,7 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
         "" => rel.to_string(),
         key => format!("{key}/{rel}"),
     };
-    let needed: usize = tree.entries.iter().map(requests).sum();
+    let needed: usize = tree.entries.iter().map(|e| requests(e, false)).sum();
     let connect = |s3: &Arc<S3>, cache: &Cache| {
         // Without a cache, everything is probably new.
         if cache.is_empty() && !cfg.options.dry_run {
@@ -147,7 +148,8 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     // What takes the longest must not be left for the end.
     let by_size = |(_, e): &(String, Entry)| std::cmp::Reverse(e.size);
     files.make_contiguous().sort_by_key(by_size);
-    let useful: usize = files.iter().map(|(_, e)| requests(e)).sum();
+    let requests = |(key, e): &(String, Entry)| requests(e, remote.contains_key(key));
+    let useful: usize = files.iter().map(requests).sum();
     let most = cfg.web_connections.unwrap_or(REQUESTS_FOR_SMALL);
     let count = useful.clamp(1, most);
     let sender = Arc::new(Sender {
@@ -158,6 +160,7 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
             files,
             most_sending: cfg.web_connections.unwrap_or(REQUESTS),
             most_parts: cfg.web_connections.unwrap_or(PARTS),
+            most_copies: cfg.web_connections.unwrap_or(COPIES),
             ..Queue::default()
         }),
         changed: Notify::new(),
@@ -192,10 +195,11 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     Ok(sender.peak.load(Relaxed))
 }
 
-/// How many requests with data a file may need.
-fn requests(entry: &Entry) -> usize {
+/// How many requests at the same time are useful for a file.
+fn requests(entry: &Entry, has_older: bool) -> usize {
+    let most = if has_older { COPIES } else { PARTS };
     match is_large(entry.size) {
-        true => entry.size.div_ceil(part_size(entry.size)).min(PARTS as u64) as usize,
+        true => entry.size.div_ceil(part_size(entry.size)).min(most as u64) as usize,
         false => 1,
     }
 }
@@ -227,17 +231,21 @@ struct Queue {
     /// Those that are not small, but are sent at once.
     bulk: VecDeque<(String, Entry)>,
     parts: VecDeque<(Arc<Large>, u64)>,
+    /// Parts that the storage has already, and where.
+    copies: VecDeque<(Arc<Large>, u64, u64)>,
     /// Workers that do something.
     busy: usize,
     /// Those that may still add something to the others.
     preparing: usize,
     looking_through: usize,
     sending: usize,
+    copying: usize,
     /// How many parts and files from `bulk` may be sent at the same time. All of
     /// them start at once: connections that join later stay slow for long.
     most_sending: usize,
     /// Those of them that may be parts.
     most_parts: usize,
+    most_copies: usize,
 }
 
 impl Queue {
@@ -246,7 +254,7 @@ impl Queue {
             if self.sending < self.most_parts {
                 if let Some((large, index)) = self.parts.pop_front() {
                     self.sending += 1;
-                    return Some(Work::Part(large, index));
+                    return Some(Work::Part(large, index, None));
                 }
             }
             if let Some((key, entry)) = self.bulk.pop_front() {
@@ -254,7 +262,15 @@ impl Queue {
                 return Some(Work::Bulk(key, entry));
             }
         }
-        if self.looking_through < LOOK_THROUGH && self.parts.len() < PARTS {
+        if self.copying < self.most_copies {
+            if let Some((large, index, from)) = self.copies.pop_front() {
+                self.preparing += 1;
+                self.copying += 1;
+                return Some(Work::Part(large, index, Some(from)));
+            }
+        }
+        let has_enough = self.parts.len() >= PARTS || self.copies.len() >= COPIES;
+        if self.looking_through < LOOK_THROUGH && !has_enough {
             if let Some((key, entry, known)) = self.large.pop_front() {
                 self.preparing += 1;
                 self.looking_through += 1;
@@ -263,7 +279,7 @@ impl Queue {
         }
         // Small files would only slow down the others.
         let is_line_full = !(self.parts.is_empty() && self.bulk.is_empty());
-        if is_line_full && self.busy >= self.most_sending {
+        if is_line_full && self.busy - self.copying >= self.most_sending {
             return None;
         }
         let (key, entry) = self.files.pop_front()?;
@@ -276,6 +292,7 @@ impl Queue {
             && self.large.is_empty()
             && self.bulk.is_empty()
             && self.parts.is_empty()
+            && self.copies.is_empty()
             && self.preparing == 0
     }
 }
@@ -284,7 +301,8 @@ enum Work {
     File(String, Entry),
     Large(String, Entry, Known),
     Bulk(String, Entry),
-    Part(Arc<Large>, u64),
+    /// With the offset in the current object, if the storage is to copy it.
+    Part(Arc<Large>, u64, Option<u64>),
 }
 
 /// A file that is sent in parts.
@@ -295,8 +313,6 @@ struct Large {
     part: u64,
     hashes: Hashes,
     upload: String,
-    /// Where the object has these parts already.
-    old: Vec<Option<u64>>,
     blocks: String,
     old_etag: String,
     etags: Mutex<Vec<Option<String>>>,
@@ -311,13 +327,15 @@ impl Sender {
             let now = self.running.fetch_add(1, Relaxed) + 1;
             self.peak.fetch_max(now, Relaxed);
             let is_large = matches!(work, Work::Large(..));
-            let is_sending = matches!(work, Work::Bulk(..) | Work::Part(..));
+            let is_sending = matches!(work, Work::Bulk(..) | Work::Part(_, _, None));
+            let is_copying = matches!(work, Work::Part(_, _, Some(_)));
             self.do_it(work).await;
             self.running.fetch_sub(1, Relaxed);
             let mut q = self.queue.lock().expect("queue");
             q.busy -= 1;
             q.preparing -= usize::from(!is_sending);
             q.sending -= usize::from(is_sending);
+            q.copying -= usize::from(is_copying);
             q.looking_through -= usize::from(is_large);
             drop(q);
             self.changed.notify_waiters();
@@ -334,9 +352,9 @@ impl Sender {
                 let result = self.at_once(key, &entry).await;
                 (entry.path, result)
             }
-            Work::Part(large, _) if large.failed.load(Relaxed) => return,
-            Work::Part(large, index) => {
-                let result = self.part(&large, index).await;
+            Work::Part(large, ..) if large.failed.load(Relaxed) => return,
+            Work::Part(large, index, from) => {
+                let result = self.part(&large, index, from).await;
                 if result.is_err() && large.failed.swap(true, Relaxed) {
                     return;
                 }
@@ -578,7 +596,6 @@ impl Sender {
             part,
             hashes,
             upload,
-            old: old_parts,
             blocks,
             old_etag: old.map_or(String::new(), |o| o.etag.clone()),
             etags: Mutex::new(etags),
@@ -590,20 +607,26 @@ impl Sender {
             return self.complete(&large).await;
         }
         let mut q = self.queue.lock().expect("queue");
-        let parts = missing.into_iter().map(|i| (large.clone(), i as u64));
-        q.parts.extend(parts);
+        for i in missing {
+            let (large, index) = (large.clone(), i as u64);
+            match old_parts[i] {
+                Some(from) => q.copies.push_back((large, index, from)),
+                None => q.parts.push_back((large, index)),
+            }
+        }
         Ok(())
     }
 
-    async fn part(&self, large: &Arc<Large>, index: u64) -> Result<()> {
+    async fn part(&self, large: &Arc<Large>, index: u64, from: Option<u64>) -> Result<()> {
         let (_, len) = segment(large.entry.size, large.part, index);
-        let copied = match large.old[index as usize] {
-            // Not every storage can do that.
-            Some(from) => self.copy(large, index, from, len).await.ok(),
-            None => None,
-        };
-        let etag = match copied {
-            Some(etag) => {
+        let etag = match from {
+            Some(from) => {
+                let Ok(etag) = self.copy(large, index, from, len).await else {
+                    // Not every storage can do that.
+                    let mut q = self.queue.lock().expect("queue");
+                    q.parts.push_back((large.clone(), index));
+                    return Ok(());
+                };
                 Stats::add(&self.stats.matched_bytes, len);
                 etag
             }
@@ -643,7 +666,7 @@ impl Sender {
     fn is_stuck(&self, start: Instant, taken: u64, len: u64) -> bool {
         let is_last = {
             let q = self.queue.lock().expect("queue");
-            q.parts.is_empty() && q.bulk.is_empty() && q.large.is_empty()
+            q.parts.is_empty() && q.copies.is_empty() && q.bulk.is_empty() && q.large.is_empty()
         };
         let typical = *self.typical.lock().expect("typical");
         let time = start.elapsed().as_secs_f64();

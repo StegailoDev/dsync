@@ -36,6 +36,9 @@ const REQUESTS: usize = 64;
 /// Parts of files to send at the same time. What was sent of those that are not
 /// complete is lost after an interruption.
 const PARTS: usize = 32;
+/// Parts that the storage copies from an older version at the same time. That
+/// takes nothing from the line, only time to wait for answers.
+const COPIES: usize = 128;
 /// With larger files than this, the time goes into the data and not into
 /// waiting for answers.
 const BULK: u64 = 1 << 20;
