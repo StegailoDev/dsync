@@ -39,15 +39,16 @@ Windows 11 PC and a small Linux server over the internet.
 
 ## S3
 
-Measured on 28 December 2026 with dsync 0.4.2, the same data and the bucket of an
-S3-compatible storage, over a line of 1 Gbit/s. 1 GiB takes at least 9 seconds there.
-All 231 runs passed the comparison with the source.
+Measured on 28 December 2026 with dsync 0.4.2, and on the day before with 0.3.0.
+The same data and the bucket of an S3-compatible storage, over a line of 1 Gbit/s.
+1 GiB takes at least 9 seconds there. All runs passed the comparison with the source.
 
 Upload:
 
 | | video, new | video, changed | CSV, new | CSV, changed |
 |---|---|---|---|---|
-| dsync | **10.7 s** | **2.6 s** | **9.8 s** | **2.4 s** |
+| dsync 0.4.2 | **10.7 s** | **2.6 s** | **9.8 s** | **2.4 s** |
+| dsync 0.3.0 | 11.1 s | 2.8 s | 10.3 s | 3.4 s |
 | aws s3 sync | 12.9 s | 12.7 s | 38.7 s | 6.3 s |
 | aws s3 sync, CRT | 10.9 s | 11.1 s | 14.7 s | 4.2 s |
 | aws s3 cp | 12.3 s | 11.7 s | 36.9 s | 56.8 s |
@@ -58,7 +59,8 @@ Download:
 
 | | video, new | video, changed | CSV, new | CSV, changed |
 |---|---|---|---|---|
-| dsync | **10.1 s** | **2.6 s** | **10.8 s** | **2.3 s** |
+| dsync 0.4.2 | **10.1 s** | 2.6 s | **10.8 s** | **2.3 s** |
+| dsync 0.3.0 | **10.1 s** | **2.0 s** | 11.7 s | 2.6 s |
 | aws s3 sync | 12.5 s | 11.3 s | 32.9 s | 4.4 s |
 | aws s3 sync, CRT | 10.7 s | 10.4 s | 14.7 s | 2.8 s |
 | aws s3 cp | 12.7 s | 11.3 s | 31.7 s | 25.3 s |
@@ -71,9 +73,10 @@ is in vain:
 
 | | upload, new | upload, another version | download, new | download, another version |
 |---|---|---|---|---|
-| dsync | **10.8 s** | **11.1 s** | **10.1 s** | **10.1 s** |
+| dsync 0.4.2 | **10.8 s** | 11.1 s | 10.1 s | **10.1 s** |
+| dsync 0.3.0 | 11.1 s | **10.9 s** | **9.9 s** | 10.3 s |
 | aws s3 sync | 11.8 s | 12.1 s | 11.7 s | 11.5 s |
-| aws s3 sync, CRT | 11.3 s | **11.1 s** | 10.8 s | 10.8 s |
+| aws s3 sync, CRT | 11.3 s | 11.1 s | 10.8 s | 10.8 s |
 | aws s3 cp | 12.7 s | 11.5 s | 11.9 s | 11.4 s |
 | s5cmd | 11.8 s | 12.3 s | 10.8 s | 10.8 s |
 | rclone | 33.5 s | 35.1 s | 16.7 s | 12.9 s |
@@ -82,7 +85,8 @@ Memory at the peak, for new data:
 
 | | video, upload | CSV, upload | video, download | CSV, download |
 |---|---|---|---|---|
-| dsync | 94 MB | 146 MB | 177 MB | 267 MB |
+| dsync 0.4.2 | 94 MB | 146 MB | 177 MB | 267 MB |
+| dsync 0.3.0 | 268 MB | 359 MB | 121 MB | 271 MB |
 | aws s3 sync | 220 MB | 248 MB | 171 MB | 216 MB |
 | aws s3 sync, CRT | 495 MB | 323 MB | 293 MB | 177 MB |
 | aws s3 cp | 219 MB | 256 MB | 171 MB | 231 MB |
@@ -93,33 +97,9 @@ Memory at the peak, for new data:
 
 The video through an HTTPS link of the same storage:
 
-| dsync | aria2 `-x10` | aria2 | wget | curl |
-|---|---|---|---|---|
-| 10.4 s | 10.1 s | 15.1 s | 15.5 s | 17.9 s |
-
-## dsync versions
-
-The same runs with S3, with earlier versions of dsync. 0.3.0 was measured on 27
-December 2026, 0.4.1 and 0.4.2 on the day after, not side by side: a few tenths of
-a second mean nothing.
-
-| time | video, new | video, changed | CSV, new | CSV, changed |
-|---|---|---|---|---|
-| upload, 0.3.0 | 11.1 s | 2.8 s | 10.3 s | 3.4 s |
-| upload, 0.4.1 | 10.5 s | 4.4 s | 10.3 s | 2.8 s |
-| upload, 0.4.2 | 10.7 s | 2.6 s | 9.8 s | 2.4 s |
-| download, 0.3.0 | 10.1 s | 2.0 s | 11.7 s | 2.6 s |
-| download, 0.4.1 | 10.1 s | 2.3 s | 11.4 s | 2.8 s |
-| download, 0.4.2 | 10.1 s | 2.6 s | 10.8 s | 2.3 s |
-
-| memory | video, new | video, changed | CSV, new | CSV, changed |
-|---|---|---|---|---|
-| upload, 0.3.0 | 268 MB | 72 MB | 359 MB | 149 MB |
-| upload, 0.4.1 | 94 MB | 32 MB | 122 MB | 76 MB |
-| upload, 0.4.2 | 94 MB | 50 MB | 146 MB | 95 MB |
-| download, 0.3.0 | 121 MB | 56 MB | 271 MB | 129 MB |
-| download, 0.4.1 | 175 MB | 69 MB | 264 MB | 77 MB |
-| download, 0.4.2 | 177 MB | 67 MB | 267 MB | 73 MB |
+| dsync 0.4.2 | dsync 0.3.0 | aria2 `-x10` | aria2 | wget | curl |
+|---|---|---|---|---|---|
+| 10.4 s | 10.3 s | 10.1 s | 15.1 s | 15.5 s | 17.9 s |
 
 ## What to make of it
 
@@ -192,13 +172,14 @@ The round trip to the server took about 100 ms. The server used CUBIC for TCP, a
 with its `sftp` backend, mutagen 0.18.1. All had their default settings apart from
 what the table says.
 
-For S3, the client was the same PC with WSL 2 (Debian). Versions: dsync 0.4.2, AWS CLI
+For S3, the client was the same PC with WSL 2 (Debian). Versions: dsync 0.4.2 and 0.3.0, AWS CLI
 2.44.8, s5cmd 2.3.0, rclone 1.76.1. *CRT* is the AWS CLI with
 `preferred_transfer_client = crt`. The PC was also used for other things during these
 runs, so single runs vary more than usual; the medians are from three rounds in which
 the tools took turns. dsync, s5cmd and the AWS CLI with CRT were measured in the
 afternoon, the other tools in the morning of the same day, when the PC was restarted
-during the second round.
+during the second round. dsync 0.3.0 was measured the day before, so differences of a few
+tenths of a second between the two versions mean nothing.
 
 This is one network: expect other numbers on yours. The runs of dsync were made
 right after those of the other tools. How time,

@@ -57,7 +57,6 @@
 			<a href="#server">Another machine</a>
 			<a href="#s3">S3</a>
 			<a href="#link">Downloads</a>
-			<a href="#versions">dsync versions</a>
 			<a href="#run-it-yourself">Run it yourself</a>
 			<a href="#raw">Raw results</a>
 			<a href="{REPO}/tree/master/bench">Source code</a>
@@ -73,13 +72,13 @@
 		<span>Less is better.</span>
 	</div>
 
-	{#snippet chart(runs, name, what, ordered)}
+	{#snippet chart(runs, name, what)}
 		<figure>
 			<figcaption><h4>{name}</h4>{what}</figcaption>
 			{#if runs[0]?.[metric] === undefined}
 				<p class="unknown">Not measured: this server is not ours.</p>
 			{:else}
-				<Bars {runs} value={metric} {format} {ordered} />
+				<Bars {runs} value={metric} {format} />
 			{/if}
 		</figure>
 	{/snippet}
@@ -118,24 +117,6 @@
 		<div class="charts">
 			{@render chart(data.bench.link, 'Video', 'One file that does not compress')}
 		</div>
-	</section>
-
-	<section aria-labelledby="versions">
-		<h2 id="versions">dsync versions</h2>
-		<p class="note">
-			The same runs with S3, with earlier versions of dsync. 1 GiB takes at least 9 seconds over this
-			line, so new data cannot get much faster. The memory changed more: uploads of new data need less
-			than half of what 0.3.0 took, but a new video needs more on download. The versions were measured
-			on 27 and 28 December 2026, not side by side, so a few tenths of a second mean nothing.
-		</p>
-		{#each DIRECTIONS as [direction, name] (direction)}
-			<h3>{name}</h3>
-			<div class="charts">
-				{#each CASES as [id, what, about] (id)}
-					{@render chart(data.bench.versions[direction][id], what, about, true)}
-				{/each}
-			</div>
-		{/each}
 	</section>
 
 	<div class="prose text">
