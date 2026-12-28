@@ -3,6 +3,14 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
+## 0.4.2
+
+Works together with 0.2.0 and later on the other side.
+
+* A changed large file is uploaded to S3 faster again: the storage copies up to 128 of
+  the parts that did not change at the same time. 0.4.1 had it copy only 32. A changed
+  video of 1 GiB took 2.5 s instead of 3.8 s.
+
 ## 0.4.1
 
 Works together with 0.2.0 and later on the other side.
