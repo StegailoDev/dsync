@@ -94,8 +94,10 @@ void dsync_config_free(dsync_config *config);
  *   times:           since before, such as 7d or 2026-12-31T18:30
  *   text:            exclude exclude-regex header (these are repeatable)
  *                    ssh remote-dsync port token fingerprint digest
- *                    s3-endpoint s3-region s3-profile s3-source-endpoint
- *                    s3-source-region s3-source-profile
+ *                    user (NAME:PASSWORD) bearer
+ *                    s3-access-key s3-secret-key s3-session-token
+ *                    s3-endpoint s3-region s3-profile, and the same with
+ *                    s3-source- for a source in another storage
  *   choices:         transport (auto, direct, tcp, ssh)  cc (cubic, bbr)
  *                    time (either, modified, created)  http (1.1, 2, 3)
  *                    prefer (newer, src, dst)

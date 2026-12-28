@@ -179,16 +179,18 @@ their metadata says what they consist of.
 
 | option | effect |
 |---|---|
+| `--s3-access-key ID`, `--s3-secret-key KEY` | [keys](#logging-in) |
+| `--s3-session-token TOKEN` | goes with temporary keys |
 | `--s3-endpoint URL` | storage other than AWS |
 | `--s3-region REGION` | region of the bucket |
 | `--s3-profile NAME` | section of the AWS configuration files |
-| `--s3-source-endpoint`, `--s3-source-region`, `--s3-source-profile` | the same for `SRC`, if both are in S3 and it differs |
+| `--s3-source-…` | each of these for `SRC`, if both are in S3 and it differs, such as `--s3-source-access-key` |
 | `--ignore-existing` | from S3 to S3: copy only what is missing |
 | `--connections N` | requests at the same time |
 
-Keys and settings come from the same places as those of the AWS tools:
-`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`,
-`AWS_ENDPOINT_URL`, `AWS_PROFILE` and the files in `~/.aws`.
+Without these options, keys and settings come from the same places as those of the
+AWS tools: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+`AWS_REGION`, `AWS_ENDPOINT_URL`, `AWS_PROFILE` and the files in `~/.aws`.
 
 From S3 to S3, the storage copies the objects itself if it can. If both sides are
 in different storages, the contents go through your computer. `--two-way` works
@@ -208,6 +210,8 @@ has not changed.
 | option | effect |
 |---|---|
 | `--digest NAME:HEX` | fail unless the file has this checksum: `md5`, `sha1`, `sha256`, `sha512` or `blake3` |
+| `--user NAME:PASSWORD` | [log in](#logging-in), also to FTP servers |
+| `--bearer TOKEN` | log in with a token |
 | `--header 'NAME: VALUE'` | send this header, too; repeatable |
 | `--connections N` | connections for one file, default 10 |
 | `--http VERSION` | `1.1`, `2` or `3` |
@@ -215,6 +219,27 @@ has not changed.
 Without `--http`, dsync starts with HTTP/1.1. If a file has at least 1 GiB and
 still needs 20 seconds or more, it [tries the others](how-it-works.md#choosing-a-route)
 and stays with the fastest.
+
+## Logging in
+
+| place | options | instead |
+|---|---|---|
+| `s3://` | `--s3-access-key ID --s3-secret-key KEY` | `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or `~/.aws` |
+| `https://` | `--user NAME:PASSWORD` or `--bearer TOKEN` | `https://NAME:PASSWORD@host/…` |
+| `ftp://` | `--user NAME:PASSWORD` | `ftp://NAME:PASSWORD@host/…` |
+| `dsync://` | `--token TOKEN` | `DSYNC_TOKEN` |
+| `host:path` | what your `ssh` does, see `--ssh` | |
+
+```sh
+dsync --s3-endpoint https://s3.example.com \
+  --s3-access-key "$ID" --s3-secret-key "$KEY" ./photos/ s3://bucket/photos/
+dsync --bearer "$TOKEN" https://example.com/private/image.iso .
+```
+
+Other users of the computer may see the options of a running command, and the shell
+remembers them. Where that matters, use the environment variables or `~/.aws`.
+A login is only sent to the server you name, not to others that it redirects to.
+Nothing protects it on the way with `http://` and `ftp://`.
 
 ## Which way is the fastest?
 

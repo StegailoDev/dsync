@@ -5,7 +5,7 @@ use crate::filter::Filter;
 use crate::lanes::Lanes;
 use crate::proto::{Role, T_PROBE};
 use crate::scan::scan_source;
-use crate::session::{Config, Location, Session, TransportMode};
+use crate::session::{Config, Location, Session, TransportMode, check_login};
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
 use crate::{err, misuse, transport, web};
@@ -144,6 +144,7 @@ pub fn json_string(s: &str) -> String {
 pub async fn probe(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> {
     let from = Location::parse(src)?;
     let to = dst.map(Location::parse).transpose()?;
+    check_login(&from, to.as_ref(), cfg)?;
     let (remote, down, up) = match (&from, &to) {
         (Location::Local(_), None) => misuse!("name a remote place, such as host: or a URL"),
         (Location::Local(_), Some(Location::Local(_))) => misuse!("both places are local"),

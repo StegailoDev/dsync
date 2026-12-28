@@ -570,9 +570,9 @@ pub fn status_error(status: StatusCode) -> Error {
     let e = err!("the server answered {status}");
     match status.as_u16() {
         404 | 410 => e.of(ErrorKind::NotFound),
-        401 => e.of(ErrorKind::Authentication).hint(
-            "it wants a login: https://USER:PASSWORD@HOST/... or --header 'Authorization: ...'",
-        ),
+        401 => e
+            .of(ErrorKind::Authentication)
+            .hint("it wants a valid login: --user NAME:PASSWORD or --bearer TOKEN"),
         403 => e.of(ErrorKind::PermissionDenied),
         _ => e.of(ErrorKind::Connection),
     }

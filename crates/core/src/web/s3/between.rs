@@ -154,10 +154,14 @@ fn for_source(cfg: &Config) -> Config {
     if let Some(profile) = &cfg.s3_source_profile {
         out.s3_profile = Some(profile.clone());
         (out.s3_endpoint, out.s3_region) = (None, None);
+        out.s3_keys = Default::default();
     }
     if let Some(endpoint) = &cfg.s3_source_endpoint {
         out.s3_endpoint = Some(endpoint.clone());
         out.s3_region = None;
+    }
+    if !cfg.s3_source_keys.is_empty() {
+        out.s3_keys = cfg.s3_source_keys.clone();
     }
     if let Some(region) = &cfg.s3_source_region {
         out.s3_region = Some(region.clone());

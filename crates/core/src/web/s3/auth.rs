@@ -1,9 +1,10 @@
 //! Credentials, settings and signatures (AWS Signature Version 4).
 
+use super::super::Keys;
 use super::super::http::to_civil;
 use crate::error::Result;
 use crate::wire::hex;
-use crate::{ErrorKind, err};
+use crate::{ErrorKind, err, misuse};
 use ring::{digest, hmac};
 use std::collections::HashMap;
 use std::fmt;
@@ -14,6 +15,24 @@ pub struct Credentials {
     id: String,
     secret: String,
     token: Option<String>,
+}
+
+impl Credentials {
+    fn given(keys: &Keys) -> Result<Option<Self>> {
+        match keys {
+            _ if keys.is_empty() => Ok(None),
+            Keys {
+                access: Some(id),
+                secret: Some(secret),
+                session,
+            } => Ok(Some(Self {
+                id: id.0.clone(),
+                secret: secret.0.clone(),
+                token: session.as_ref().map(|t| t.0.clone()),
+            })),
+            _ => misuse!("--s3-access-key and --s3-secret-key are only useful together"),
+        }
+    }
 }
 
 // The secret must not get into logs.
@@ -33,7 +52,9 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn load(profile: Option<&str>) -> Result<Self> {
+    /// `keys` and `profile` were given as options.
+    pub fn load(keys: &Keys, profile: Option<&str>) -> Result<Self> {
+        let given_keys = Credentials::given(keys)?;
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let given = profile.map(str::to_string).or_else(|| var("AWS_PROFILE"));
         let name = given.clone().unwrap_or_else(|| "default".into());
@@ -71,11 +92,11 @@ impl Settings {
                 token: values.get("aws_session_token").cloned(),
             })
         };
-        let credentials = match profile {
+        let credentials = given_keys.or_else(|| match profile {
             // What was asked for on the command line comes first.
             Some(_) => from_files().or_else(from_vars),
             None => from_vars().or_else(from_files),
-        };
+        });
         let setting = |vars: [&str; 2], name: &str| {
             let from_vars = || vars.iter().find_map(|name| var(name));
             let from_files = || values.get(name).cloned();
@@ -232,6 +253,20 @@ mod tests {
         let (_, value) = headers.last().unwrap();
         let expected = "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543";
         assert!(value.ends_with(expected), "{value}");
+    }
+
+    #[test]
+    fn takes_given_keys() {
+        use super::super::super::Secret;
+        let key = |s: &str| Some(Secret(s.into()));
+        let mut keys = Keys::default();
+        assert!(Credentials::given(&keys).unwrap().is_none());
+        keys.access = key("id");
+        assert!(Credentials::given(&keys).is_err());
+        keys.secret = key("confidential");
+        let given = Credentials::given(&keys).unwrap().unwrap();
+        assert_eq!((&given.id[..], &given.secret[..]), ("id", "confidential"));
+        assert!(!format!("{keys:?} {given:?}").contains("confidential"));
     }
 
     #[test]

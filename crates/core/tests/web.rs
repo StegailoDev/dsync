@@ -46,6 +46,8 @@ fn noise(len: usize) -> Vec<u8> {
 struct Site {
     data: Vec<u8>,
     ranges: bool,
+    /// The header `Authorization` must have this value.
+    login: Option<&'static str>,
     /// Does not tell how long the file is.
     chunked: bool,
     etag: Mutex<String>,
@@ -70,6 +72,7 @@ impl Site {
         Self {
             data,
             ranges: true,
+            login: None,
             chunked: false,
             etag: Mutex::new("\"one\"".into()),
             limit: usize::MAX,
@@ -126,6 +129,10 @@ impl Site {
             }
             if open > self.limit {
                 write!(out, "HTTP/1.1 503 Busy\r\ncontent-length: 0\r\n\r\n")?;
+                continue;
+            }
+            if self.login.is_some() && headers.get("authorization").map(|v| &v[..]) != self.login {
+                write!(out, "HTTP/1.1 401 No\r\ncontent-length: 0\r\n\r\n")?;
                 continue;
             }
             let etag = self.etag.lock().unwrap().clone();
@@ -348,6 +355,53 @@ fn continues_unless_the_file_changed() {
     *site.etag.lock().unwrap() = "\"two\"".into();
     let r = dsync::sync(&url, &t.arg("in/"), &cfg).unwrap();
     assert_eq!(r.receiver.matched_bytes, 0);
+}
+
+/// On every connection, and in place of what is in the URL.
+#[test]
+fn logs_in_to_web_servers() {
+    let t = TempDir::new("web-login");
+    for (option, value, wrong, header) in [
+        ("user", "me:pass:word", "me:pass", "Basic bWU6cGFzczp3b3Jk"),
+        ("bearer", "abc.def-1", "abc", "Bearer abc.def-1"),
+    ] {
+        let mut site = Site::new(noise(40 << 20));
+        site.login = Some(header);
+        site.pause = Duration::from_millis(5);
+        let (site, url) = site.start();
+        let url = url.replace("http://", "http://someone:else@");
+        for value in [None, Some(wrong)] {
+            let (mut cfg, _) = config();
+            if let Some(value) = value {
+                cfg.set(option, value).unwrap();
+            }
+            let e = dsync::sync(&url, &t.arg("in/"), &cfg).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Authentication, "{e}");
+            assert!(e.hint().unwrap().contains("--bearer"));
+        }
+        let (mut cfg, _) = config();
+        cfg.set(option, value).unwrap();
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("pass:word") && !shown.contains("abc.def"));
+        site.peak.store(0, SeqCst);
+        let r = fetch(&site, &url, &t, &cfg);
+        assert_eq!(r.receiver.files_transferred, 1);
+        assert!(site.peak.load(SeqCst) > 1);
+        fs::remove_dir_all(t.arg("in")).unwrap();
+    }
+    let (mut cfg, _) = config();
+    let e = cfg.set("user", "topsecret").unwrap_err();
+    assert!(!e.to_string().contains("topsecret"), "{e}");
+    cfg.set("bearer", "x").unwrap();
+    for (place, hint) in [
+        ("dsync://127.0.0.1:1/x", "--token"),
+        ("s3://bucket/x", "--s3-access-key"),
+        ("ftp://127.0.0.1:1/x", ""),
+    ] {
+        let e = dsync::sync(place, &t.arg("in"), &cfg).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Usage, "{e}");
+        assert!(e.hint().unwrap_or_default().contains(hint), "{e:?}");
+    }
 }
 
 #[test]
@@ -585,6 +639,10 @@ fn copies_directories_from_ftp() {
         let wrong = url.replace("se%20cret", "wrong");
         let e = dsync::sync(&wrong, &t.arg("whole/"), &cfg).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Authentication, "{e}");
+        let mut login = cfg.clone();
+        login.set("user", "me:se cret").unwrap();
+        let r = dsync::sync(&format!("{wrong}/top.txt"), &t.arg("login/"), &login);
+        assert_eq!(r.unwrap().receiver.files_transferred, 1);
 
         // Everything there is from January 2024.
         for (option, copied) in [("before", 3), ("since", 0)] {

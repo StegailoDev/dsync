@@ -4,6 +4,7 @@ use super::digest::Digest;
 use super::fetch::{FIRST_REQUEST, Item, Pool};
 use super::ftp;
 use super::http::{self, Answer, Client, Conn, Protocol, Url, header};
+use super::login::{self, Login};
 use super::route;
 use super::s3;
 use super::source::{Body, Connection, Source, parse_range};
@@ -42,7 +43,8 @@ pub async fn s3_sync(src: &Location, dst: &Location, cfg: &Config) -> Result<Rep
 
 /// Downloads a file.
 pub async fn download(url: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    let url = Url::parse(url)?;
+    let mut url = Url::parse(url)?;
+    Login::apply(cfg.login.as_ref(), &mut url)?;
     let work = async |stats: Arc<Stats>| match url.scheme.as_str() {
         "ftp" => ftp::download(&url, dst, cfg, &stats).await,
         _ => download_http(&url, dst, cfg, &stats).await,
@@ -82,8 +84,7 @@ async fn with_report(
 
 async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -> Result<usize> {
     let client = Client::default();
-    let mut headers = cfg.headers.clone();
-    headers.extend(url.authorization());
+    let headers = login::headers(cfg, url);
     // The answer already brings data and tells the size. If the server knows
     // ranges, more connections help with the rest.
     let protocol = Protocol::Http1;

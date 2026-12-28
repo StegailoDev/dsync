@@ -13,6 +13,8 @@ both.
   the two times. Also for S3, web and FTP servers.
 * **`--ignore-regex`** leaves out paths by a regular expression. `--ignore` and
   `--ignore-path` are new names for `--exclude`.
+* **Logging in with options**: `--s3-access-key` and `--s3-secret-key` for S3,
+  `--user` and `--bearer` for web and FTP servers.
 * **Errors** say what is wrong, where, and what may help. A mistyped option gets a
   suggestion, and usage errors always end with status 2.
 * **For scripts and agents**: with `--json`, everything on stdout is JSON, one event

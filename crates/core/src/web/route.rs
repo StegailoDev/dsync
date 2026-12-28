@@ -2,6 +2,7 @@
 
 use super::ftp::Ftp;
 use super::http::{self, Answer, Client, Protocol, Url, header};
+use super::login::{self, Login};
 use super::s3::{Place, S3};
 use super::source::{Failure, Source, parse_range};
 use super::{CONNECTIONS, fetch};
@@ -109,13 +110,13 @@ async fn speed(pool: &Pool, other: f64) -> f64 {
 
 /// Loads parts of a file in different ways and tells how fast that is.
 pub async fn probe_url(url: &str, cfg: &Config) -> Result<Vec<Route>> {
-    let url = Url::parse(url)?;
+    let mut url = Url::parse(url)?;
+    Login::apply(cfg.login.as_ref(), &mut url)?;
     if url.scheme == "ftp" {
         return probe_ftp(url, cfg).await;
     }
     let client = Client::default();
-    let mut headers = cfg.headers.clone();
-    headers.extend(url.authorization());
+    let headers = login::headers(cfg, &url);
     let mut all = headers.clone();
     all.push(("range".into(), "bytes=0-0".into()));
     let (at, _, response) = client.get(&url, Protocol::Http1, &all).await?;

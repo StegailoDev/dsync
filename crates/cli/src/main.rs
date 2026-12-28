@@ -122,7 +122,9 @@ Transfer:
       --retries N          attempts to reconnect without progress after a
                            connection broke (default 5)
 
-Downloads from web servers:
+Downloads from web and FTP servers:
+      --user NAME:PASSWORD  log in
+      --bearer TOKEN       log in to a web server with a token
       --connections N      connections per file (default 10)
       --digest NAME:HEX    fail unless the file has this md5, sha1, sha256, sha512
                            or blake3 checksum
@@ -131,9 +133,14 @@ Downloads from web servers:
                            long are loaded with whichever is the fastest
 
 S3:
+      --s3-access-key ID, --s3-secret-key KEY
+                           default: $AWS_ACCESS_KEY_ID and $AWS_SECRET_ACCESS_KEY,
+                           then ~/.aws
+      --s3-session-token TOKEN  if the keys are temporary
       --s3-endpoint URL    storage other than AWS
       --s3-region REGION   region of the bucket
       --s3-profile NAME    section of the AWS configuration files
+      --s3-source-access-key, --s3-source-secret-key, --s3-source-session-token,
       --s3-source-endpoint, --s3-source-region, --s3-source-profile
                            the same for SRC if both are in S3 and it differs
 
@@ -226,6 +233,7 @@ impl Args {
 /// Long options that take a value, with the name of the setting.
 const WITH_VALUE: &[(&str, &str)] = &[
     ("after", "since"),
+    ("bearer", "bearer"),
     ("before", "before"),
     ("cc", "cc"),
     ("compress-level", "compress-level"),
@@ -244,17 +252,24 @@ const WITH_VALUE: &[(&str, &str)] = &[
     ("prefer", "prefer"),
     ("remote-dsync", "remote-dsync"),
     ("retries", "retries"),
+    ("s3-access-key", "s3-access-key"),
     ("s3-endpoint", "s3-endpoint"),
     ("s3-profile", "s3-profile"),
     ("s3-region", "s3-region"),
+    ("s3-secret-key", "s3-secret-key"),
+    ("s3-session-token", "s3-session-token"),
+    ("s3-source-access-key", "s3-source-access-key"),
     ("s3-source-endpoint", "s3-source-endpoint"),
     ("s3-source-profile", "s3-source-profile"),
     ("s3-source-region", "s3-source-region"),
+    ("s3-source-secret-key", "s3-source-secret-key"),
+    ("s3-source-session-token", "s3-source-session-token"),
     ("since", "since"),
     ("ssh", "ssh"),
     ("time", "time"),
     ("token", "token"),
     ("transport", "transport"),
+    ("user", "user"),
 ];
 
 const SWITCHES: &[&str] = &[

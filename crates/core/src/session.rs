@@ -170,6 +170,11 @@ pub struct Config {
     /// Leave files alone that exist in the destination, even if they differ.
     /// Only between two places in S3.
     pub ignore_existing: bool,
+    /// Options `s3-access-key`, `s3-secret-key` and `s3-session-token`.
+    pub(crate) s3_keys: crate::web::Keys,
+    pub(crate) s3_source_keys: crate::web::Keys,
+    /// Options `user` and `bearer`.
+    pub(crate) login: Option<crate::web::Login>,
     /// What to download with. Otherwise that is tried if it takes long.
     pub(crate) http: Option<crate::web::Protocol>,
     /// What a downloaded file must have.
@@ -226,6 +231,9 @@ impl Default for Config {
             prefer: None,
             ignore_existing: false,
             headers: Vec::new(),
+            s3_keys: Default::default(),
+            s3_source_keys: Default::default(),
+            login: None,
             http: None,
             digest: None,
         }
@@ -242,6 +250,11 @@ impl Config {
         let count = || {
             let count = value.parse::<usize>();
             count.map_err(|_| err!("expected a number, got {value:?}"))
+        };
+        let secret = || match value.trim() {
+            // Such as from a variable that is not set.
+            "" => Err(err!("it is empty")),
+            value => Ok(crate::web::Secret(value.into())),
         };
         let mut apply = || -> Result<()> {
             let o = &mut self.options;
@@ -301,6 +314,14 @@ impl Config {
                 "s3-source-endpoint" => self.s3_source_endpoint = Some(value.into()),
                 "s3-source-region" => self.s3_source_region = Some(value.into()),
                 "s3-source-profile" => self.s3_source_profile = Some(value.into()),
+                "s3-access-key" => self.s3_keys.access = Some(secret()?),
+                "s3-secret-key" => self.s3_keys.secret = Some(secret()?),
+                "s3-session-token" => self.s3_keys.session = Some(secret()?),
+                "s3-source-access-key" => self.s3_source_keys.access = Some(secret()?),
+                "s3-source-secret-key" => self.s3_source_keys.secret = Some(secret()?),
+                "s3-source-session-token" => self.s3_source_keys.session = Some(secret()?),
+                "user" => self.login = Some(crate::web::Login::basic(value)?),
+                "bearer" => self.login = Some(crate::web::Login::bearer(value)?),
                 "two-way" => self.two_way = flag()?,
                 "ignore-existing" => self.ignore_existing = flag()?,
                 "prefer" => {
@@ -505,9 +526,28 @@ struct Link {
     progress: bool,
 }
 
+/// `--user` and `--bearer` would be of no use for other places.
+pub(crate) fn check_login(src: &Location, dst: Option<&Location>, cfg: &Config) -> Result<()> {
+    if cfg.login.is_none() || matches!(src, Location::Web(_)) {
+        return Ok(());
+    }
+    let hint = match (src, dst) {
+        (Location::S3(_), _) | (_, Some(Location::S3(_))) => {
+            "S3 needs --s3-access-key and --s3-secret-key"
+        }
+        (Location::Daemon { .. }, _) | (_, Some(Location::Daemon { .. })) => {
+            "a dsync daemon needs --token"
+        }
+        _ => "SSH uses its own keys and settings, see --ssh",
+    };
+    let e = err!("--user and --bearer are for downloads from web and FTP servers");
+    Err(e.of(ErrorKind::Usage).hint(hint))
+}
+
 pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let src = Location::parse_inner(src)?;
     let dst = Location::parse_inner(dst)?;
+    check_login(&src, Some(&dst), cfg)?;
     match (&src, &dst) {
         (Location::Web(url), Location::Local(path)) => {
             return crate::web::download(url, path, cfg).await;

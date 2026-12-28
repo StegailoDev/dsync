@@ -48,7 +48,7 @@ impl Reply {
         match self.code {
             530 => e
                 .of(ErrorKind::Authentication)
-                .hint("a login goes into the URL: ftp://USER:PASSWORD@HOST/..."),
+                .hint("it wants a valid login: --user NAME:PASSWORD"),
             550 => e.of(ErrorKind::NotFound),
             _ => e,
         }

@@ -57,6 +57,7 @@ pub async fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     if cfg.options.dry_run {
         misuse!("watching cannot be tried without changing anything; see --two-way");
     }
+    crate::session::check_login(&src, Some(&dst), cfg)?;
     match (&src, &dst) {
         (Location::Web(_), _) | (_, Location::Web(_)) => misuse!("web servers cannot be watched"),
         (Location::S3(_), _) | (_, Location::S3(_)) => places::watch(&src, &dst, cfg).await,

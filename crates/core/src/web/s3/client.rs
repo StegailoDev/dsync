@@ -58,7 +58,7 @@ fn said(code: &str, message: &str) -> Error {
         "AccessDenied" => e.of(ErrorKind::PermissionDenied),
         "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "ExpiredToken" | "InvalidToken" => e
             .of(ErrorKind::Authentication)
-            .hint("the storage does not accept these AWS credentials; is it the right profile?"),
+            .hint("are these keys for this storage? See also --s3-endpoint and --s3-profile"),
         "NoSuchKey" => e.of(ErrorKind::NotFound),
         "QuotaExceeded" => e.of(ErrorKind::DiskFull),
         _ => e,
@@ -132,7 +132,7 @@ pub fn plain_etag(s: &str) -> String {
 
 impl S3 {
     pub fn new(place: Place, cfg: &Config) -> Result<Self> {
-        let settings = Settings::load(cfg.s3_profile.as_deref())?;
+        let settings = Settings::load(&cfg.s3_keys, cfg.s3_profile.as_deref())?;
         let endpoint = cfg.s3_endpoint.clone().or(settings.endpoint);
         let endpoint = endpoint.map(|e| match e.contains("://") {
             true => Url::parse(&e),
@@ -282,12 +282,13 @@ impl S3 {
         let message = xml::text(&body, "Message").unwrap_or_default();
         let error = match (code.as_str(), status.as_u16()) {
             ("NoSuchBucket", _) => no_bucket(&self.place),
-            ("", 403) if self.credentials.is_none() => {
-                err!("access denied, and no AWS credentials were found")
+            ("" | "AccessDenied", 403) if self.credentials.is_none() => {
+                err!("access denied, and no keys were found")
                     .of(ErrorKind::Authentication)
                     .hint(
-                        "set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or name a section of \
-                         ~/.aws/credentials with --s3-profile",
+                        "give --s3-access-key and --s3-secret-key, set AWS_ACCESS_KEY_ID and \
+                         AWS_SECRET_ACCESS_KEY, or name a section of ~/.aws/credentials with \
+                         --s3-profile",
                     )
             }
             ("", _) => http::status_error(status),
