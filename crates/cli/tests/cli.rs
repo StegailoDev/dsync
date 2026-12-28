@@ -446,8 +446,8 @@ fn older_versions() {
     let version = Command::new(&old).arg("--version").output().unwrap();
     if stdout(&version).starts_with("dsync 0.2.") {
         let options = ["watch", "--remote-dsync", &old];
-        let o = t.command(&options).args([&t.arg("src"), &remote]);
-        let o = o.output().unwrap();
+        let mut watch = t.command(&options);
+        let o = watch.args([&t.arg("src"), &remote]).output().unwrap();
         let text = String::from_utf8_lossy(&o.stderr);
         assert!(
             !o.status.success() && text.contains("0.3 or later"),

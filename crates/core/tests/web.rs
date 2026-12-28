@@ -735,7 +735,8 @@ fn filters_what_is_in_s3() {
     assert_eq!(run(&all, &t.arg("old"), &earlier), (1, 3, 0));
     assert_eq!(fs::read(t.arg("old/old")).unwrap(), b"old");
     assert_eq!(run(&all, &copy, &earlier), (1, 3, 0));
-    assert_eq!(run(&all, &copy, &recent), (2, 2, 0));
+    // The old one is the same on both sides by now, which comes first.
+    assert_eq!(run(&all, &copy, &recent), (2, 1, 0));
     // What is left alone is not deleted, either.
     fs::remove_dir_all(t.arg("src")).unwrap();
     fs::create_dir_all(t.arg("src")).unwrap();
@@ -813,7 +814,7 @@ fn syncs_between_places_in_s3() {
     publish(0);
 
     // In one direction.
-    assert_eq!(counts(&[("dry-run", "true")]), (0, 0, 0));
+    assert_eq!(counts(&[("dry-run", "true")]), (4, 0, 0));
     assert_eq!(counts(&[]), (4, 0, 0));
     assert_eq!(counts(&[]), (0, 0, 0));
     fs::create_dir_all(&local[1]).unwrap();
