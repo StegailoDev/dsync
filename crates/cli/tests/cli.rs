@@ -444,7 +444,8 @@ fn older_versions() {
     let remote = format!("me@test:{}", t.arg("remote"));
     // It cannot do everything, and says so.
     let version = Command::new(&old).arg("--version").output().unwrap();
-    if stdout(&version).starts_with("dsync 0.2.") {
+    let is = |start: &str| stdout(&version).starts_with(start);
+    if is("dsync 0.2.") {
         let options = ["watch", "--remote-dsync", &old];
         let mut watch = t.command(&options);
         let o = watch.args([&t.arg("src"), &remote]).output().unwrap();
@@ -461,10 +462,14 @@ fn older_versions() {
         .output()
         .unwrap();
     let text = stdout(&o);
-    assert!(
-        text.contains("\"code\":\"incompatible\"") && text.contains("0.4 or later"),
-        "{text}"
-    );
+    if is("dsync 0.2.") || is("dsync 0.3.") {
+        assert!(
+            text.contains("\"code\":\"incompatible\"") && text.contains("0.4 or later"),
+            "{text}"
+        );
+    } else {
+        check(&o);
+    }
     // What it says about an error is passed on.
     let o = t
         .command(&old_server)
@@ -472,7 +477,8 @@ fn older_versions() {
         .output()
         .unwrap();
     let text = stdout(&o);
-    assert!(text.contains("does not exist"), "{text}");
+    let missing = ["does not exist", "there is no file or directory"];
+    assert!(missing.iter().any(|m| text.contains(m)), "{text}");
     for (client, server) in [(DSYNC, old.as_str()), (&old, DSYNC)] {
         for transport in ["ssh", "direct", "tcp"] {
             let dir = t.arg("remote");
