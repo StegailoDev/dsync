@@ -130,13 +130,21 @@ impl Ui {
             s.last_bytes = p.bytes_done;
             s.last_time = p.elapsed;
         }
-        let line = progress_line(&p, s.rate, self.tty);
+        let rate = match s.rate {
+            0.0 => p.bytes_done as f64 / p.elapsed.as_secs_f64().max(0.001),
+            rate => rate,
+        };
+        let line = progress_line(&p, rate, self.tty);
         let mut err = std::io::stderr().lock();
         if self.tty {
             let width = line.chars().count();
             let pad = s.width.saturating_sub(width);
             s.width = width;
-            let _ = write!(err, "\r{line}{}", " ".repeat(pad));
+            let _ = match knows_sequences() {
+                // Without wrapping, so that it stays one line in a narrow window.
+                true => write!(err, "\r\x1b[?7l{line}\x1b[K\x1b[?7h"),
+                false => write!(err, "\r{line}{}", " ".repeat(pad)),
+            };
         } else {
             let _ = writeln!(err, "{line}");
         }
@@ -170,7 +178,7 @@ fn progress_line(p: &Progress, rate: f64, bar: bool) -> String {
     );
     let left = p.bytes_total.saturating_sub(p.bytes_done) as f64;
     if p.list_complete && left > 0.0 && rate > 0.0 {
-        let left = Duration::from_secs_f64((left / rate).min(1e7));
+        let left = Duration::from_secs_f64((left / rate).ceil().min(1e7));
         line += &format!("  {} left", human_time(left));
     }
     line
@@ -239,19 +247,27 @@ fn has_colors() -> bool {
     static COLORS: OnceLock<bool> = OnceLock::new();
     *COLORS.get_or_init(|| {
         let unwanted = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        !unwanted && knows_sequences()
+    })
+}
+
+/// Whether stderr is a terminal that understands escape sequences.
+fn knows_sequences() -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    *KNOWN.get_or_init(|| {
         let dumb = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
-        !unwanted && !dumb && std::io::stderr().is_terminal() && terminal_knows_colors()
+        !dumb && std::io::stderr().is_terminal() && enable_sequences()
     })
 }
 
 #[cfg(not(windows))]
-fn terminal_knows_colors() -> bool {
+fn enable_sequences() -> bool {
     true
 }
 
 /// Older consoles have to be asked to.
 #[cfg(windows)]
-fn terminal_knows_colors() -> bool {
+fn enable_sequences() -> bool {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     unsafe extern "system" {
@@ -322,7 +338,10 @@ fn print_line(text: &str) {
 fn clear(status: &mut Status) {
     if status.width > 0 {
         let mut err = std::io::stderr().lock();
-        let _ = write!(err, "\r{}\r", " ".repeat(status.width));
+        let _ = match knows_sequences() {
+            true => write!(err, "\r\x1b[K"),
+            false => write!(err, "\r{}\r", " ".repeat(status.width)),
+        };
         let _ = err.flush();
         status.width = 0;
     }

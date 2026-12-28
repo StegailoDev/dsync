@@ -50,6 +50,9 @@ pub const T_JOIN: u8 = 11;
 pub const T_NOTE: u8 = 12;
 pub const NOTE_FILE: u8 = 0;
 pub const NOTE_DELETED: u8 = 1;
+/// No other files will be wanted, except to try again. Since 0.4; older versions
+/// skip notes they do not know.
+pub const NOTE_PLANNED: u8 = 2;
 
 /// Receiver -> sender: a part of a signature that did not come with its `WANT`
 /// because the old version of the file is still being read.

@@ -195,6 +195,11 @@ pub async fn run_sender(
                     .clone();
                 Stats::add(&stats.files_planned, 1);
                 Stats::add(&stats.bytes_planned, entry.size);
+                if stats.files_planned.load(Relaxed) == stats.files.load(Relaxed) {
+                    // There are no others. The note may come much later, as
+                    // starting to send waits for a turn.
+                    stats.list_done.store(true, Relaxed);
+                }
                 let abs = abs_path(&entry)?;
                 let whole = want.check.is_none() && want.sig.is_none();
                 let segments = if whole && entry.size > 2 * SEGMENT {
@@ -259,6 +264,7 @@ pub async fn run_sender(
                 let mut d = Dec::new(&buf);
                 match d.u8()? {
                     NOTE_FILE => events.emit(Event::File(d.str()?)),
+                    NOTE_PLANNED => stats.list_done.store(true, Relaxed),
                     NOTE_DELETED => events.emit(Event::Deleted(d.str()?)),
                     _ => {}
                 }

@@ -565,6 +565,10 @@ pub async fn run_receiver(
         for planner in planners {
             expected += planner.await??;
         }
+        let mut note = Frame::new(T_NOTE);
+        note.u8(NOTE_PLANNED);
+        // If that fails, it is noticed below.
+        let _ = ctrl_tx.send(note.finish()).await;
 
         let mut completed = 0u64;
         while completed < expected {

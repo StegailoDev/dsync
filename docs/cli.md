@@ -232,7 +232,7 @@ and stays with the fastest.
 
 ```sh
 dsync --s3-endpoint https://s3.example.com \
-  --s3-access-key "$ID" --s3-secret-key "$KEY" ./photos/ s3://bucket/photos/
+  --s3-access-key "$ID" --s3-secret-key "$KEY" ./photos/ s3://bucket/
 dsync --bearer "$TOKEN" https://example.com/private/image.iso .
 ```
 
