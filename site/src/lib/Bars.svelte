@@ -1,7 +1,7 @@
 <script>
-	// One bar per tool, the best first.
-	let { runs, value = 'time', format } = $props();
-	const rows = $derived([...runs].sort((a, b) => a[value] - b[value]));
+	// One bar per tool, the best first unless `ordered` says to keep the order.
+	let { runs, value = 'time', format, ordered = false } = $props();
+	const rows = $derived(ordered ? runs : [...runs].sort((a, b) => a[value] - b[value]));
 	const longest = $derived(Math.max(...rows.map((r) => r[value])));
 </script>
 

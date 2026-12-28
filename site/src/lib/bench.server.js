@@ -1,14 +1,22 @@
 // All numbers on the site come straight from the benchmarks' results.
 import server from '../../../bench/results/2026-12-21-1gib.jsonl?raw';
 import s3 from '../../../bench/results/2026-12-28-s3-1gib.jsonl?raw';
+import older from '../../../bench/results/2026-12-28-s3-1gib-older-dsync.jsonl?raw';
 
 /** The published files, also served as they are. */
-export const files = { '2026-12-21-1gib.jsonl': server, '2026-12-28-s3-1gib.jsonl': s3 };
+export const files = {
+	'2026-12-21-1gib.jsonl': server,
+	'2026-12-28-s3-1gib.jsonl': s3,
+	'2026-12-28-s3-1gib-older-dsync.jsonl': older
+};
+
+/** The version in `s3`. Its predecessors are in `older`. */
+const CURRENT = '0.4.2';
 
 /** What was measured, and when. */
 export const measured = {
 	server: 'dsync 0.2.0, 21 December 2026',
-	s3: 'dsync 0.4.2, 28 December 2026'
+	s3: `dsync ${CURRENT}, 28 December 2026`
 };
 
 const parse = (text) =>
@@ -63,7 +71,7 @@ function summary(rows, tools, direction, which) {
 		return [
 			{
 				label,
-				ours: tool.startsWith('dsync'),
+				ours: tool.startsWith('dsync') || tool === CURRENT,
 				time: of((r) => r.wall_s),
 				clientMemory: of((r) => r.client.peak_ws_mb ?? r.client.peak_rss_mb),
 				// Nobody can measure this for a storage or a web server.
@@ -82,8 +90,16 @@ function set(rows, tools, cases) {
 
 const s3Rows = parse(s3);
 
+/** dsync's own runs with S3, as if every version was a tool. The oldest first. */
+const versionRows = [
+	...parse(older),
+	...s3Rows.filter((r) => r.tool === 'dsync').map((r) => ({ ...r, version: CURRENT }))
+].map((r) => ({ ...r, tool: r.version }));
+const VERSIONS = [...new Set(versionRows.map((r) => r.version))].map((v) => [v, `dsync ${v}`]);
+
 export const bench = {
 	server: set(parse(server), SERVER_TOOLS, CASES),
 	s3: set(s3Rows, S3_TOOLS, [...CASES, 'noise/full', 'noise/delta']),
+	versions: set(versionRows, VERSIONS, CASES),
 	link: summary(s3Rows, LINK_TOOLS, 'pull', 'link/full')
 };

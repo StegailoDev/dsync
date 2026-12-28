@@ -97,6 +97,30 @@ The video through an HTTPS link of the same storage:
 |---|---|---|---|---|
 | 10.4 s | 10.1 s | 15.1 s | 15.5 s | 17.9 s |
 
+## dsync versions
+
+The same runs with S3, with earlier versions of dsync. 0.3.0 was measured on 27
+December 2026, 0.4.1 and 0.4.2 on the day after, not side by side: a few tenths of
+a second mean nothing.
+
+| time | video, new | video, changed | CSV, new | CSV, changed |
+|---|---|---|---|---|
+| upload, 0.3.0 | 11.1 s | 2.8 s | 10.3 s | 3.4 s |
+| upload, 0.4.1 | 10.5 s | 4.4 s | 10.3 s | 2.8 s |
+| upload, 0.4.2 | 10.7 s | 2.6 s | 9.8 s | 2.4 s |
+| download, 0.3.0 | 10.1 s | 2.0 s | 11.7 s | 2.6 s |
+| download, 0.4.1 | 10.1 s | 2.3 s | 11.4 s | 2.8 s |
+| download, 0.4.2 | 10.1 s | 2.6 s | 10.8 s | 2.3 s |
+
+| memory | video, new | video, changed | CSV, new | CSV, changed |
+|---|---|---|---|---|
+| upload, 0.3.0 | 268 MB | 72 MB | 359 MB | 149 MB |
+| upload, 0.4.1 | 94 MB | 32 MB | 122 MB | 76 MB |
+| upload, 0.4.2 | 94 MB | 50 MB | 146 MB | 95 MB |
+| download, 0.3.0 | 121 MB | 56 MB | 271 MB | 129 MB |
+| download, 0.4.1 | 175 MB | 69 MB | 264 MB | 77 MB |
+| download, 0.4.2 | 177 MB | 67 MB | 267 MB | 73 MB |
+
 ## What to make of it
 
 * **dsync is well ahead for new data** when one connection cannot fill the
