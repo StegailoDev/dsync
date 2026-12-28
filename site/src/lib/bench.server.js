@@ -8,7 +8,7 @@ export const files = { '2026-12-21-1gib.jsonl': server, '2026-12-28-s3-1gib.json
 /** What was measured, and when. */
 export const measured = {
 	server: 'dsync 0.2.0, 21 December 2026',
-	s3: 'dsync 0.4.1, 28 December 2026'
+	s3: 'dsync 0.4.2, 28 December 2026'
 };
 
 const parse = (text) =>

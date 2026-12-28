@@ -32,10 +32,10 @@ The same data to an S3 bucket, over a line of 1 Gbit/s:
 
 | | video, new | video, changed | CSV, new | CSV, changed |
 |---|---|---|---|---|
-| **dsync** | **10.5 s** | **4.4 s** | **10.3 s** | **2.8 s** |
+| **dsync** | **10.7 s** | **2.6 s** | **9.8 s** | **2.4 s** |
 | aws s3 sync | 12.9 s | 12.7 s | 38.7 s | 6.3 s |
-| aws s3 sync, CRT | 11.3 s | 11.3 s | 14.7 s | 3.6 s |
-| s5cmd | 14.1 s | 12.3 s | **10.3 s** | **2.8 s** |
+| aws s3 sync, CRT | 10.9 s | 11.1 s | 14.7 s | 4.2 s |
+| s5cmd | 14.3 s | 13.1 s | 11.1 s | 3.0 s |
 | rclone | 36.8 s | 38.0 s | 117.7 s | 22.1 s |
 
 Medians of three runs, on one network each. For small changes rsync is about as good,
