@@ -92,7 +92,7 @@
 			</div>
 			<div class="bars"><Bars runs={data.bench[place][direction][which]} format={seconds} /></div>
 			<figcaption>
-				<span>{PLACES.find(([id]) => id === place)[2]}, median of three runs. Less is better.
+				<span>{PLACES.find(([id]) => id === place)[2]}, median of at least three runs. Less is better.
 					{data.measured[place]}.</span>
 				<a href={benchmarks}>All results, and how to run them yourself</a>
 			</figcaption>

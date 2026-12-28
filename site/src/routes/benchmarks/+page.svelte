@@ -51,7 +51,7 @@
 		<h1>Benchmarks</h1>
 		<p class="lead">
 			dsync against rsync, rclone and mutagen between two machines, against the AWS CLI, s5cmd and rclone
-			for S3, and against curl, wget and aria2 for a download. Every bar is the median of three runs.
+			for S3, and against curl, wget and aria2 for a download. Every bar is the median of at least three runs.
 		</p>
 		<nav aria-label="On this page">
 			<a href="#server">Another machine</a>
@@ -86,7 +86,12 @@
 	{#each PLACES as [place, title, note] (place)}
 		<section aria-labelledby={place}>
 			<h2 id={place}>{title}</h2>
-			<p class="note">{note} Measured with {data.measured[place]}.</p>
+			<p class="note">
+				{note} Measured with {data.measured[place]}.
+				{#if place === 's3'}
+					Both versions downloaded the changed video ten times, in turns.
+				{/if}
+			</p>
 			{#each DIRECTIONS as [direction, name] (direction)}
 				<h3>{name}</h3>
 				<div class="charts">

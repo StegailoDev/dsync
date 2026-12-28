@@ -10,7 +10,7 @@ with curl, wget and aria2. Two datasets of 1 GiB each:
 *New* means that the destination was empty. *Changed* means that the
 destination had a slightly older version. After every run the destination was
 compared with the source by hash; all runs passed. The tables show the median of
-three runs.
+three runs, unless it says otherwise.
 
 Upload and download were measured on 21 December 2026 with dsync 0.2.0, between a
 Windows 11 PC and a small Linux server over the internet.
@@ -59,8 +59,8 @@ Download:
 
 | | video, new | video, changed | CSV, new | CSV, changed |
 |---|---|---|---|---|
-| dsync 0.4.2 | **10.1 s** | 2.6 s | **10.8 s** | **2.3 s** |
-| dsync 0.3.0 | **10.1 s** | **2.0 s** | 11.7 s | 2.6 s |
+| dsync 0.4.2 | **10.1 s** | **2.2 s** | **10.8 s** | **2.3 s** |
+| dsync 0.3.0 | **10.1 s** | 2.4 s | 11.7 s | 2.6 s |
 | aws s3 sync | 12.5 s | 11.3 s | 32.9 s | 4.4 s |
 | aws s3 sync, CRT | 10.7 s | 10.4 s | 14.7 s | 2.8 s |
 | aws s3 cp | 12.7 s | 11.3 s | 31.7 s | 25.3 s |
@@ -179,7 +179,10 @@ runs, so single runs vary more than usual; the medians are from three rounds in 
 the tools took turns. dsync, s5cmd and the AWS CLI with CRT were measured in the
 afternoon, the other tools in the morning of the same day, when the PC was restarted
 during the second round. dsync 0.3.0 was measured the day before, so differences of a few
-tenths of a second between the two versions mean nothing.
+tenths of a second between the two versions mean nothing. For the download of the changed
+video, three runs varied more than the versions differed, so its time and CPU time come
+from ten more runs of each version on 28 December, in turns: 1.9 to 3.3 s with 0.3.0 and
+2.0 to 3.4 s with 0.4.2. They are equally fast, but 0.4.2 needs about twice the CPU time.
 
 This is one network: expect other numbers on yours. The runs of dsync were made
 right after those of the other tools. How time,
