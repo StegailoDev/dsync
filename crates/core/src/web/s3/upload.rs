@@ -120,7 +120,13 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     stats.list_done.store(true, Relaxed);
 
     let small = files.iter().filter(|(_, e)| !is_large(e.size)).count();
-    let count = small.clamp(REQUESTS, REQUESTS_FOR_SMALL);
+    // Parts that the storage copies itself need time, but nothing else. What is
+    // sent has to wait for memory in any case.
+    let may_copy = |(key, e): &(String, Entry)| is_large(e.size) && remote.contains_key(key);
+    let count = match files.iter().any(may_copy) {
+        true => REQUESTS_FOR_SMALL,
+        false => small.clamp(REQUESTS, REQUESTS_FOR_SMALL),
+    };
     let count = cfg.web_connections.unwrap_or(count);
     let sender = Arc::new(Sender {
         cache: Mutex::new(Cache::load(&scope)),
