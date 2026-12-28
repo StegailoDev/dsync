@@ -3,7 +3,9 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
-## Unreleased
+## 0.4.1
+
+Works together with 0.2.0 and later on the other side.
 
 * **S3 is faster**, above all with many small files: up to 256 requests at the same
   time, and connections that are open before they are needed. Long listings are read in
