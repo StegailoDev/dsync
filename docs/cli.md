@@ -7,9 +7,11 @@ dsync probe [OPTIONS] SRC [DST]      measure which way is the fastest
 dsync serve --root DIR [OPTIONS]     run a daemon
 ```
 
-## Locations
+`dsync -h` shows what is often used, `dsync --help` everything.
 
-| location | meaning |
+## Places
+
+| place | meaning |
 |---|---|
 | `path` | local file or directory |
 | `[user@]host:path` | remote over SSH, using your SSH configuration |
@@ -27,7 +29,11 @@ One of the two must be local, except from S3 to S3.
 | `-n`, `--dry-run` | list what would be transferred and deleted, change nothing |
 | `-c`, `--checksum` | compare contents instead of size and modification time |
 | `--delete` | delete destination entries that are missing from the source |
-| `--exclude PATTERN` | leave matching paths alone on both sides; repeatable |
+| `--ignore PATTERN` | leave [matching paths](#which-files) alone; repeatable |
+| `--ignore-regex REGEX` | the same with a regular expression; repeatable |
+| `--since TIME` | only files created or modified [since then](#by-time) |
+| `--before TIME` | only files neither created nor modified since then |
+| `--time modified\|created\|either` | what `--since` and `--before` look at; default `either` |
 | `-W`, `--whole-file` | never use delta transfer |
 | `--no-perms` | do not copy permission bits |
 | `--fsync` | flush every file to disk before installing it |
@@ -38,7 +44,25 @@ that dsync cannot list is not a directory that is gone.
 `-n` together with `-c` lists every file whose contents would have to be
 compared, because the comparison itself is skipped.
 
-### Exclude patterns
+## Which files
+
+```sh
+dsync --ignore node_modules/ --ignore '*.log' ./work/ user@server:work/
+dsync --ignore-regex '\.(tmp|bak)$' ./work/ user@server:work/
+
+# What is new this week
+dsync --since 7d ./photos/ s3://bucket/photos/
+
+# What nobody has touched since December
+dsync --before 2026-12-01 ./photos/ user@nas:photos/
+```
+
+What is left out is never deleted at the destination, not even with `--delete`. A file
+has to pass all of these options.
+
+### By name
+
+`--ignore PATTERN`, also spelled `--ignore-path` or `--exclude`:
 
 * `*` matches anything but `/`, `**` also matches `/`, `?` matches one
   character.
@@ -47,6 +71,34 @@ compared, because the comparison itself is skipped.
   `docs/**/draft?.md`, `/build`.
 * A trailing `/` matches directories only: `node_modules/`.
 
+`--ignore-regex REGEX`, also spelled `--exclude-regex`, looks for a regular
+expression anywhere in the path from the top of the tree, such as
+`docs/old/draft.md`. The path of a directory ends with `/`. Use `^` and `$` for the
+whole path, and `(?i)` to ignore case.
+
+If a directory is ignored, so is everything in it.
+
+### By time
+
+`TIME` is one of these:
+
+| | |
+|---|---|
+| `30m`, `12h`, `7d`, `2w`, `1d12h` | so long ago |
+| `today`, `yesterday`, `now` | the beginning of the day, or this moment |
+| `2026-12-31`, `2026-12-31T18:30` | local time |
+| `2026-12-31T18:30Z`, `…+03:00` | UTC or another time zone |
+| `@1798675200` | seconds since 1970 |
+
+`--since` and `--before` together choose a period. By default, they look at both the
+time of the last modification and that of the creation: a file that was copied here
+yesterday counts as new, even if it was modified years ago. `--time modified` looks at
+the modification only. Where creation times are not known, as on web and FTP servers
+or some file systems, only the modification counts.
+
+Directories are created even if all files in them are left out. `watch` and
+`--two-way` do not know these two options.
+
 ## Output
 
 | option | effect |
@@ -54,10 +106,13 @@ compared, because the comparison itself is skipped.
 | `-P`, `--progress` | show progress |
 | `-v`, `--verbose` | list transferred and deleted files and how it connected |
 | `-q`, `--quiet` | print nothing but errors |
-| `--json` | print the final report as one line of JSON on stdout |
+| `--json` | print nothing but JSON on stdout, see [Scripts and agents](automation.md) |
 
 Exit status: `0` success, `1` failure, `2` usage error, `23` finished but some
-files failed.
+files failed, `130` interrupted.
+
+Errors say what went wrong and, if possible, what may help. They are colored in a
+terminal, unless `NO_COLOR` is set.
 
 ## Transfer
 

@@ -3,6 +3,30 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
+## 0.4.0
+
+Works together with 0.2.0 and 0.3.0 on the other side. The new filters need 0.4.0 on
+both.
+
+* **By time**: `--since 7d` copies only files created or modified in the last week,
+  `--before 2026-12-31` only those not touched since then. `--time` chooses between
+  the two times. Also for S3, web and FTP servers.
+* **`--ignore-regex`** leaves out paths by a regular expression. `--ignore` and
+  `--ignore-path` are new names for `--exclude`.
+* **Errors** say what is wrong, where, and what may help. A mistyped option gets a
+  suggestion, and usage errors always end with status 2.
+* **For scripts and agents**: with `--json`, everything on stdout is JSON, one event
+  per line, including errors with a code that does not change. See
+  [Scripts and agents](https://dsync.stegailo.com/docs/automation/).
+* A new progress line with the time left, colors for errors and warnings, a short
+  `-h` and a complete `--help`.
+* A directory in the place of a file no longer stops the whole transfer. With `-n`,
+  the summary counts what would be done.
+* `--delete` keeps files that are excluded even if the directory around them is gone
+  in the source.
+* Rust: `Error::kind()` and `Error::hint()`. C: `dsync_last_error_code()`,
+  `dsync_last_error_hint()`, and `files_ignored` in `dsync_report`.
+
 ## 0.3.0
 
 Works together with 0.2.0 on the other side. `watch`, `probe` and `--two-way`

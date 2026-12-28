@@ -11,6 +11,7 @@ once, which makes a large difference on long-distance links.
 dsync -P ./dataset/ user@server:/srv/dataset/   # push
 dsync user@server:/srv/logs/ ./logs/            # pull
 dsync --delete ./site/ user@server:/www/        # mirror
+dsync --since 7d ./photos/ user@nas:photos/     # only what is new this week
 dsync watch ./project/ user@server:project/     # keep both the same
 dsync ./photos/ s3://bucket/photos/             # to S3, or from it
 dsync https://example.com/image.iso .           # download over 10 connections
@@ -48,6 +49,7 @@ downloads.
 * **Continues** after an interruption, and connects again if the connection breaks.
 * **Small changes stay small,** even when they shift the rest of a file.
 * **Native on Windows and Linux,** as one binary of about 6 MB.
+* **For scripts and agents**: [JSON events, stable error codes, hints](docs/automation.md).
 * **Embeddable**, as a [Rust crate](docs/rust.md) or a [C library](docs/c.md).
 
 ## Install
@@ -73,6 +75,7 @@ Install it on the remote machine as well. S3 and downloads do not need that.
 
 * [Getting started](docs/getting-started.md)
 * [Command line](docs/cli.md)
+* [Scripts and agents](docs/automation.md)
 * [Rust library](docs/rust.md)
 * [C library](docs/c.md)
 * [How it works](docs/how-it-works.md)

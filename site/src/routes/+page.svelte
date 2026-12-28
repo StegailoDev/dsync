@@ -157,7 +157,7 @@
 					<p>{u.text}</p>
 					<!-- Our own samples, highlighted at build time. -->
 					{@html u.html}
-					<a href={doc('cli') + u.anchor}>{u.link}</a>
+					<a href={doc(u.slug ?? 'cli') + (u.anchor ?? '')}>{u.link}</a>
 				</article>
 			{/each}
 		</div>

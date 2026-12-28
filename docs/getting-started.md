@@ -20,7 +20,7 @@ in `/usr/local/bin` (for root), `~/.local/bin` or `%LOCALAPPDATA%\Programs\dsync
 or directory:
 
 ```sh
-curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.3.0 sh
+curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.4.0 sh
 ```
 
 You can also download an archive from the
@@ -54,6 +54,15 @@ dsync --delete ./site/ user@server:/www/        # mirror
 As with rsync, a trailing slash matters: `src/` copies the *contents* of
 `src`, while `src` copies the directory itself into the destination.
 
+Leave out what you do not need, by name or by time:
+
+```sh
+dsync --ignore node_modules/ --ignore '*.log' ./work/ user@server:work/
+dsync --since 7d ./photos/ user@nas:photos/       # only what is new this week
+```
+
+[Which files](cli.md#which-files) has all the ways to choose.
+
 Run the same command again and only changes are sent. If a transfer was
 interrupted, it continues.
 
@@ -66,7 +75,8 @@ dsync https://example.com/image.iso .             # download, over 10 connection
 dsync probe user@server:                          # which way is the fastest?
 ```
 
-All of this is described in [Command line](cli.md#both-directions). S3 and
+All of this is described in [Command line](cli.md#both-directions), and how to use it
+from programs in [Scripts and agents](automation.md). S3 and
 downloads need no dsync on the other side.
 
 ## Firewall

@@ -1,6 +1,6 @@
 //! Downloads from a small web server that can misbehave.
 
-use dsync::{Config, Event, Events, Report};
+use dsync::{Config, ErrorKind, Event, Events, Report};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -351,6 +351,21 @@ fn continues_unless_the_file_changed() {
 }
 
 #[test]
+fn looks_at_the_time_of_a_link() {
+    let t = TempDir::new("when");
+    // From 1994.
+    let (site, url) = Site::new(noise(1 << 20)).start();
+    let (mut cfg, _) = config();
+    cfg.set("since", "2000-01-01").unwrap();
+    let r = dsync::sync(&url, &t.arg("in/"), &cfg).unwrap();
+    let counts = |r: &Report| (r.receiver.files_transferred, r.sender.files_ignored);
+    assert_eq!(counts(&r), (0, 1));
+    assert!(!fs::exists(t.arg("in/big file.bin")).unwrap());
+    cfg.set("since", "1990-01-01").unwrap();
+    assert_eq!(counts(&fetch(&site, &url, &t, &cfg)), (1, 0));
+}
+
+#[test]
 fn names_checksums_and_errors() {
     let t = TempDir::new("names");
     let (site, url) = Site::new(noise(3 << 20)).start();
@@ -372,6 +387,7 @@ fn names_checksums_and_errors() {
 
     let e = dsync::sync(&format!("{base}/missing"), &t.arg(""), &config().0).unwrap_err();
     assert!(e.to_string().contains("404"), "{e}");
+    assert_eq!(e.kind(), ErrorKind::NotFound);
     assert!(dsync::sync(&t.arg("as.bin"), &url, &config().0).is_err());
 }
 
@@ -562,7 +578,23 @@ fn copies_directories_from_ftp() {
         assert!(fs::read(t.arg("renamed")).unwrap() == big);
         assert_eq!(one("%2Fhome/top.txt", "whole/").unwrap().errors(), 0);
         assert_eq!(fs::read(t.arg("whole/top.txt")).unwrap(), b"top");
-        assert!(one("missing", "whole/").is_err());
+        assert_eq!(
+            one("missing", "whole/").unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        let wrong = url.replace("se%20cret", "wrong");
+        let e = dsync::sync(&wrong, &t.arg("whole/"), &cfg).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Authentication, "{e}");
+
+        // Everything there is from January 2024.
+        for (option, copied) in [("before", 3), ("since", 0)] {
+            let mut cfg = cfg.clone();
+            cfg.set(option, "2025-01-01").unwrap();
+            let r = dsync::sync(&format!("{url}/pub/"), &t.arg(option), &cfg).unwrap();
+            assert_eq!((r.receiver.files_transferred, r.errors()), (copied, 0));
+            // Two are left out by name or time, or all four.
+            assert_eq!(r.sender.files_ignored, 4 - copied, "{option}");
+        }
     }
 }
 
@@ -658,6 +690,64 @@ fn copies_to_and_from_s3() {
 
 /// Like `copies_to_and_from_s3`. If `DSYNC_TEST_S3_SOURCE` is the name of a
 /// profile, the first place is in the bucket `DSYNC_TEST_S3_SOURCE_PLACE` there.
+/// By the time of the files, not that of the objects.
+#[test]
+#[ignore = "needs a storage in DSYNC_TEST_S3"]
+fn filters_what_is_in_s3() {
+    let t = TempDir::new("s3-filters");
+    let place = std::env::var("DSYNC_TEST_S3").unwrap();
+    let place = |name: &str| format!("{place}/dsync-filter-{}/{name}/", std::process::id());
+    fs::create_dir_all(t.arg("src/sub")).unwrap();
+    for path in ["old", "new", "sub/new", "sub/new.log"] {
+        fs::write(t.arg("src/") + path, path).unwrap();
+    }
+    let year = Duration::from_secs(365 * 86400);
+    let old = fs::File::options()
+        .append(true)
+        .open(t.arg("src/old"))
+        .unwrap();
+    old.set_modified(std::time::SystemTime::now() - year)
+        .unwrap();
+    drop(old);
+    let run = |from: &str, to: &str, options: &[(&str, &str)]| {
+        let (mut cfg, _) = config();
+        cfg.set("time", "modified").unwrap();
+        for (name, value) in options {
+            cfg.set(name, value).unwrap();
+        }
+        let r = dsync::sync(from, to, &cfg).unwrap();
+        assert_eq!(r.errors(), 0);
+        (
+            r.receiver.files_transferred,
+            r.sender.files_ignored,
+            r.receiver.files_deleted,
+        )
+    };
+    let src = t.arg("src/");
+    let (all, some, copy) = (place("all"), place("some"), place("copy"));
+    let recent = [("since", "7d"), ("exclude-regex", r"\.log$")];
+    let earlier = [("before", "7d")];
+    // There, down, and from one place to another.
+    assert_eq!(run(&src, &some, &recent), (2, 2, 0));
+    assert_eq!(run(&src, &all, &[]), (4, 0, 0));
+    assert_eq!(run(&all, &t.arg("new"), &recent), (2, 2, 0));
+    assert!(!fs::exists(t.arg("new/old")).unwrap());
+    assert_eq!(run(&all, &t.arg("old"), &earlier), (1, 3, 0));
+    assert_eq!(fs::read(t.arg("old/old")).unwrap(), b"old");
+    assert_eq!(run(&all, &copy, &earlier), (1, 3, 0));
+    assert_eq!(run(&all, &copy, &recent), (2, 2, 0));
+    // What is left alone is not deleted, either.
+    fs::remove_dir_all(t.arg("src")).unwrap();
+    fs::create_dir_all(t.arg("src")).unwrap();
+    let delete = ("delete", "true");
+    let recent = [recent[0], recent[1], delete];
+    assert_eq!(run(&src, &all, &recent).2, 2);
+    assert_eq!(run(&all, &t.arg("rest"), &[]).0, 2);
+    for place in [&all, &some, &copy] {
+        run(&src, place, &[delete]);
+    }
+}
+
 #[test]
 #[ignore = "needs a storage in DSYNC_TEST_S3"]
 fn syncs_between_places_in_s3() {

@@ -62,6 +62,14 @@ if lib.dsync_sync(b"data/", b"backup@host:/srv/data", None, None) != 0:
 
 const USES = [
 	{
+		title: 'Only what you need',
+		text: 'Leave files out by name, by regular expression or by time: what is new this week, or what nobody has touched since December.',
+		code: `dsync --since 7d ./photos/ user@nas:photos/
+dsync --ignore node_modules/ ./work/ user@nas:work/`,
+		link: 'All ways to choose files',
+		anchor: '#which-files'
+	},
+	{
 		title: 'Keep two directories the same',
 		text: 'Both sides watch their files, and a change arrives within milliseconds plus the time over the network. If the connection breaks, dsync waits until it is back.',
 		code: `dsync watch ./project/ user@server:project/`,
@@ -89,6 +97,13 @@ dsync s3://bucket-a/x/ s3://bucket-b/x/`,
 		code: `dsync probe user@server:`,
 		link: 'More on dsync probe',
 		anchor: '#which-way-is-the-fastest'
+	},
+	{
+		title: 'Made for scripts and agents, too',
+		text: 'One JSON object per line, error codes that do not change, and hints that say what to do next.',
+		code: `dsync --json --dry-run ./site/ user@server:/var/www`,
+		link: 'Scripts and agents',
+		slug: 'automation'
 	}
 ];
 

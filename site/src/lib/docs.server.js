@@ -9,6 +9,7 @@ const files = import.meta.glob('../../../docs/*.md', { query: '?raw', import: 'd
 const ABOUT = {
 	'getting-started': 'Install dsync on Linux and Windows, send the first directory to another machine and get it back.',
 	cli: 'All options of the dsync command: what is copied, compared and deleted, how the two sides connect, and exit codes.',
+	automation: 'Run dsync from scripts, CI and AI agents: one JSON object per line, exit codes, stable error codes and recipes.',
 	rust: 'Use dsync from a Rust program: add the crate, sync directories, follow the progress and handle errors.',
 	c: 'Use dsync from C, Python and other languages through its C library: build, link, call.',
 	'how-it-works': 'How dsync works inside: QUIC over UDP, TCP or SSH, several connections, content-defined chunks, safe replacement of files.'
@@ -70,6 +71,9 @@ function toHtml(slug, source) {
 	});
 	return { html: marked.parse(source), sections };
 }
+
+/** Some pages as they are written, for programs that read text. */
+export const texts = (...slugs) => slugs.map((slug) => sources[slug].trim()).join('\n\n');
 
 export const render = (slug) => ({ slug, title: titleOf(slug), description: ABOUT[slug], ...toHtml(slug, sources[slug]) });
 

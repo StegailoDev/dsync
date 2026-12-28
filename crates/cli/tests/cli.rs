@@ -441,20 +441,19 @@ fn older_versions() {
         .collect();
     fs::write(t.0.join("src/sub/a.txt"), "hello").unwrap();
     let source = |data: &[u8]| fs::write(t.0.join("src/big.bin"), data).unwrap();
-    // It cannot do everything, and says so.
-    let o = t.dsync(&[
-        "watch",
-        "--remote-dsync",
-        &old,
-        &t.arg("src"),
-        &format!("me@test:{}", t.arg("remote")),
-    ]);
-    let text = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        !o.status.success() && text.contains("0.3 or later"),
-        "{text}"
-    );
     let remote = format!("me@test:{}", t.arg("remote"));
+    // It cannot do everything, and says so.
+    let version = Command::new(&old).arg("--version").output().unwrap();
+    if stdout(&version).starts_with("dsync 0.2.") {
+        let options = ["watch", "--remote-dsync", &old];
+        let o = t.command(&options).args([&t.arg("src"), &remote]);
+        let o = o.output().unwrap();
+        let text = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            !o.status.success() && text.contains("0.3 or later"),
+            "{text}"
+        );
+    }
     let old_server = ["--remote-dsync", &old, "--json"];
     let o = t
         .command(&old_server)

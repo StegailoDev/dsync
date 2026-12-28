@@ -32,6 +32,9 @@ int main(void)
 }
 ```
 
+`dsync_last_error_code()` returns a [name](automation.md#errors) such as
+`"not_found"` for programs, and `dsync_last_error_hint()` what may help, or `NULL`.
+
 The [header](https://github.com/StegailoDev/dsync/blob/master/crates/ffi/include/dsync.h)
 documents every function, and
 [`sync.c`](https://github.com/StegailoDev/dsync/blob/master/crates/ffi/examples/sync.c)

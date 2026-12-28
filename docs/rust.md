@@ -12,7 +12,8 @@ use dsync::{Config, Event, Events};
 fn main() -> Result<(), dsync::Error> {
     let mut cfg = Config::default();
     cfg.options.delete = true;
-    cfg.options.excludes.push("*.tmp".into());
+    cfg.set("exclude", "*.tmp")?;
+    cfg.set("since", "7d")?;
     cfg.events = Events::new(|event| match event {
         Event::Warning(message) => eprintln!("{message}"),
         Event::File(path) => println!("{path}"),
@@ -33,6 +34,9 @@ fn main() -> Result<(), dsync::Error> {
 * The library never prints. Install an `Events` handler to see warnings,
   transferred and deleted paths, and progress (`cfg.progress = true`).
 * A transfer in which some files failed is `Ok`: check `Report::errors()`.
+* `Error::kind()` tells what sort of error it is, such as `ErrorKind::NotFound`, and
+  `Error::hint()` what may help. `ErrorKind::as_str()` gives the
+  [names](automation.md#errors) that the command uses.
 * `Config::set("jobs", "4")` sets options by the name of the command-line
   flag, for settings that come from a file or a form.
 * `watch` and `watch_async` keep two directories [the same](cli.md#both-directions),
