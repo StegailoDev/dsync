@@ -201,6 +201,13 @@ impl Queue {
         new
     }
 
+    /// The server does not want another connection.
+    fn refuse(&mut self) {
+        let pause = HOLD * (1 << self.refusals.min(6));
+        self.hold = Some(Instant::now() + pause);
+        self.refusals += 1;
+    }
+
     fn is_finished(&self) -> bool {
         self.closed
             && self.items.is_empty()
@@ -429,6 +436,9 @@ impl Pool {
             link.conn = Some(conn);
             link.first = Some(body);
             link.connected();
+        }
+        if !link.connect_early().await {
+            return;
         }
         while let Some(work) = self.take().await {
             let part = match work {
@@ -716,9 +726,7 @@ impl Pool {
     /// has to stop.
     fn leave(&self, id: u64) -> bool {
         let mut q = self.queue();
-        let pause = HOLD * (1 << q.refusals.min(6));
-        q.hold = Some(Instant::now() + pause);
-        q.refusals += 1;
+        q.refuse();
         if q.workers < 2 {
             return false;
         }
@@ -827,8 +835,36 @@ impl Link {
         }
     }
 
+    /// Returns `false` if this connection is not needed.
+    async fn connect_early(&mut self) -> bool {
+        let pool = self.pool.clone();
+        let connect = pool.source.connect_early();
+        let done = || pool.queue().is_finished();
+        match unless(done, connect).await {
+            Some(Some(Ok(conn))) => {
+                self.conn = Some(conn);
+                self.connected();
+            }
+            Some(Some(Err(e))) => {
+                let mut q = pool.queue();
+                if q.delivering > 0 {
+                    q.workers -= 1;
+                    q.refuse();
+                    drop(q);
+                    pool.events
+                        .info(format!("continuing with one connection less: {e}"));
+                    return false;
+                }
+            }
+            Some(None) | None => {}
+        }
+        true
+    }
+
     async fn reuse(&mut self, body: Body) {
-        if !body.finish(self.conn.as_mut()).await {
+        // The end may take a while, and there is nothing left to do.
+        let done = self.pool.queue().is_finished();
+        if done || !body.finish(self.conn.as_mut()).await {
             self.disconnect();
         }
     }
@@ -1005,7 +1041,8 @@ impl Link {
                     }
                     None => {
                         // Someone took over the rest of what was asked for.
-                        if received < end || !data.is_empty() {
+                        let early = received < end || !data.is_empty();
+                        if early && !body.can_stop() {
                             self.disconnect();
                         } else {
                             self.reuse(body).await;

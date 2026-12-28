@@ -362,7 +362,7 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
     let mut ftp = Ftp::connect(&client, url).await?;
     let trailing = url.path.ends_with('/');
     let path = ftp.path(url).trim_end_matches('/').to_string();
-    let source = Source::Ftp { client };
+    let source = Source::ftp(client, url.clone());
     let pool = Pool::new(source, stats.clone(), cfg, false);
     // In these, the path is what the server calls it.
     let at = |path: String| Url {
@@ -404,7 +404,7 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
         tree.file(file);
         stats.list_done.store(true, Relaxed);
         pool.close();
-        drop(ftp);
+        pool.source().reuse(ftp);
         pool.run(count.min(Pool::useful(size)), None).await?;
         tree.finish(true);
         return Ok(pool.peak());
@@ -434,7 +434,7 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
                 Stats::add(&stats.errors, 1);
                 listed = false;
                 if ftp.command("NOOP").await.is_err() {
-                    let Source::Ftp { client } = pool.source() else {
+                    let Source::Ftp { client, .. } = pool.source() else {
                         break;
                     };
                     match Ftp::connect(client, url).await {
@@ -470,6 +470,7 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
         });
     }
     stats.list_done.store(true, Relaxed);
+    pool.source().reuse(ftp);
     pool.close();
     loading.await??;
     tree.finish(listed);

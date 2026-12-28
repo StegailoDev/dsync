@@ -14,7 +14,7 @@ use crate::{bail, err};
 use fetch::{Item, Pool};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
@@ -28,6 +28,8 @@ const TRIAL: Duration = Duration::from_millis(2500);
 /// When it is clear that something is much slower.
 const HOPELESS: Duration = Duration::from_millis(1200);
 const TICK: Duration = Duration::from_millis(100);
+/// How long connections may take that are to be measured.
+const CONNECTING: Duration = Duration::from_secs(10);
 /// Speeds vary. Something else has to be better by this to be used.
 const BETTER: f64 = 1.2;
 /// Size of the requests while measuring.
@@ -167,9 +169,7 @@ async fn probe_ftp(url: Url, cfg: &Config) -> Result<Vec<Route>> {
     let mut routes = Vec::new();
     for count in [1, cfg.web_connections.unwrap_or(CONNECTIONS)] {
         let mut route = Route::new("FTP", count, "connection");
-        let source = Source::Ftp {
-            client: Client::default(),
-        };
+        let source = Source::ftp(Client::default(), url.clone());
         route.down = measure(source, item(url.clone(), size), count, &mut route.rtt)
             .await
             .map_err(|e| route.error = Some(e.to_string()))
@@ -235,13 +235,16 @@ async fn measure(
     answer.0.finish(Some(&mut first)).await;
     drop(first);
 
+    let connected = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new((source, item, AtomicU64::new(0), AtomicU64::new(0)));
     let mut workers = JoinSet::new();
     for _ in 0..count.max(1) {
-        let shared = shared.clone();
+        let (shared, connected) = (shared.clone(), connected.clone());
         workers.spawn(async move {
             let (source, item, next, received) = &*shared;
-            let mut conn = None;
+            let first = source.connect(item).await;
+            connected.fetch_add(1, Relaxed);
+            let mut conn = Some(first?);
             loop {
                 if conn.is_none() {
                     conn = Some(source.connect(item).await?);
@@ -260,6 +263,10 @@ async fn measure(
             #[allow(unreachable_code)]
             Ok::<(), Failure>(())
         });
+    }
+    let started = Instant::now();
+    while connected.load(Relaxed) < count.max(1) && started.elapsed() < CONNECTING {
+        tokio::time::sleep(TICK).await;
     }
     tokio::time::sleep(WARM_UP).await;
     let (since, before) = (Instant::now(), shared.3.load(Relaxed));

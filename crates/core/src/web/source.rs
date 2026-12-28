@@ -36,6 +36,10 @@ pub enum Source {
     },
     Ftp {
         client: Client,
+        url: Url,
+        /// Connections that are open already. Some servers take seconds to
+        /// check a password.
+        ready: Mutex<Vec<Ftp>>,
     },
     S3(Arc<S3>),
 }
@@ -107,11 +111,42 @@ impl Source {
                 let conn = s3.connect_for_data().await;
                 conn.map(Connection::Http).map_err(Failure::Connection)
             }
-            Source::Ftp { client } => {
-                let ftp = Ftp::connect(client, &item.url).await;
+            Source::Ftp { client, ready, .. } => {
+                let open = ready.lock().expect("connections").pop();
+                let ftp = match open {
+                    Some(ftp) => Ok(ftp),
+                    None => Ftp::connect(client, &item.url).await,
+                };
                 ftp.map(|f| Connection::Ftp(Box::new(f)))
                     .map_err(Failure::Connection)
             }
+        }
+    }
+
+    pub fn ftp(client: Client, url: Url) -> Self {
+        let ready = Mutex::new(Vec::new());
+        Self::Ftp { client, url, ready }
+    }
+
+    /// Connects before it is known for what, `None` where that is no use:
+    /// logging in to an FTP server takes long, and nobody should wait for the
+    /// part of a file that this connection would have.
+    pub async fn connect_early(&self) -> Option<Result<Connection>> {
+        let Source::Ftp { client, url, ready } = self else {
+            return None;
+        };
+        let open = ready.lock().expect("connections").pop();
+        let ftp = match open {
+            Some(ftp) => Ok(ftp),
+            None => Ftp::connect(client, url).await,
+        };
+        Some(ftp.map(|f| Connection::Ftp(Box::new(f))))
+    }
+
+    /// Gives away a connection that was used to look at the files.
+    pub fn reuse(&self, ftp: Ftp) {
+        if let Source::Ftp { ready, .. } = self {
+            ready.lock().expect("connections").push(ftp);
         }
     }
 
@@ -257,7 +292,12 @@ impl Body {
         }
     }
 
-    /// Everything was read. Returns whether the connection can be used again.
+    /// Whether the connection is still good after only a part of the data.
+    pub fn can_stop(&self) -> bool {
+        matches!(self, Body::Ftp(_))
+    }
+
+    /// No more is wanted. Returns whether the connection can be used again.
     pub async fn finish(self, conn: Option<&mut Connection>) -> bool {
         match self {
             // Usually the end is known already.

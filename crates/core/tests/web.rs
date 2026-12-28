@@ -379,6 +379,8 @@ fn names_checksums_and_errors() {
 struct FtpSite {
     files: Vec<(&'static str, Vec<u8>)>,
     mlsd: bool,
+    /// How long it takes to check a password.
+    login: Duration,
     /// More connections than this are refused.
     limit: usize,
     open: AtomicUsize,
@@ -486,7 +488,11 @@ impl FtpSite {
                 ("RETR", Some(d)) => {
                     self.send(&mut out, &data, &d[std::mem::take(&mut from)..])?;
                 }
-                ("TYPE" | "OPTS" | "PASS" | "NOOP", _) => write!(out, "200 OK\r\n")?,
+                ("PASS", _) => {
+                    std::thread::sleep(self.login);
+                    write!(out, "200 OK\r\n")?;
+                }
+                ("TYPE" | "OPTS" | "NOOP", _) => write!(out, "200 OK\r\n")?,
                 _ => write!(out, "502 What?\r\n")?,
             }
         }
@@ -524,6 +530,7 @@ fn copies_directories_from_ftp() {
                 ("home/pub/sub/skip.tmp", b"skip".to_vec()),
             ],
             mlsd,
+            login: Duration::ZERO,
             limit,
             open: AtomicUsize::new(0),
         }
@@ -557,6 +564,27 @@ fn copies_directories_from_ftp() {
         assert_eq!(fs::read(t.arg("whole/top.txt")).unwrap(), b"top");
         assert!(one("missing", "whole/").is_err());
     }
+}
+
+/// The first connection does it all while the others still log in.
+#[test]
+fn does_not_wait_for_ftp_logins() {
+    let t = TempDir::new("login");
+    let big = noise(20 << 20);
+    let login = Duration::from_secs(2);
+    let site = FtpSite {
+        files: vec![("home/big", big.clone())],
+        mlsd: true,
+        login,
+        limit: 100,
+        open: AtomicUsize::new(0),
+    };
+    let started = std::time::Instant::now();
+    let file = t.arg("big");
+    dsync::sync(&format!("{}/big", site.start()), &file, &config().0).unwrap();
+    let time = started.elapsed();
+    assert!(time < 2 * login, "{time:?}");
+    assert!(fs::read(file).unwrap() == big);
 }
 
 /// Needs a storage: a bucket in `DSYNC_TEST_S3`, like `s3://name`, and the usual
