@@ -108,7 +108,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
 /// [`Config::two_way`], changes and deletions go in both directions, otherwise
 /// only from `src` to `dst`. Lost connections are made again.
 pub fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    session::runtime()?.block_on(watch_async(src, dst, cfg))
+    session::block_on(&session::runtime()?, || watch_async(src, dst, cfg))?
 }
 
 /// Like [`watch`], on the caller's Tokio runtime. Drop the future to stop.
@@ -122,7 +122,7 @@ pub async fn watch_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
 /// With `dst`, only the direction from `src` to `dst` is measured. Nothing is
 /// written anywhere.
 pub fn probe(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> {
-    session::runtime()?.block_on(probe_async(src, dst, cfg))
+    session::block_on(&session::runtime()?, || probe_async(src, dst, cfg))?
 }
 
 /// Like [`probe`], on the caller's Tokio runtime.
@@ -173,17 +173,18 @@ pub mod internal {
     /// be continued.
     pub fn run(src: &str, dst: &str, cfg: &Config, watch: bool) -> Result<Option<Report>> {
         let runtime = session::runtime()?;
-        let work = async {
+        let work = || async {
             match watch {
                 true => crate::watch_async(src, dst, cfg).await.map(Some),
                 false => crate::sync_async(src, dst, cfg).await.map(Some),
             }
         };
-        let interrupted = async {
+        let interrupted = || async {
             session::interrupted().await;
             Ok(None)
         };
-        let result = runtime.block_on(crate::lanes::first(work, interrupted));
+        let both = || crate::lanes::first(work(), interrupted());
+        let result = session::block_on(&runtime, both)?;
         if matches!(result, Ok(None)) {
             runtime.shutdown_timeout(Duration::from_secs(3));
         }

@@ -771,6 +771,18 @@ fn syncs_between_places_in_s3() {
     assert_eq!(counts(&everything), (0, 4, 0));
 }
 
+/// The main thread of a program has little space on Windows, and other programs
+/// call the library from threads with even less.
+#[test]
+fn needs_little_stack() {
+    let t = TempDir::new("stack");
+    let (_site, url) = Site::new(noise(1000)).start();
+    let file = t.arg("small");
+    let work = move || dsync::sync(&url, &file, &config().0).map(drop);
+    let thread = std::thread::Builder::new().stack_size(128 << 10);
+    thread.spawn(work).unwrap().join().unwrap().unwrap();
+}
+
 /// `DSYNC_TEST_HTTP3` is the URL of a file of some MB on a server that speaks
 /// HTTP/1.1, 2 and 3. `SSL_CERT_FILE` can name its certificate.
 #[test]

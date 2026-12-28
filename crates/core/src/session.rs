@@ -414,6 +414,26 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+/// Enough for everything that is polled on one thread, also without
+/// optimization. The main thread of a program has only 1 MiB on Windows.
+const STACK: usize = 8 << 20;
+
+/// Runs a future on a thread of its own, as the caller's may have little space.
+pub(crate) fn block_on<T: Send, F: Future<Output = T>>(
+    runtime: &tokio::runtime::Runtime,
+    work: impl FnOnce() -> F + Send,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("dsync".into())
+            .stack_size(STACK)
+            .spawn_scoped(scope, || runtime.block_on(work()))?;
+        Ok(thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
 /// Waits for Ctrl-C, or to be asked to stop.
 pub(crate) async fn interrupted() {
     let ctrl_c = async {
@@ -437,7 +457,7 @@ pub(crate) async fn interrupted() {
 }
 
 pub fn sync(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    runtime()?.block_on(sync_async(src, dst, cfg))
+    block_on(&runtime()?, || sync_async(src, dst, cfg))?
 }
 
 /// How far one attempt got.
@@ -1755,7 +1775,7 @@ impl ServeConfig {
 }
 
 pub fn serve(cfg: ServeConfig) -> Result<()> {
-    runtime()?.block_on(serve_async(cfg))
+    block_on(&runtime()?, || serve_async(cfg))?
 }
 
 pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
