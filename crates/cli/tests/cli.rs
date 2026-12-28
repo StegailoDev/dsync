@@ -326,11 +326,107 @@ fn exit_codes() {
     let t = TempDir::new("exit");
     assert_eq!(t.dsync(&["--version"]).status.code(), Some(0));
     assert_eq!(t.dsync(&["only-one"]).status.code(), Some(2));
-    assert_eq!(t.dsync(&["--bogus", "a", "b"]).status.code(), Some(1));
+    assert_eq!(t.dsync(&["--bogus", "a", "b"]).status.code(), Some(2));
     assert_eq!(
         t.dsync(&[&t.arg("missing"), &t.arg("dst")]).status.code(),
         Some(1)
     );
+}
+
+/// People get the error and a hint, programs one line of JSON.
+#[test]
+fn explains_errors() {
+    let t = TempDir::new("errors");
+    let missing = [&t.arg("missing"), &t.arg("dst")];
+    let o = t.dsync(&[missing[0], missing[1]]);
+    let text = String::from_utf8_lossy(&o.stderr).into_owned();
+    let path = t.arg("missing");
+    let expected = format!("dsync: error: there is no file or directory {path}\n");
+    assert_eq!(text, expected);
+    let o = t.dsync(&["--json", missing[0], missing[1]]);
+    let expected = format!(
+        "{{\"event\":\"error\",\"error\":{{\"code\":\"not_found\",\"message\":\"there is no \
+         file or directory {path}\",\"hint\":null}}}}\n"
+    );
+    assert_eq!(stdout(&o), expected);
+    assert!(o.stderr.is_empty());
+    // The same from the other side.
+    let o = t.dsync(&["--json", &format!("me@test:{path}"), &t.arg("dst")]);
+    let text = stdout(&o);
+    let expected = format!("\"message\":\"me@test: there is no file or directory {path}\"");
+    assert!(
+        text.contains("\"code\":\"not_found\"") && text.contains(&expected),
+        "{text}"
+    );
+    let o = t.dsync(&["--remote-dsync", "/no/dsync", &t.arg("src"), "me@test:x"]);
+    let text = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        text.contains("cannot start `/no/dsync` on me@test") && text.contains("hint: "),
+        "{text}"
+    );
+}
+
+/// Both sides leave the same files alone, whichever of them reads the source.
+#[test]
+fn filters_over_ssh() {
+    let t = TempDir::new("filters");
+    for path in ["old.txt", "new.txt", "sub/new.log", "sub/new.txt"] {
+        fs::write(t.0.join("src").join(path), path).unwrap();
+    }
+    let year = Duration::from_secs(365 * 86400);
+    let age = |path: &str| {
+        let file = fs::File::options()
+            .append(true)
+            .open(t.0.join(path))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - year)
+            .unwrap();
+    };
+    age("src/old.txt");
+    let remote = |dir: &str| format!("me@test:{}", t.arg(dir));
+    let filters = [
+        "--since",
+        "7d",
+        "--time",
+        "modified",
+        "--ignore-regex",
+        r"\.log$",
+    ];
+    for (from, to, dir) in [
+        (t.arg("src/"), remote("push"), "push"),
+        (remote("src/"), t.arg("pull"), "pull"),
+    ] {
+        // These are only there, and one is as old as what is left alone.
+        fs::create_dir_all(t.0.join(dir)).unwrap();
+        for path in ["extra.txt", "extra.log", "extra-old.txt"] {
+            fs::write(t.0.join(dir).join(path), "").unwrap();
+        }
+        age(&format!("{dir}/extra-old.txt"));
+        let o = t
+            .command(&["--json", "-v", "--delete"])
+            .args(filters)
+            .args([&from, &to])
+            .output()
+            .unwrap();
+        check(&o);
+        let text = stdout(&o);
+        assert!(text.contains("\"files_ignored\":2,"), "{text}");
+        assert!(
+            text.contains("{\"event\":\"deleted\",\"path\":\"extra.txt\"}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("{\"event\":\"file\",\"path\":\"sub/new.txt\"}"),
+            "{text}"
+        );
+        let there = |path: &str| t.0.join(dir).join(path).exists();
+        for path in ["new.txt", "sub/new.txt", "extra.log", "extra-old.txt"] {
+            assert!(there(path), "{dir} {path}");
+        }
+        for path in ["old.txt", "sub/new.log", "extra.txt"] {
+            assert!(!there(path), "{dir} {path}");
+        }
+    }
 }
 
 /// Both sides of a transfer need not have the same version. `DSYNC_OLD` is an
@@ -358,6 +454,26 @@ fn older_versions() {
         !o.status.success() && text.contains("0.3 or later"),
         "{text}"
     );
+    let remote = format!("me@test:{}", t.arg("remote"));
+    let old_server = ["--remote-dsync", &old, "--json"];
+    let o = t
+        .command(&old_server)
+        .args(["--since", "7d", &t.arg("src"), &remote])
+        .output()
+        .unwrap();
+    let text = stdout(&o);
+    assert!(
+        text.contains("\"code\":\"incompatible\"") && text.contains("0.4 or later"),
+        "{text}"
+    );
+    // What it says about an error is passed on.
+    let o = t
+        .command(&old_server)
+        .args([&format!("{remote}/missing"), &t.arg("back")])
+        .output()
+        .unwrap();
+    let text = stdout(&o);
+    assert!(text.contains("does not exist"), "{text}");
     for (client, server) in [(DSYNC, old.as_str()), (&old, DSYNC)] {
         for transport in ["ssh", "direct", "tcp"] {
             let dir = t.arg("remote");

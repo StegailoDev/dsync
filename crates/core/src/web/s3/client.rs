@@ -3,11 +3,11 @@
 use super::super::http::{self, Client, Conn, Protocol, Url, decode, parse_iso};
 use super::auth::{Credentials, Settings, Signed, encode, sha256, sign};
 use super::{Known, Object, Place, REQUESTS_FOR_SMALL, for_all, missing, no_bucket, xml};
-use crate::err;
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::partial::segment;
 use crate::session::Config;
+use crate::{ErrorKind, err};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{HeaderMap, Request};
@@ -49,6 +49,20 @@ pub struct Failure {
     pub status: Option<u16>,
     pub code: String,
     error: Error,
+}
+
+/// An error of the storage.
+fn said(code: &str, message: &str) -> Error {
+    let e = err!("{code}: {message}");
+    match code {
+        "AccessDenied" => e.of(ErrorKind::PermissionDenied),
+        "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "ExpiredToken" | "InvalidToken" => e
+            .of(ErrorKind::Authentication)
+            .hint("the storage does not accept these AWS credentials; is it the right profile?"),
+        "NoSuchKey" => e.of(ErrorKind::NotFound),
+        "QuotaExceeded" => e.of(ErrorKind::DiskFull),
+        _ => e,
+    }
 }
 
 impl From<Error> for Failure {
@@ -269,10 +283,15 @@ impl S3 {
         let error = match (code.as_str(), status.as_u16()) {
             ("NoSuchBucket", _) => no_bucket(&self.place),
             ("", 403) if self.credentials.is_none() => {
-                err!("access denied: no AWS credentials were found")
+                err!("access denied, and no AWS credentials were found")
+                    .of(ErrorKind::Authentication)
+                    .hint(
+                        "set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or name a section of \
+                         ~/.aws/credentials with --s3-profile",
+                    )
             }
             ("", _) => http::status_error(status),
-            _ => err!("{code}: {message}"),
+            _ => said(&code, &message),
         };
         let again = self.learn(&headers, &code, &body);
         let failure = Failure {
@@ -376,7 +395,7 @@ impl S3 {
         if root.trim_start().starts_with("<Error>") {
             let code = xml::text(root, "Code").unwrap_or_default();
             let message = xml::text(root, "Message").unwrap_or_default();
-            let error = err!("{code}: {message}");
+            let error = said(&code, &message);
             let again = matches!(code.as_str(), "InternalError" | "SlowDown");
             let status = None;
             return Ok(Err((
@@ -404,7 +423,7 @@ impl S3 {
         largest
             .filter(|o| o.size > 0)
             .map(|o| (o.key, o.size))
-            .ok_or_else(|| err!("there is no object to measure with"))
+            .ok_or_else(|| err!("there is no object to measure with").of(ErrorKind::NotFound))
     }
 
     /// `None` if there is no such object.

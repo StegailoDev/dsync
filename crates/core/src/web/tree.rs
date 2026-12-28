@@ -4,7 +4,6 @@ use super::digest::Digest;
 use super::fetch::{Item, Pool};
 use super::http::Url;
 use super::s3::Known;
-use crate::bail;
 use crate::error::{Context, Result};
 use crate::event::Event;
 use crate::filter::Filter;
@@ -13,6 +12,7 @@ use crate::receiver::{delete_extraneous, ensure_no_symlink_parents, make_dir};
 use crate::scan::join_safe;
 use crate::session::Config;
 use crate::stats::Stats;
+use crate::{ErrorKind, err};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,7 +106,7 @@ impl<'a> Tree<'a> {
     fn report(&self, rel: &str, result: Result<()>) {
         if let Err(e) = result {
             Stats::add(&self.stats.errors, 1);
-            self.cfg.events.warn(format!("{rel}: {e}"));
+            self.cfg.events.warn(format!("{rel}: {}", e.full()));
         }
     }
 
@@ -156,7 +156,9 @@ impl<'a> Tree<'a> {
                 }
             } else if local.is_dir() {
                 if !delete {
-                    bail!("a directory is in the way (use --delete)");
+                    return Err(err!("a directory is in the way")
+                        .of(ErrorKind::Conflict)
+                        .hint("--delete allows it"));
                 }
                 if !dry_run {
                     fs::remove_dir_all(&target)?;
@@ -166,6 +168,7 @@ impl<'a> Tree<'a> {
             }
         }
         if dry_run {
+            Stats::add(&self.stats.files_transferred, 1);
             self.cfg.events.emit(Event::File(&remote.rel));
             return Ok(());
         }

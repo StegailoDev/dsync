@@ -47,8 +47,9 @@ mod web;
 mod when;
 mod wire;
 
-pub(crate) use error::{bail, err};
+pub(crate) use error::{bail, err, gone, misuse};
 
+pub use error::ErrorKind;
 pub use event::{Event, Events, Progress, Synced};
 pub use probe::{Compression, Probe, Route};
 pub use proto::{FileTime, Options, Totals};
@@ -57,21 +58,31 @@ pub use transport::{Congestion, Fingerprint};
 
 use std::fmt;
 
-/// Why a transfer failed, as a human-readable message.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Error(String);
+/// Why a transfer failed: a message for people, and its [`kind`](Self::kind) for
+/// programs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    message: String,
+    kind: ErrorKind,
+    hint: Option<String>,
+}
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl Error {
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// What may help. Not every error has one.
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
     }
 }
 
-impl fmt::Debug for Error {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Error").field(&self.0).finish()
+        f.write_str(&self.message)
     }
 }
 
@@ -79,7 +90,12 @@ impl std::error::Error for Error {}
 
 impl From<error::Error> for Error {
     fn from(e: error::Error) -> Self {
-        Self(e.to_string())
+        let (message, kind, hint) = e.parts();
+        Self {
+            message,
+            kind,
+            hint,
+        }
     }
 }
 
@@ -167,6 +183,7 @@ impl Config {
 /// part of the public API.
 #[doc(hidden)]
 pub mod internal {
+    pub use crate::probe::json_string;
     use crate::{Config, Congestion, Report, Result, session};
     use std::time::Duration;
 

@@ -11,7 +11,7 @@ use crate::error::{Context, Result};
 use crate::scan::{has_trailing_separator, join_safe};
 use crate::session::Config;
 use crate::stats::Stats;
-use crate::{bail, err};
+use crate::{ErrorKind, err};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,7 +48,9 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     };
     let first = s3.list(&prefix, None).await?;
     if first.0.is_empty() && !prefix.is_empty() {
-        bail!("there is nothing at s3://{}/{prefix}", place.bucket);
+        return Err(
+            err!("there is nothing at s3://{}/{prefix}", place.bucket).of(ErrorKind::NotFound)
+        );
     }
 
     let pool = Pool::new(
@@ -324,7 +326,9 @@ pub fn verify(path: &Path, size: u64, known: Known) -> Result<Known> {
     let hashes = super::super::hash::hash_file(&file, size, part_size(size))
         .with_ctx(|| "cannot read what was loaded")?;
     if known.hash.is_some_and(|hash| hash != hashes.whole) {
-        bail!("the contents do not match the checksum of the object");
+        return Err(
+            err!("the contents do not match the checksum of the object").of(ErrorKind::Corrupt)
+        );
     }
     Ok(Known {
         meta: known.meta,

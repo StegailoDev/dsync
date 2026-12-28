@@ -2,10 +2,67 @@
 
 mod ui;
 
-use dsync::{Config, DEFAULT_PORT, Events, ServeConfig};
+use dsync::{Config, DEFAULT_PORT, ErrorKind, Events, ServeConfig};
 use std::process::ExitCode;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Failure>;
+
+/// What is shown when nothing can be done.
+struct Failure {
+    kind: ErrorKind,
+    message: String,
+    hint: Option<String>,
+}
+
+impl From<dsync::Error> for Failure {
+    fn from(e: dsync::Error) -> Self {
+        Self {
+            kind: e.kind(),
+            message: e.to_string(),
+            hint: e.hint().map(str::to_string),
+        }
+    }
+}
+
+/// All errors of the command itself are about how it was called.
+fn usage(message: impl Into<String>, hint: &str) -> Failure {
+    Failure {
+        kind: ErrorKind::Usage,
+        message: message.into(),
+        hint: (!hint.is_empty()).then(|| hint.to_string()),
+    }
+}
+
+const SHORT_USAGE: &str = "\
+dsync: fast, verified file synchronization
+
+  dsync SRC DST            copy a file or directory, or only what has changed
+  dsync watch A B          keep both the same until Ctrl-C
+  dsync probe SRC [DST]    measure which way is the fastest
+  dsync serve --root DIR   run a daemon for dsync:// clients
+
+SRC and DST are local paths, HOST:PATH over SSH, dsync://HOST/PATH or
+s3://BUCKET/PATH; SRC may also be an http://, https:// or ftp:// address.
+`src/` copies what is in src, `src` the directory itself.
+
+Often used:
+  -n, --dry-run            show what would be done, change nothing
+  -P, --progress           show progress
+  -v, --verbose            list transferred and deleted files
+      --delete             delete what is not in the source
+      --ignore PATTERN     skip matching paths, such as node_modules or '*.log'
+      --since TIME         only files changed since then: 7d, yesterday, 2026-12-31
+      --before TIME        only files not changed since then
+      --two-way            copy changes in both directions
+      --json               one JSON object per line, for scripts and agents
+
+Examples:
+  dsync -P photos/ me@nas:backup/photos
+  dsync --since 7d --ignore node_modules work/ s3://bucket/work
+  dsync watch project/ me@server:project
+
+dsync --help lists all options.
+";
 
 const USAGE: &str = "\
 dsync: fast, verified file synchronization over QUIC
@@ -16,7 +73,7 @@ Usage:
   dsync probe [OPTIONS] SRC [DST]      measure which way is the fastest
   dsync serve --root DIR [OPTIONS]     (see dsync serve --help)
 
-Locations:
+Places:
   path                       local file or directory
   [user@]host:path           remote over SSH (dsync must be installed there)
   dsync://host[:port]/path   remote dsync daemon (default port 7444)
@@ -31,7 +88,19 @@ What to copy:
   -n, --dry-run            show what would be done, change nothing
   -c, --checksum           compare file contents, not size and mtime
       --delete             delete destination files missing from the source
-      --exclude PATTERN    skip matching paths (repeatable; *, **, ?)
+      --ignore PATTERN     skip matching paths (repeatable; *, **, ?). A pattern
+                           with a / starts at the top, others match at any
+                           depth. Also --exclude and --ignore-path
+      --ignore-regex REGEX skip paths this regular expression is found in
+                           (repeatable; directories end with /)
+      --since TIME         only files created or modified since then
+      --before TIME        only files neither created nor modified since then
+      --time WHICH         what these two look at: modified, created or either
+                           (default)
+                           TIME is 90m, 12h, 7d, 2w, today, yesterday,
+                           2026-12-31, 2026-12-31T18:30, with Z or +03:00 for
+                           other than local time, or @SECONDS since 1970.
+                           What is skipped is not deleted by --delete, either
   -W, --whole-file         never use delta transfer
       --no-perms           do not copy permission bits
       --fsync              flush every file to disk before installing it
@@ -40,7 +109,9 @@ Output:
   -P, --progress           show progress
   -v, --verbose            list transferred and deleted files
   -q, --quiet              print nothing but errors
-      --json               print the final report as JSON
+      --json               print JSON to stdout, one object per line: with -v
+                           for every file, with -P progress, at last the report
+                           or the error
 
 Transfer:
       --compress-level N   zstd level (default 3, 0 disables)
@@ -93,11 +164,13 @@ Remote daemon:
       --fingerprint HEX    expected daemon certificate fingerprint
 
   -V, --version            print version
-  -h, --help               print this help
+  -h                       print a short help
+      --help               print this help
 
 -a, -r, -t and -z are accepted for rsync habits: they are always on.
 
-Exit status: 0 success, 1 failure, 2 usage error, 23 some files failed.
+Exit status: 0 success, 1 failure, 2 usage error, 23 some files failed,
+130 interrupted.
 ";
 
 const SERVE_USAGE: &str = "\
@@ -121,8 +194,12 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("dsync: error: {e}");
-            ExitCode::from(1)
+            // Also if what is wrong comes before it.
+            let json = std::env::args()
+                .take_while(|a| a != "--")
+                .any(|a| a == "--json");
+            ui::print_error(&e, json);
+            ExitCode::from(if e.kind == ErrorKind::Usage { 2 } else { 1 })
         }
     }
 }
@@ -142,8 +219,103 @@ impl Args {
     fn value(&mut self, flag: &str, inline: Option<String>) -> Result<String> {
         inline
             .or_else(|| self.next())
-            .ok_or_else(|| format!("{flag} requires a value").into())
+            .ok_or_else(|| usage(format!("{flag} needs a value"), ""))
     }
+}
+
+/// Long options that take a value, with the name of the setting.
+const WITH_VALUE: &[(&str, &str)] = &[
+    ("after", "since"),
+    ("before", "before"),
+    ("cc", "cc"),
+    ("compress-level", "compress-level"),
+    ("connections", "connections"),
+    ("digest", "digest"),
+    ("exclude", "exclude"),
+    ("exclude-regex", "exclude-regex"),
+    ("fingerprint", "fingerprint"),
+    ("header", "header"),
+    ("http", "http"),
+    ("ignore", "exclude"),
+    ("ignore-path", "exclude"),
+    ("ignore-regex", "exclude-regex"),
+    ("jobs", "jobs"),
+    ("port", "port"),
+    ("prefer", "prefer"),
+    ("remote-dsync", "remote-dsync"),
+    ("retries", "retries"),
+    ("s3-endpoint", "s3-endpoint"),
+    ("s3-profile", "s3-profile"),
+    ("s3-region", "s3-region"),
+    ("s3-source-endpoint", "s3-source-endpoint"),
+    ("s3-source-profile", "s3-source-profile"),
+    ("s3-source-region", "s3-source-region"),
+    ("since", "since"),
+    ("ssh", "ssh"),
+    ("time", "time"),
+    ("token", "token"),
+    ("transport", "transport"),
+];
+
+const SWITCHES: &[&str] = &[
+    "archive",
+    "checksum",
+    "compress",
+    "delete",
+    "dry-run",
+    "fsync",
+    "help",
+    "ignore-existing",
+    "json",
+    "no-compress",
+    "no-perms",
+    "one-way",
+    "progress",
+    "quiet",
+    "recursive",
+    "times",
+    "two-way",
+    "verbose",
+    "version",
+    "whole-file",
+];
+
+fn unknown_option(arg: &str) -> Failure {
+    let given = arg.trim_start_matches('-');
+    let known = WITH_VALUE.iter().map(|(name, _)| *name);
+    let known = known.chain(SWITCHES.iter().copied());
+    let closest = known.min_by_key(|name| distance(given, name));
+    let close = |name: &&str| distance(given, name) <= 1 + given.len() / 4;
+    let hint = match closest.filter(close) {
+        Some(name) => format!("did you mean --{name}?"),
+        None => "dsync --help lists all options".into(),
+    };
+    usage(format!("there is no option {arg}"), &hint)
+}
+
+/// How many letters have to be changed, added or removed.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut above_left = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let changed = above_left + usize::from(x != *y);
+            above_left = row[j + 1];
+            row[j + 1] = changed.min(above_left + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// Changes a setting. Errors name the option as it was given.
+fn set(cfg: &mut Config, flag: &str, name: &str, value: &str) -> Result<()> {
+    cfg.set(name, value).map_err(|e| {
+        let text = e.to_string();
+        let why = text.strip_prefix(&format!("{name}: ")).unwrap_or(&text);
+        usage(format!("{flag}: {why}"), e.hint().unwrap_or_default())
+    })
 }
 
 /// Splits `--name=value`.
@@ -165,7 +337,8 @@ fn run() -> Result<ExitCode> {
             return run_server(args);
         }
         Some("--attach") if args.items.len() == 2 => {
-            dsync::internal::run_attach(args.items[1].parse()?)?;
+            let port = args.items[1].parse();
+            dsync::internal::run_attach(port.map_err(|_| usage("--attach needs a port", ""))?)?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("serve") => {
@@ -187,18 +360,21 @@ fn run() -> Result<ExitCode> {
         }
         if let Some(long) = arg.strip_prefix("--") {
             let (name, inline) = split_inline(long);
+            if let Some((_, setting)) = WITH_VALUE.iter().find(|(n, _)| *n == name) {
+                let flag = format!("--{name}");
+                let value = args.value(&flag, inline)?;
+                set(&mut cfg, &flag, setting, &value)?;
+                continue;
+            }
+            if inline.is_some() && SWITCHES.contains(&name) {
+                return Err(usage(format!("--{name} does not take a value"), ""));
+            }
             match name {
                 "dry-run" | "checksum" | "delete" | "whole-file" | "fsync" | "two-way"
                 | "ignore-existing" => cfg.set(name, "true")?,
                 "one-way" => one_way = true,
                 "no-perms" => cfg.set("perms", "false")?,
                 "no-compress" => cfg.set("compress-level", "0")?,
-                "compress-level" | "jobs" | "exclude" | "ssh" | "remote-dsync" | "port" | "cc"
-                | "connections" | "transport" | "token" | "fingerprint" | "retries" | "header"
-                | "digest" | "http" | "s3-endpoint" | "s3-region" | "s3-profile"
-                | "s3-source-endpoint" | "s3-source-region" | "s3-source-profile" | "prefer" => {
-                    cfg.set(name, &args.value(&format!("--{name}"), inline)?)?;
-                }
                 "progress" => output.progress = true,
                 "verbose" => output.verbose = true,
                 "quiet" => output.quiet = true,
@@ -206,7 +382,7 @@ fn run() -> Result<ExitCode> {
                 "archive" | "recursive" | "times" | "compress" => {}
                 "version" => return Ok(print_version()),
                 "help" => return Ok(print_help(USAGE)),
-                _ => return Err(format!("unknown option --{name} (see --help)").into()),
+                _ => return Err(unknown_option(&format!("--{name}"))),
             }
         } else if arg.len() > 1 && arg.starts_with('-') {
             let mut flags = arg[1..].chars();
@@ -220,39 +396,64 @@ fn run() -> Result<ExitCode> {
                     'q' => output.quiet = true,
                     'a' | 'r' | 't' | 'z' => {}
                     'V' => return Ok(print_version()),
-                    'h' => return Ok(print_help(USAGE)),
+                    'h' => return Ok(print_help(SHORT_USAGE)),
                     'j' | 'e' => {
                         // The rest of the word is the value, as in `-j8`.
                         let rest = flags.as_str();
                         let inline = (!rest.is_empty()).then(|| rest.to_string());
                         let name = if c == 'j' { "jobs" } else { "ssh" };
-                        cfg.set(name, &args.value(&format!("-{c}"), inline)?)?;
+                        let flag = format!("-{c}");
+                        let value = args.value(&flag, inline)?;
+                        set(&mut cfg, &flag, name, &value)?;
                         break;
                     }
-                    _ => return Err(format!("unknown option -{c} (see --help)").into()),
+                    // `-delete`, or a letter that means nothing.
+                    _ if arg.len() > 3 => return Err(unknown_option(&arg)),
+                    _ => return Err(unknown_option(&format!("-{c}"))),
                 }
             }
         } else {
             positional.push(arg);
         }
     }
-    if positional.len() > 1 && positional[0] == "probe" {
+    output.dry_run = cfg.options.dry_run;
+    output.json = json;
+    // To copy a directory with such a name, write ./watch.
+    let first = positional.first().map(String::as_str);
+    let is_there = |name: &str| std::path::Path::new(name).exists();
+    let is_command = |name: &str| first == Some(name) && (positional.len() != 2 || !is_there(name));
+    if is_command("probe") {
         return probe(&positional[1..], cfg, output, json);
     }
-    let watch = positional.len() == 3 && positional[0] == "watch";
+    let watch = is_command("watch");
     if watch {
         positional.remove(0);
         cfg.two_way = !one_way;
     } else if one_way {
-        return Err("--one-way is for dsync watch".into());
+        return Err(usage("--one-way is for dsync watch", ""));
     }
     let [src, dst] = &positional[..] else {
-        eprint!("{USAGE}");
-        return Ok(ExitCode::from(2));
+        let form = match watch {
+            true => "dsync watch A B",
+            false => "dsync SRC DST",
+        };
+        return Err(match &positional[..] {
+            [] if !watch => {
+                eprint!("{SHORT_USAGE}");
+                return Ok(ExitCode::from(2));
+            }
+            [] => usage("two places are needed", form),
+            [one] => usage(
+                format!("where to? Only one place was given: {one}"),
+                &format!("the form is {form}"),
+            ),
+            many => usage(
+                format!("two places are needed, but there are {}", many.len()),
+                &format!("the form is {form}; names with spaces need quotes"),
+            ),
+        });
     };
-    output.dry_run = cfg.options.dry_run;
-    output.json = json;
-    let quiet = output.quiet;
+    let (quiet, dry_run) = (output.quiet, output.dry_run);
     cfg.progress = output.progress;
     let ui = ui::Ui::new(output);
     cfg.events = Events::new({
@@ -266,9 +467,9 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::from(if watch { 0 } else { 130 }));
     };
     if json {
-        println!("{}", report.to_json());
+        ui::print_json("report", &report.to_json());
     } else if !quiet {
-        ui::print_summary(&report);
+        ui::print_summary(&report, dry_run);
     }
     Ok(if report.errors() > 0 {
         ExitCode::from(23)
@@ -281,7 +482,12 @@ fn probe(places: &[String], mut cfg: Config, output: ui::Output, json: bool) -> 
     let (src, dst) = match places {
         [src] => (src, None),
         [src, dst] => (src, Some(&dst[..])),
-        _ => return Err("dsync probe takes one or two places".into()),
+        _ => {
+            return Err(usage(
+                "one or two places are needed",
+                "the form is dsync probe SRC [DST]",
+            ));
+        }
     };
     let ui = ui::Ui::new(output);
     cfg.events = Events::new({
@@ -290,7 +496,7 @@ fn probe(places: &[String], mut cfg: Config, output: ui::Output, json: bool) -> 
     });
     let result = dsync::probe(src, dst, &cfg)?;
     match json {
-        true => println!("{}", result.to_json()),
+        true => ui::print_json("probe", &result.to_json()),
         false => ui::print_probe(&result),
     }
     Ok(match result.fastest() {
@@ -314,9 +520,9 @@ fn run_server(mut args: Args) -> Result<ExitCode> {
     let mut cfg = Config::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--port" => cfg.set("port", &args.value("--port", None)?)?,
-            "--cc" => cfg.set("cc", &args.value("--cc", None)?)?,
-            other => return Err(format!("unknown server option {other}").into()),
+            "--port" => set(&mut cfg, "--port", "port", &args.value("--port", None)?)?,
+            "--cc" => set(&mut cfg, "--cc", "cc", &args.value("--cc", None)?)?,
+            other => return Err(usage(format!("there is no server option {other}"), "")),
         }
     }
     dsync::internal::run_ssh_server(cfg.ports, cfg.congestion)?;
@@ -334,9 +540,8 @@ fn run_daemon(mut args: Args) -> Result<ExitCode> {
             "--listen" => {
                 let addr = args.value(name, inline)?;
                 serve.listen = addr.parse().map_err(|_| {
-                    format!(
-                        "--listen: expected ADDRESS:PORT such as 0.0.0.0:{DEFAULT_PORT}, got {addr}"
-                    )
+                    let expected = format!("expected ADDRESS:PORT such as 0.0.0.0:{DEFAULT_PORT}");
+                    usage(format!("--listen: {expected}, got {addr}"), "")
                 })?;
             }
             "--token" => serve.token = args.value(name, inline)?,
@@ -344,21 +549,27 @@ fn run_daemon(mut args: Args) -> Result<ExitCode> {
             "--cert-dir" => serve.cert_dir = args.value(name, inline)?.into(),
             "--cc" => {
                 let mut cfg = Config::default();
-                cfg.set("cc", &args.value(name, inline)?)?;
+                set(&mut cfg, name, "cc", &args.value(name, inline)?)?;
                 serve.congestion = cfg.congestion;
             }
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Ok(print_help(SERVE_USAGE)),
             other => {
-                return Err(
-                    format!("unknown serve option {other} (see dsync serve --help)").into(),
-                );
+                return Err(usage(
+                    format!("dsync serve has no option {other}"),
+                    "dsync serve --help lists all options",
+                ));
             }
         }
     }
-    serve.root = root.ok_or("serve requires --root DIR")?.into();
+    serve.root = root
+        .ok_or_else(|| usage("which directory to serve?", "add --root DIR"))?
+        .into();
     if serve.token.is_empty() {
-        return Err("a token is required (--token or DSYNC_TOKEN)".into());
+        return Err(usage(
+            "a token is needed, which clients have to know",
+            "set DSYNC_TOKEN or add --token TOKEN",
+        ));
     }
     let ui = ui::Ui::new(ui::Output {
         verbose,
@@ -368,4 +579,36 @@ fn run_daemon(mut args: Args) -> Result<ExitCode> {
     serve.events = Events::new(move |event| ui.event(event));
     dsync::serve(serve)?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggests_options() {
+        let hint = |arg: &str| unknown_option(arg).hint.unwrap();
+        assert_eq!(hint("--delte"), "did you mean --delete?");
+        assert_eq!(hint("--exlude"), "did you mean --exclude?");
+        assert_eq!(hint("-dry-run"), "did you mean --dry-run?");
+        assert_eq!(hint("--quite-another"), "dsync --help lists all options");
+    }
+
+    #[test]
+    fn knows_its_settings() {
+        for (name, setting) in WITH_VALUE {
+            let e = Config::default().set(setting, "\0").err();
+            let unknown = e.is_some_and(|e| e.to_string().contains("unknown option"));
+            assert!(!unknown, "{name}");
+            assert!(
+                USAGE.contains(&format!("--{name}"))
+                    || *name == "after"
+                    || *name == "exclude-regex"
+            );
+        }
+        for name in SWITCHES {
+            let always_on = ["archive", "recursive", "times", "compress"].contains(name);
+            assert!(always_on || USAGE.contains(&format!("--{name}")), "{name}");
+        }
+    }
 }

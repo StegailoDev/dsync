@@ -1,7 +1,7 @@
 //! Session setup: locations, SSH bootstrap, the daemon, and the glue that
 //! runs the local half of a transfer.
 
-use crate::error::{Context, Result};
+use crate::error::{Context, Error, Result};
 use crate::event::Events;
 use crate::lanes::{self, Lanes, SessionId, first};
 use crate::proto::*;
@@ -12,7 +12,7 @@ use crate::sender::{Source, run_sender};
 use crate::stats::{Stats, report_progress};
 use crate::transport::{self, Congestion, Fingerprint, Identity};
 use crate::wire::{self, Dec, Frame, hex, read_frame};
-use crate::{bail, err};
+use crate::{ErrorKind, bail, err, gone, misuse};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -51,6 +51,16 @@ pub enum Location {
 }
 
 impl Location {
+    /// The other computer, for messages.
+    fn host(&self) -> &str {
+        match self {
+            Location::Ssh { target, .. } => target,
+            Location::Daemon { host, .. } => host,
+            Location::S3(place) => &place.bucket,
+            Location::Local(path) | Location::Web(path) => path,
+        }
+    }
+
     pub(crate) fn parse_inner(s: &str) -> Result<Self> {
         if let Some(rest) = s.strip_prefix("dsync://") {
             let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -65,6 +75,11 @@ impl Location {
         match scheme.as_deref() {
             Some("http" | "https" | "ftp") => return Ok(Location::Web(s.to_string())),
             Some("s3") => return crate::web::Place::parse(s).map(Location::S3),
+            Some(other) if other.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                let e = err!("dsync does not know {other}://").of(ErrorKind::Usage);
+                let known = "a path, HOST:PATH, dsync://, s3://, http://, https:// or ftp://";
+                return Err(e.hint(format!("a place is {known}")));
+            }
             _ => {}
         }
         let b = s.as_bytes();
@@ -224,6 +239,10 @@ impl Config {
             "false" | "0" | "no" | "off" => Ok(false),
             _ => Err(err!("expected true or false, got {value:?}")),
         };
+        let count = || {
+            let count = value.parse::<usize>();
+            count.map_err(|_| err!("expected a number, got {value:?}"))
+        };
         let mut apply = || -> Result<()> {
             let o = &mut self.options;
             match name {
@@ -234,13 +253,14 @@ impl Config {
                 "fsync" => o.fsync = flag()?,
                 "perms" => o.preserve_perms = flag()?,
                 "compress-level" => {
-                    let level: i32 = value.parse()?;
-                    if !zstd::compression_level_range().contains(&level) {
-                        bail!("level out of range");
-                    }
-                    o.compress_level = level;
+                    let range = zstd::compression_level_range();
+                    let highest = range.end();
+                    let level = value.parse().ok().filter(|level| range.contains(level));
+                    o.compress_level = level.ok_or_else(|| {
+                        err!("expected 0 (off) to {highest}, or a negative number, got {value:?}")
+                    })?;
                 }
-                "jobs" => o.jobs = value.parse::<usize>()?.clamp(1, 64),
+                "jobs" => o.jobs = count()?.clamp(1, 64),
                 "exclude" => o.excludes.push(value.to_string()),
                 "exclude-regex" => {
                     crate::filter::regex(value)?;
@@ -260,7 +280,7 @@ impl Config {
                 "remote-dsync" => self.remote_dsync = value.to_string(),
                 "port" => self.ports = Some(parse_ports(value)?),
                 "connections" => {
-                    let count = value.parse::<usize>()?.max(1);
+                    let count = count()?.max(1);
                     self.connections = count.min(16);
                     self.web_connections = Some(count.min(64));
                 }
@@ -291,7 +311,7 @@ impl Config {
                         _ => bail!("expected newer, src or dst, got {value:?}"),
                     })
                 }
-                "retries" => self.retries = value.parse()?,
+                "retries" => self.retries = count()?.try_into().unwrap_or(u32::MAX),
                 "transport" => {
                     self.transport = match value {
                         "auto" => TransportMode::Auto,
@@ -315,17 +335,18 @@ impl Config {
             }
             Ok(())
         };
-        apply().with_ctx(|| format!("option {name}"))
+        apply()
+            .with_ctx(|| name.to_string())
+            .map_err(|e| e.of(ErrorKind::Usage))
     }
 }
 
 fn parse_ports(s: &str) -> Result<(u16, u16)> {
     let (a, b) = s.split_once('-').unwrap_or((s, s));
-    let (a, b): (u16, u16) = (a.parse()?, b.parse()?);
-    if a > b {
-        bail!("invalid port range {s}");
+    match (a.parse(), b.parse()) {
+        (Ok(a), Ok(b)) if a <= b => Ok((a, b)),
+        _ => bail!("expected a port like 7444 or a range like 7444-7459, got {s:?}"),
     }
-    Ok((a, b))
 }
 
 /// Splits a command line into words, honouring quotes.
@@ -495,19 +516,21 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
             return crate::web::s3_sync(&src, &dst, cfg).await;
         }
         _ if cfg.ignore_existing => {
-            bail!("--ignore-existing only works between two places in S3")
+            misuse!("--ignore-existing only works between two places in S3")
         }
         (Location::S3(_), _) | (_, Location::S3(_)) if cfg.two_way => {
-            bail!("--two-way works between two places in S3, or between two others")
+            misuse!("--two-way works between two places in S3, or between two others")
         }
         (Location::S3(_), Location::Local(_)) | (Location::Local(_), Location::S3(_)) => {
             return crate::web::s3_sync(&src, &dst, cfg).await;
         }
         (Location::S3(_), _) | (_, Location::S3(_)) => {
-            bail!("files in S3 can only be copied to and from a local path or S3")
+            misuse!("files in S3 can only be copied to and from a local path or S3")
         }
         (Location::Web(_), _) | (_, Location::Web(_)) => {
-            bail!("files can only be downloaded from a web server, to a local path")
+            misuse!(
+                "web and FTP servers can only be the source, and the destination has to be local"
+            )
         }
         _ if cfg.two_way => return crate::watch::run(&src, &dst, cfg, true).await,
         _ => {}
@@ -556,7 +579,12 @@ async fn run_session(
         // For two local paths, this process is the server as well.
         (src, Location::Local(path)) => (src, Role::Sender, path.clone()),
         (Location::Local(path), dst) => (dst, Role::Receiver, path.clone()),
-        _ => bail!("either the source or the destination must be local"),
+        _ => {
+            let e = err!("both places are remote, but one has to be on this computer");
+            let hint =
+                "start dsync on one of the two computers instead, like: ssh HOST dsync SRC DST";
+            return Err(e.of(ErrorKind::Usage).hint(hint));
+        }
     };
     let opts = Arc::new(cfg.options.clone());
     let stats = Arc::new(Stats::default());
@@ -592,8 +620,20 @@ async fn run_session(
     }
     link.lost = session.is_lost();
     link.progress = stats.literal_bytes.load(Ordering::Relaxed) > 0;
-    let net = session.end(&cfg.events).await;
-    let (receiver, sender) = result?;
+    let is_gone = |e: &Error| e.kind() == ErrorKind::Connection;
+    if result.as_ref().is_err_and(is_gone) {
+        // The reason may arrive a little later than the end of everything else.
+        let primary = session.lanes.connections().swap_remove(0);
+        let _ = tokio::time::timeout(Duration::from_millis(300), primary.closed()).await;
+    }
+    // Unless it is only that this side has ended.
+    let why = session.lanes.why_failed();
+    let why = why.filter(|why| !is_gone(why));
+    let net = session.end().await;
+    let (receiver, sender) = result.map_err(|e| match why {
+        Some(why) if is_gone(&e) => at(remote, why),
+        _ => e,
+    })?;
     Ok(Report {
         receiver,
         sender,
@@ -703,8 +743,21 @@ async fn connect(remote: &Location, cfg: &Config) -> Result<Connected> {
             let addr = resolve(&host, port)?;
             let key = format!("{host}:{port}");
             let pinned = cfg.fingerprint.or_else(|| known_host(&key));
-            let (ep, conn, seen) =
-                transport::connect(addr, pinned, cfg.congestion, CONNECT_TIMEOUT).await?;
+            let connected = transport::connect(addr, pinned, cfg.congestion, CONNECT_TIMEOUT);
+            let (ep, conn, seen) = connected.await.map_err(|e| {
+                let kind = match e.message().contains("fingerprint") {
+                    true => ErrorKind::Authentication,
+                    false => ErrorKind::Connection,
+                };
+                let hint = match kind {
+                    ErrorKind::Authentication => {
+                        "either the server has a new certificate, or this is another server. If you \
+                         expect that, give the new one with --fingerprint"
+                    }
+                    _ => "is `dsync serve` running there, and does the firewall let UDP through?",
+                };
+                e.of(kind).hint(hint)
+            })?;
             if pinned.is_none() {
                 if let Some(fp) = seen {
                     cfg.events.warn(format!(
@@ -840,11 +893,8 @@ impl Session {
                 let id = d.raw(16)?.try_into()?;
                 session.features = decode_features(&mut d)?;
                 if session.features & F_FILTERS == 0 && cfg.options.needs_filters() {
-                    session.end(&Events::default()).await;
-                    bail!(
-                        "the server runs a dsync that does not know --since, --before and \
-                         --exclude-regex; install 0.4 or later there"
-                    );
+                    session.end().await;
+                    return Err(too_old(remote, "0.4"));
                 }
                 if role == Role::Watch {
                     session.watch = d.var()?;
@@ -852,14 +902,12 @@ impl Session {
                 id
             }
             Some(T_ERROR) => {
-                let why = Dec::new(&buf).str()?.to_string();
-                session.end(&Events::default()).await;
-                if why.starts_with("unknown role") {
-                    bail!(
-                        "the server runs a dsync that cannot do this; install 0.3 or later there"
-                    );
+                let why = error_from(&buf);
+                session.end().await;
+                if why.message().starts_with("unknown role") {
+                    return Err(too_old(remote, "0.3"));
                 }
-                bail!("server refused the session: {why}");
+                return Err(at(remote, why));
             }
             _ => bail!("unexpected handshake reply"),
         };
@@ -882,7 +930,7 @@ impl Session {
         let _ = tokio::time::timeout(limit, &mut self.joiner).await;
     }
 
-    pub async fn end(self, events: &Events) -> NetStats {
+    pub async fn end(self) -> NetStats {
         self.joiner.abort();
         self.child_watcher.abort();
         let conns = self.lanes.connections();
@@ -896,9 +944,8 @@ impl Session {
         let idle = endpoints.iter().filter(udp).map(|e| e.wait_idle());
         let _ = tokio::time::timeout(CLOSE_GRACE, join_all(idle)).await;
         if let Some(server) = self.local_server {
-            if let Ok(Err(e)) = server.await {
-                events.warn(format!("local peer: {e}"));
-            }
+            // The client was told if something went wrong.
+            let _ = server.await;
         }
         let mut children = std::mem::take(&mut *self.extra.children.lock().expect("lanes lock"));
         children.extend(self.child.lock().expect("child lock").take());
@@ -1130,7 +1177,7 @@ async fn open_lane(
     let id = id
         .wait_for(Option::is_some)
         .await
-        .map_err(|_| err!("session ended"))?
+        .map_err(|_| gone!("session ended"))?
         .expect("session id");
     let (mut cs, mut cr) = conn.open_bi().await?;
     let mut join = Frame::new(T_JOIN);
@@ -1139,7 +1186,7 @@ async fn open_lane(
     let mut buf = Vec::new();
     match read_frame(&mut cr, &mut buf).await? {
         Some(T_HELLO_OK) => Ok(conn),
-        Some(T_ERROR) => bail!("server refused the connection: {}", Dec::new(&buf).str()?),
+        Some(T_ERROR) => Err(error_from(&buf)),
         _ => bail!("unexpected reply to join"),
     }
 }
@@ -1229,6 +1276,7 @@ const FAR: Duration = Duration::from_millis(50);
 /// than the TLS handshake.
 const MAX_TCP: usize = 64;
 const ABANDONED: &str = "session abandoned before the handshake";
+const REFUSED: &str = "authentication failed: the server does not know this token";
 
 /// Handles one incoming session on the server side.
 ///
@@ -1258,10 +1306,12 @@ pub async fn serve_connection(
     }
     let hello = match Hello::decode(&buf) {
         Ok(h) => h,
-        Err(e) => return refuse(&conn, &mut cs, &e.to_string()).await,
+        Err(e) => return refuse(&conn, &mut cs, e).await,
     };
     if !transport::constant_time_eq(&hello.token, token) {
-        return refuse(&conn, &mut cs, "authentication failed").await;
+        let e = err!("{REFUSED}").of(ErrorKind::Authentication);
+        let e = e.hint("both sides need the same token, with --token or in DSYNC_TOKEN");
+        return refuse(&conn, &mut cs, e).await;
     }
     if hello.server_role == Role::Probe {
         let id: SessionId = transport::random_bytes::<16>()?;
@@ -1279,22 +1329,23 @@ pub async fn serve_connection(
         Role::Watch => hello.watch & W_WRITES != 0,
     };
     if read_only && writes {
-        return refuse(&conn, &mut cs, "server is read-only").await;
+        let e = err!("the server is read-only").of(ErrorKind::PermissionDenied);
+        return refuse(&conn, &mut cs, e).await;
     }
     let path = match root {
         None => hello.path.clone(),
         Some(root) => match confine(root, &hello.path) {
             Ok(p) => p,
-            Err(e) => return refuse(&conn, &mut cs, &e.to_string()).await,
+            Err(e) => return refuse(&conn, &mut cs, e).await,
         },
     };
     if hello.server_role == Role::Sender && !Path::new(&path).exists() {
-        let msg = format!("source does not exist: {}", hello.path);
-        return refuse(&conn, &mut cs, &msg).await;
+        let e = err!("there is no file or directory {}", hello.path);
+        return refuse(&conn, &mut cs, e.of(ErrorKind::NotFound)).await;
     }
     if hello.server_role == Role::Watch {
         if let Err(e) = prepare_to_watch(&hello, Path::new(&path)) {
-            return refuse(&conn, &mut cs, &e.to_string()).await;
+            return refuse(&conn, &mut cs, e).await;
         }
     }
     // Joinable by extra connections from here on.
@@ -1320,7 +1371,7 @@ pub async fn serve_connection(
     let result = match hello.server_role {
         Role::Sender => {
             let source = Source::Path(path);
-            run_sender(lanes, cs, cr, source, opts, features, stats, events)
+            run_sender(lanes.clone(), cs, cr, source, opts, features, stats, events)
                 .await
                 .map(drop)
         }
@@ -1339,6 +1390,9 @@ pub async fn serve_connection(
         .await
         .map(drop),
     };
+    if let Err(e) = &result {
+        lanes.fail(e, features & F_FILTERS != 0);
+    }
     result.map(|()| true)
 }
 
@@ -1357,6 +1411,37 @@ fn prepare_to_watch(hello: &Hello, path: &Path) -> Result<()> {
         }
         Err(e) => bail!("cannot read {}: {e}", hello.path),
     }
+}
+
+/// What went wrong on the other side.
+fn at(remote: &Location, e: Error) -> Error {
+    match remote {
+        Location::Local(_) => e,
+        remote => e.context(remote.host()),
+    }
+}
+
+fn too_old(remote: &Location, version: &str) -> Error {
+    let e = err!(
+        "{}: the dsync there is too old for this; it needs {version} or later",
+        remote.host()
+    );
+    e.of(ErrorKind::Incompatible)
+        .hint("install the current version there: https://dsync.stegailo.com")
+}
+
+/// Reads an `ERROR` frame.
+pub(crate) fn error_from(payload: &[u8]) -> Error {
+    let mut d = Dec::new(payload);
+    let mut read = || -> Result<Error> {
+        let msg = d.str()?.to_string();
+        // Version 0.3 only sends the message.
+        match d.is_empty() {
+            true => Ok(Error::new(msg)),
+            false => Ok(Error::from_text(d.str()?)),
+        }
+    };
+    read().unwrap_or_else(|e| e)
 }
 
 /// Adds a connection to a running session (`T_JOIN`) and keeps it until it
@@ -1380,7 +1465,7 @@ async fn join_lane(
         _ => None,
     };
     let Some(lanes) = lanes else {
-        wire::write(&mut cs, error_frame("unknown session").finish()).await?;
+        wire::write(&mut cs, error_frame(&err!("unknown session")).finish()).await?;
         let _ = cs.finish();
         let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
         return Ok(());
@@ -1393,11 +1478,11 @@ async fn join_lane(
     Ok(())
 }
 
-async fn refuse(conn: &quinn::Connection, cs: &mut quinn::SendStream, msg: &str) -> Result<bool> {
-    wire::write(cs, error_frame(msg).finish()).await?;
+async fn refuse(conn: &quinn::Connection, cs: &mut quinn::SendStream, e: Error) -> Result<bool> {
+    wire::write(cs, error_frame(&e).finish()).await?;
     let _ = cs.finish();
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-    bail!("{msg}")
+    Err(e)
 }
 
 /// Maps a client-supplied daemon path under `root`, keeping a trailing `/`.
@@ -1428,6 +1513,28 @@ struct Bootstrap {
     token: Vec<u8>,
 }
 
+/// Why there is no server. `ssh` has printed what it knows.
+fn not_started(cfg: &Config, target: &str, code: Option<i32>) -> Error {
+    let (ssh, dsync) = (cfg.ssh.join(" "), &cfg.remote_dsync);
+    match code {
+        // Of ssh itself. All others come from the other computer.
+        Some(255) => err!("cannot connect to {target} over SSH")
+            .of(ErrorKind::Connection)
+            .hint(format!("this has to work first: {ssh} {target}")),
+        Some(126 | 127 | 1 | 9009) => err!("cannot start `{dsync}` on {target}")
+            .of(ErrorKind::NotInstalled)
+            .hint(
+                "dsync has to be installed there, too: https://dsync.stegailo.com. If it is not in \
+                 the PATH, tell where it is with --remote-dsync",
+            ),
+        code => {
+            let code = code.map_or("unknown".into(), |c| c.to_string());
+            err!("`{dsync}` on {target} ended before it was ready, with exit status {code}")
+                .of(ErrorKind::NotInstalled)
+        }
+    }
+}
+
 fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
     let (program, base_args) = cfg
         .ssh
@@ -1450,7 +1557,10 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .with_ctx(|| format!("cannot start {program}"))?;
+        .map_err(|e| {
+            let e = Error::from(e).context(format!("cannot start {program}"));
+            e.hint("an SSH client is needed for HOST:PATH, see --ssh")
+        })?;
     let stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1476,13 +1586,7 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
         _ => {
             let _ = child.kill();
             let status = child.wait().ok();
-            bail!(
-                "could not start `{}` on {target} via ssh (exit status: {}); is dsync installed there? (see --remote-dsync)",
-                cfg.remote_dsync,
-                status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "unknown".into())
-            );
+            return Err(not_started(cfg, target, status.and_then(|s| s.code())));
         }
     };
     // DSYNC-READY 1 <port> <fingerprint> <token> <server-ip|->
@@ -1494,7 +1598,7 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
     // Version 0.1 did not tell.
     let version = parts.get(8).and_then(|v| v.parse().ok()).unwrap_or(1);
     if version != VERSION {
-        bail!("{}", version_mismatch(version));
+        return Err(version_mismatch(version));
     }
     let port: u16 = parts[2].parse()?;
     let fingerprint = transport::parse_fingerprint(parts[3])?;
@@ -1597,9 +1701,12 @@ fn finish_children(mut children: Vec<Child>) {
 fn resolve(host: &str, port: u16) -> Result<SocketAddr> {
     (host, port)
         .to_socket_addrs()
-        .with_ctx(|| format!("cannot resolve {host}"))?
+        .map_err(|e| {
+            let e = Error::from(e).context(format!("cannot find the host {host}"));
+            e.of(ErrorKind::Connection)
+        })?
         .min_by_key(|a| a.is_ipv6())
-        .ok_or_else(|| err!("no address for {host}"))
+        .ok_or_else(|| err!("no address for {host}").of(ErrorKind::Connection))
 }
 
 /// Entry point of `dsync --server`, started over SSH: prints one bootstrap
@@ -1752,8 +1859,7 @@ fn spawn_acceptor(
                     // Extra lanes and stray or unauthenticated connections
                     // don't end the server.
                     Ok(false) => {}
-                    Err(e)
-                        if e.message() == ABANDONED || e.message() == "authentication failed" => {}
+                    Err(e) if e.message() == ABANDONED || e.message() == REFUSED => {}
                     result => {
                         let _ = tx.send(result.map(drop));
                     }
@@ -1802,7 +1908,7 @@ pub fn serve(cfg: ServeConfig) -> Result<()> {
 
 pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
     if cfg.token.is_empty() {
-        bail!("a token is required");
+        misuse!("a token is required, with --token or in DSYNC_TOKEN");
     }
     std::fs::create_dir_all(&cfg.root)?;
     let identity = Identity::load_or_create(&cfg.cert_dir)?;

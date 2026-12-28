@@ -16,7 +16,7 @@ use crate::proto::Totals;
 use crate::scan::{has_trailing_separator, join_safe};
 use crate::session::{Config, Location, Report};
 use crate::stats::{Stats, report_progress};
-use crate::{bail, err};
+use crate::{bail, err, misuse};
 use hyper::StatusCode;
 use std::fs::{self, File};
 use std::io::Write;
@@ -31,7 +31,7 @@ pub async fn s3_sync(src: &Location, dst: &Location, cfg: &Config) -> Result<Rep
         (Location::S3(place), Location::Local(dst)) => s3::download(place, dst, cfg, &stats).await,
         (Location::Local(src), Location::S3(place)) => s3::upload(src, place, cfg, &stats).await,
         (Location::S3(src), Location::S3(dst)) => s3::between(src, dst, cfg, &stats).await,
-        _ => bail!("files can only be copied between S3 and a local path"),
+        _ => misuse!("files can only be copied between S3 and a local path"),
     };
     let report = with_report(cfg, work).await?;
     Ok(Report {
@@ -144,6 +144,7 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
         return Ok(1);
     }
     if cfg.options.dry_run {
+        Stats::add(&stats.files_transferred, 1);
         cfg.events.emit(Event::File(&name));
         return Ok(1);
     }
@@ -213,7 +214,7 @@ async fn is_current(
         return Ok(false);
     };
     if local.is_dir() {
-        bail!("{} is a directory", target.display());
+        misuse!("{} is a directory", target.display());
     }
     if size != Some(local.len()) {
         return Ok(false);

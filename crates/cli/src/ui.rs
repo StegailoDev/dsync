@@ -1,8 +1,10 @@
 //! Terminal output.
 
+use crate::Failure;
+use dsync::internal::json_string;
 use dsync::{Event, Probe, Progress, Report, Route, Synced};
 use std::io::{IsTerminal, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -43,8 +45,14 @@ impl Ui {
 
     pub fn event(&self, event: Event<'_>) {
         let o = &self.output;
+        if o.json {
+            return self.json_event(event);
+        }
         match event {
-            Event::Warning(text) => self.line(&format!("dsync: {text}")),
+            Event::Warning(text) => {
+                let label = paint(YELLOW, "warning:");
+                self.line(&format!("dsync: {label} {text}"));
+            }
             Event::Info(text) if o.verbose || o.daemon => self.line(&format!("dsync: {text}")),
             // The result of a dry run is this list, so it goes to stdout.
             Event::File(path) if o.dry_run && !o.quiet => print_line(path),
@@ -54,16 +62,40 @@ impl Ui {
             Event::File(path) if o.verbose => self.line(path),
             Event::Deleted(path) if o.verbose => self.line(&format!("deleting {path}")),
             Event::Progress(p) => self.progress(p),
-            Event::Watching { files, bytes } if o.json => print_line(&format!(
-                "{{\"watching\":true,\"files\":{files},\"bytes\":{bytes}}}"
-            )),
             Event::Watching { files, bytes } if !o.quiet => self.line(&format!(
                 "watching {} ({}), Ctrl-C to stop",
                 counted(files),
                 human_bytes(bytes as f64)
             )),
-            Event::Synced(s) if o.json => print_line(&synced_as_json(&s)),
             Event::Synced(s) if !o.quiet => self.line(&synced(&s)),
+            _ => {}
+        }
+    }
+
+    /// One object per line on stdout.
+    fn json_event(&self, event: Event<'_>) {
+        let o = &self.output;
+        let named = |event: &str, key: &str, value: &str| {
+            print_json(event, &format!("{{\"{key}\":{}}}", json_string(value)));
+        };
+        match event {
+            Event::Warning(text) => named("warning", "message", text),
+            Event::Info(text) if o.verbose => named("info", "message", text),
+            Event::File(path) if o.verbose || o.dry_run => named("file", "path", path),
+            Event::Deleted(path) if o.verbose || o.dry_run => named("deleted", "path", path),
+            Event::Progress(p) => {
+                let mut s = self.status.lock().unwrap();
+                if p.elapsed - s.last_line < Duration::from_secs(1) {
+                    return;
+                }
+                s.last_line = p.elapsed;
+                print_json("progress", &progress_as_json(&p));
+            }
+            Event::Watching { files, bytes } => print_json(
+                "watching",
+                &format!("{{\"watching\":true,\"files\":{files},\"bytes\":{bytes}}}"),
+            ),
+            Event::Synced(s) => print_json("synced", &synced_as_json(&s)),
             _ => {}
         }
     }
@@ -98,33 +130,141 @@ impl Ui {
             s.last_bytes = p.bytes_done;
             s.last_time = p.elapsed;
         }
-        let percent = if p.bytes_total > 0 {
-            format!(
-                "{:5.1}%",
-                p.bytes_done as f64 * 100.0 / p.bytes_total as f64
-            )
-        } else {
-            "  ...".into()
-        };
-        let line = format!(
-            "{percent} {} / {}  {}/s  files {}/{}{}  {:.0}s",
-            human_bytes(p.bytes_done as f64),
-            human_bytes(p.bytes_total as f64),
-            human_bytes(s.rate),
-            p.files_done,
-            p.files_total,
-            if p.list_complete { "" } else { "+" },
-            p.elapsed.as_secs_f64()
-        );
+        let line = progress_line(&p, s.rate, self.tty);
         let mut err = std::io::stderr().lock();
         if self.tty {
-            let pad = s.width.saturating_sub(line.len());
-            s.width = line.len();
+            let width = line.chars().count();
+            let pad = s.width.saturating_sub(width);
+            s.width = width;
             let _ = write!(err, "\r{line}{}", " ".repeat(pad));
         } else {
             let _ = writeln!(err, "{line}");
         }
         let _ = err.flush();
+    }
+}
+
+/// " 45%  1.20 GiB of 2.65 GiB  850.00 MiB/s  3 of 10 files  2 s left"
+fn progress_line(p: &Progress, rate: f64, bar: bool) -> String {
+    let done = match p.bytes_total {
+        0 => 0.0,
+        total => (p.bytes_done as f64 / total as f64).min(1.0),
+    };
+    let mut line = String::new();
+    if bar {
+        const WIDTH: usize = 12;
+        let full = (done * WIDTH as f64) as usize;
+        line += &"█".repeat(full);
+        line += &"░".repeat(WIDTH - full);
+        line.push(' ');
+    }
+    line += &format!(
+        "{:3.0}%  {} of {}  {}/s  {} of {}{} files",
+        (done * 100.0).floor(),
+        human_bytes(p.bytes_done as f64),
+        human_bytes(p.bytes_total as f64),
+        human_bytes(rate),
+        p.files_done,
+        p.files_total,
+        if p.list_complete { "" } else { "+" },
+    );
+    let left = p.bytes_total.saturating_sub(p.bytes_done) as f64;
+    if p.list_complete && left > 0.0 && rate > 0.0 {
+        let left = Duration::from_secs_f64((left / rate).min(1e7));
+        line += &format!("  {} left", human_time(left));
+    }
+    line
+}
+
+/// "42 s", "3 min 20 s", "2 h 5 min"
+fn human_time(t: Duration) -> String {
+    match t.as_secs() {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 => format!("{} min {} s", s / 60, s % 60),
+        s => format!("{} h {} min", s / 3600, s / 60 % 60),
+    }
+}
+
+fn progress_as_json(p: &Progress) -> String {
+    format!(
+        concat!(
+            "{{\"bytes_done\":{},\"bytes_total\":{},\"files_done\":{},\"files_total\":{},",
+            "\"list_complete\":{},\"elapsed_s\":{:.3}}}"
+        ),
+        p.bytes_done,
+        p.bytes_total,
+        p.files_done,
+        p.files_total,
+        p.list_complete,
+        p.elapsed.as_secs_f64()
+    )
+}
+
+/// Prints an object with the kind of event as its first field.
+pub fn print_json(event: &str, object: &str) {
+    print_line(&format!("{{\"event\":\"{event}\",{}", &object[1..]));
+}
+
+pub fn print_error(e: &Failure, json: bool) {
+    if json {
+        let hint = e.hint.as_deref().map_or("null".into(), json_string);
+        return print_json(
+            "error",
+            &format!(
+                "{{\"error\":{{\"code\":\"{}\",\"message\":{},\"hint\":{hint}}}}}",
+                e.kind.as_str(),
+                json_string(&e.message)
+            ),
+        );
+    }
+    eprintln!("dsync: {} {}", paint(RED, "error:"), e.message);
+    if let Some(hint) = &e.hint {
+        eprintln!("{} {hint}", paint(CYAN, "hint:"));
+    }
+}
+
+const RED: u8 = 31;
+const YELLOW: u8 = 33;
+const CYAN: u8 = 36;
+
+/// For stderr.
+fn paint(color: u8, text: &str) -> String {
+    match has_colors() {
+        true => format!("\x1b[1;{color}m{text}\x1b[0m"),
+        false => text.into(),
+    }
+}
+
+fn has_colors() -> bool {
+    static COLORS: OnceLock<bool> = OnceLock::new();
+    *COLORS.get_or_init(|| {
+        let unwanted = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let dumb = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
+        !unwanted && !dumb && std::io::stderr().is_terminal() && terminal_knows_colors()
+    })
+}
+
+#[cfg(not(windows))]
+fn terminal_knows_colors() -> bool {
+    true
+}
+
+/// Older consoles have to be asked to.
+#[cfg(windows)]
+fn terminal_knows_colors() -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    unsafe extern "system" {
+        fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+    }
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 4;
+    let console = std::io::stderr().as_raw_handle();
+    let mut mode = 0;
+    // SAFETY: stderr stays open, and `mode` is writable.
+    unsafe {
+        GetConsoleMode(console, &mut mode) != 0
+            && SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
     }
 }
 
@@ -188,11 +328,11 @@ fn clear(status: &mut Status) {
     }
 }
 
-pub fn print_summary(r: &Report) {
+pub fn print_summary(r: &Report, dry_run: bool) {
     let t = &r.receiver;
     let secs = r.elapsed.as_secs_f64().max(1e-9);
     let mut line = format!(
-        "{} ({}), {} updated, {} unchanged",
+        "{} ({}): {} updated, {} unchanged",
         counted(t.files),
         human_bytes(t.bytes as f64),
         t.files_transferred,
@@ -201,12 +341,19 @@ pub fn print_summary(r: &Report) {
     if t.files_deleted > 0 {
         line += &format!(", {} deleted", t.files_deleted);
     }
+    if r.sender.files_ignored > 0 {
+        line += &format!(", {} ignored", r.sender.files_ignored);
+    }
     if r.errors() > 0 {
-        line += &format!(", {} errors", r.errors());
+        line += &paint(RED, &format!(", {} failed", r.errors()));
+    }
+    if dry_run {
+        eprintln!("{line}\nnothing was changed (--dry-run)");
+        return;
     }
     eprintln!("{line}");
     eprintln!(
-        "sent {} as {}, reused {}, {:.2}s, {}/s",
+        "sent {} as {}, reused {}, {:.2} s, {}/s",
         human_bytes(t.literal_bytes as f64),
         human_bytes(t.payload_bytes as f64),
         human_bytes(t.matched_bytes as f64),

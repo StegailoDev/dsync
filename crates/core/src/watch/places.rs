@@ -2,11 +2,11 @@
 //! and again.
 
 use super::index::{Index, Watch};
-use crate::bail;
 use crate::error::Result;
 use crate::event::{Event, Events, Synced};
 use crate::session::{Config, Location, Report};
 use crate::web::s3_sync;
+use crate::{bail, misuse};
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ const LIST_EVERY: Duration = Duration::from_secs(30);
 
 pub async fn watch(src: &Location, dst: &Location, cfg: &Config) -> Result<Report> {
     if cfg.two_way && !matches!((src, dst), (Location::S3(_), Location::S3(_))) {
-        bail!("between S3 and a directory, only one direction can be watched (see --one-way)");
+        misuse!("between S3 and a directory, only one direction can be watched (see --one-way)");
     }
     // Changes in a local source are noticed at once.
     let mut changes = None;

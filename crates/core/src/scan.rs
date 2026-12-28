@@ -1,11 +1,11 @@
 //! Source tree walking and path mapping.
 
-use crate::error::{Context, Result};
+use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::meta::Meta;
 use crate::partial::is_temporary;
 use crate::proto::{Entry, Kind};
-use crate::{bail, err};
+use crate::{ErrorKind, bail, err, misuse};
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
 
@@ -35,7 +35,12 @@ pub fn has_trailing_separator(path: &str) -> bool {
 pub fn scan_source(path: &str, filter: &Filter) -> Result<SourceTree> {
     let trailing = has_trailing_separator(path);
     let root = PathBuf::from(if path.is_empty() { "." } else { path });
-    let meta = fs::metadata(&root).with_ctx(|| format!("cannot read source {}", root.display()))?;
+    let meta = fs::metadata(&root).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            err!("there is no file or directory {}", root.display()).of(ErrorKind::NotFound)
+        }
+        _ => Error::from(e).context(format!("cannot read {}", root.display())),
+    })?;
     if meta.is_file() {
         let name = root
             .file_name()
@@ -57,7 +62,7 @@ pub fn scan_source(path: &str, filter: &Filter) -> Result<SourceTree> {
         });
     }
     if !meta.is_dir() {
-        bail!(
+        misuse!(
             "source is neither a file nor a directory: {}",
             root.display()
         );

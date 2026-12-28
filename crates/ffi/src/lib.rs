@@ -3,7 +3,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use dsync::{Config, Event, Events};
+use dsync::{Config, ErrorKind, Event, Events};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -41,6 +41,7 @@ pub struct DsyncReport {
     literal_bytes: u64,
     matched_bytes: u64,
     payload_bytes: u64,
+    files_ignored: u64,
     errors: u64,
     elapsed_seconds: f64,
 }
@@ -61,12 +62,58 @@ pub struct DsyncConfig {
     on_progress: Option<Callback<ProgressFn>>,
 }
 
-thread_local! {
-    static LAST_ERROR: RefCell<CString> = RefCell::default();
+/// What the functions about the last error return.
+#[derive(Default)]
+struct LastError {
+    message: CString,
+    code: CString,
+    hint: Option<CString>,
 }
 
-fn set_error(message: &str) {
-    LAST_ERROR.with(|e| *e.borrow_mut() = c_string(message));
+thread_local! {
+    static LAST_ERROR: RefCell<LastError> = RefCell::default();
+}
+
+struct Failure {
+    message: String,
+    kind: ErrorKind,
+    hint: Option<String>,
+}
+
+impl From<dsync::Error> for Failure {
+    fn from(e: dsync::Error) -> Self {
+        Self {
+            message: e.to_string(),
+            kind: e.kind(),
+            hint: e.hint().map(str::to_string),
+        }
+    }
+}
+
+/// How the functions here are called is all that is checked here.
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            kind: ErrorKind::Usage,
+            hint: None,
+        }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+fn set_error(e: &Failure) {
+    let e = LastError {
+        message: c_string(&e.message),
+        code: c_string(e.kind.as_str()),
+        hint: e.hint.as_deref().map(c_string),
+    };
+    LAST_ERROR.with(|last| *last.borrow_mut() = e);
 }
 
 fn c_string(s: &str) -> CString {
@@ -75,10 +122,16 @@ fn c_string(s: &str) -> CString {
 }
 
 /// Runs `f`, turning errors and panics into `DSYNC_ERROR`.
-fn guard(f: impl FnOnce() -> Result<c_int, String>) -> c_int {
-    let result = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err("internal error".into()));
-    result.unwrap_or_else(|message| {
-        set_error(&message);
+fn guard(f: impl FnOnce() -> Result<c_int, Failure>) -> c_int {
+    let result = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        let e = Failure::from("internal error");
+        Err(Failure {
+            kind: ErrorKind::Other,
+            ..e
+        })
+    });
+    result.unwrap_or_else(|e| {
+        set_error(&e);
         DSYNC_ERROR
     })
 }
@@ -100,7 +153,22 @@ pub extern "C" fn dsync_version() -> *const c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dsync_last_error() -> *const c_char {
-    LAST_ERROR.with(|e| e.borrow().as_ptr())
+    LAST_ERROR.with(|e| e.borrow().message.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsync_last_error_code() -> *const c_char {
+    LAST_ERROR.with(|e| e.borrow().code.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsync_last_error_hint() -> *const c_char {
+    LAST_ERROR.with(|e| {
+        e.borrow()
+            .hint
+            .as_ref()
+            .map_or(std::ptr::null(), |h| h.as_ptr())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -131,7 +199,7 @@ pub unsafe extern "C" fn dsync_config_set(
                 text(value, "value")?,
             )
         };
-        config.config.set(name, value).map_err(|e| e.to_string())?;
+        config.config.set(name, value)?;
         Ok(DSYNC_OK)
     })
 }
@@ -213,7 +281,7 @@ pub unsafe extern "C" fn dsync_sync(
             cfg.progress = given.on_progress.is_some();
             cfg.events = events(given.on_event, given.on_progress);
         }
-        let r = dsync::sync(src, dst, &cfg).map_err(|e| e.to_string())?;
+        let r = dsync::sync(src, dst, &cfg)?;
         // SAFETY: the header requires writable memory or NULL.
         if let Some(out) = unsafe { report.as_mut() } {
             let t = &r.receiver;
@@ -227,12 +295,17 @@ pub unsafe extern "C" fn dsync_sync(
                 literal_bytes: t.literal_bytes,
                 matched_bytes: t.matched_bytes,
                 payload_bytes: t.payload_bytes,
+                files_ignored: r.sender.files_ignored,
                 errors: r.errors(),
                 elapsed_seconds: r.elapsed.as_secs_f64(),
             };
         }
         if r.errors() > 0 {
-            set_error(&format!("{} files failed", r.errors()));
+            set_error(&Failure {
+                message: format!("{} files failed", r.errors()),
+                kind: ErrorKind::Other,
+                hint: None,
+            });
             return Ok(DSYNC_PARTIAL);
         }
         Ok(DSYNC_OK)

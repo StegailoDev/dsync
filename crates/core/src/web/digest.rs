@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use crate::wire::{hex, unhex};
-use crate::{bail, err};
+use crate::{ErrorKind, bail, err};
 use md5::Digest as _;
 use std::io::Read;
 
@@ -36,7 +36,8 @@ impl Digest {
             Some((name, value)) => (Some(name), value),
             None => (None, s),
         };
-        let value = unhex(value)?;
+        let expected = "expected md5, sha1, sha256, sha512 or blake3, then : and the hex digits";
+        let value = unhex(value).map_err(|_| err!("{expected}"))?;
         let name = name.map(|n| n.to_ascii_lowercase().replace('-', ""));
         let algorithm = match (name.as_deref(), value.len()) {
             (Some("md5") | None, 16) => Algorithm::Md5,
@@ -44,7 +45,7 @@ impl Digest {
             (Some("sha256") | None, 32) => Algorithm::Sha256,
             (Some("sha512") | None, 64) => Algorithm::Sha512,
             (Some("blake3"), 32) => Algorithm::Blake3,
-            _ => bail!("expected md5, sha1, sha256, sha512 or blake3, then : and hex digits"),
+            _ => bail!("{expected}"),
         };
         Ok(Self { algorithm, value })
     }
@@ -89,7 +90,8 @@ impl Digest {
                 "the checksum is {}, expected {}",
                 hex(&value),
                 hex(&self.value)
-            ));
+            )
+            .of(ErrorKind::Corrupt));
         }
         Ok(())
     }

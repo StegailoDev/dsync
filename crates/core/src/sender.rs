@@ -9,9 +9,10 @@ use crate::meta::Meta;
 use crate::partial::{self, SEGMENT};
 use crate::proto::*;
 use crate::scan::{SourceTree, join_safe, scan_source};
+use crate::session::error_from;
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
-use crate::{bail, err};
+use crate::{bail, err, gone};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::fs::File;
@@ -168,7 +169,7 @@ pub async fn run_sender(
     let mut signatures = HashMap::<u64, Sender<Vec<ChunkHash>>>::new();
     let (receiver_totals, rest) = loop {
         let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
-            bail!("receiver closed the control stream unexpectedly");
+            return Err(gone!("receiver closed the control stream unexpectedly"));
         };
         match ty {
             T_SIG => {
@@ -252,7 +253,7 @@ pub async fn run_sender(
                 let mut d = Dec::new(&buf);
                 break (Totals::decode(&mut d)?, d.rest().to_vec());
             }
-            T_ERROR => bail!("receiver error: {}", Dec::new(&buf).str()?),
+            T_ERROR => return Err(error_from(&buf)),
             T_WARN => events.warn(Dec::new(&buf).str()?),
             T_NOTE => {
                 let mut d = Dec::new(&buf);
@@ -474,7 +475,7 @@ impl Out<'_> {
         self.started = true;
         self.tx
             .blocking_send(f.finish())
-            .map_err(|_| err!("connection closed"))
+            .map_err(|_| gone!("connection closed"))
     }
 
     fn count(&self, total: &AtomicU64, sent: &AtomicU64, n: usize) {

@@ -23,7 +23,7 @@ pub use upload::upload;
 
 use crate::error::Result;
 use crate::meta::Meta;
-use crate::{bail, err};
+use crate::{ErrorKind, err, misuse};
 use hyper::HeaderMap;
 use tokio::task::JoinSet;
 
@@ -49,10 +49,10 @@ impl Place {
         let rest = s.split_once("://").map_or(s, |(_, rest)| rest);
         let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
         if bucket.is_empty() {
-            bail!("expected s3://BUCKET/PATH, got {s}");
+            misuse!("expected s3://BUCKET/PATH, got {s}");
         }
         if bucket.contains(['@', ':', '?', '#']) {
-            bail!("unusable bucket name {bucket}");
+            misuse!("unusable bucket name {bucket}");
         }
         Ok(Self {
             bucket: bucket.into(),
@@ -209,6 +209,8 @@ fn missing(e: &client::Failure) -> bool {
 
 fn no_bucket(place: &Place) -> crate::error::Error {
     err!("the bucket {} does not exist", place.bucket)
+        .of(ErrorKind::NotFound)
+        .hint("storage other than AWS needs --s3-endpoint or AWS_ENDPOINT_URL")
 }
 
 #[cfg(test)]

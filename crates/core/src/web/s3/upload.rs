@@ -323,7 +323,7 @@ impl Sender {
             }
         }
         if dry_run {
-            self.cfg.events.emit(Event::File(&entry.path));
+            self.sent(&entry.path);
             return Ok(());
         }
         Stats::add(&self.stats.files_planned, 1);

@@ -2,7 +2,7 @@
 //! using several of them.
 
 use crate::error::{Context, Error, Result};
-use crate::{bail, err, transport};
+use crate::{ErrorKind, bail, err, transport};
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -224,6 +224,7 @@ impl Client {
             .map_err(|_| err!("timed out"))
             .and_then(|r| r)
             .with_ctx(|| format!("cannot connect to {}", url.authority()))
+            .map_err(|e| e.of(ErrorKind::Connection))
     }
 
     async fn connect_inner(&self, url: &Url, protocol: Protocol) -> Result<Conn> {
@@ -566,7 +567,15 @@ pub async fn read_all(mut body: Body, limit: usize) -> Result<Vec<u8>> {
 
 /// What went wrong according to a status, for the user.
 pub fn status_error(status: StatusCode) -> Error {
-    err!("the server answered {status}")
+    let e = err!("the server answered {status}");
+    match status.as_u16() {
+        404 | 410 => e.of(ErrorKind::NotFound),
+        401 => e.of(ErrorKind::Authentication).hint(
+            "it wants a login: https://USER:PASSWORD@HOST/... or --header 'Authorization: ...'",
+        ),
+        403 => e.of(ErrorKind::PermissionDenied),
+        _ => e.of(ErrorKind::Connection),
+    }
 }
 
 /// Whether the same request may work later.

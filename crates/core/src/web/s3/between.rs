@@ -17,7 +17,7 @@ use crate::filter::Filter;
 use crate::partial::segment;
 use crate::session::Config;
 use crate::stats::Stats;
-use crate::{bail, err};
+use crate::{ErrorKind, err, misuse};
 use bytes::Bytes;
 use hyper::HeaderMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -85,13 +85,13 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
         prefer: cfg.prefer,
     };
     if rules.two_way && rules.ignore_existing {
-        bail!("--ignore-existing does not go together with --two-way");
+        misuse!("--ignore-existing does not go together with --two-way");
     }
     if rules.two_way {
         crate::watch::no_times(cfg)?;
     }
     if rules.prefer.is_some() && !rules.two_way {
-        bail!("--prefer is for --two-way");
+        misuse!("--prefer is for --two-way");
     }
     let stores = [
         S3::new(src.clone(), &for_source(cfg))?,
@@ -103,7 +103,7 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
         let [a, b] = &prefixes;
         let nested = single.is_none() && (a.starts_with(b.as_str()) || b.starts_with(a.as_str()));
         if a == b || nested {
-            bail!("one of the places is inside the other one");
+            misuse!("one of the places is inside the other one");
         }
     }
     let [a, b] = stores;
@@ -140,7 +140,9 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
     if !is_single && listings[0].is_empty() && !rules.two_way && !copier.sides[0].prefix.is_empty()
     {
         let prefix = &copier.sides[0].prefix;
-        bail!("there is nothing at s3://{}/{prefix}", src.bucket);
+        return Err(
+            err!("there is nothing at s3://{}/{prefix}", src.bucket).of(ErrorKind::NotFound)
+        );
     }
     copier.run(listings, rules).await?;
     Ok(copier.peak.load(Relaxed))
@@ -262,12 +264,15 @@ impl Copier {
             // More likely a mistake than what everyone wants to have deleted.
             let emptied = listings[side].is_empty() && !pair.synced.is_empty();
             if rules.two_way && emptied && !rules.delete && !listings[1 - side].is_empty() {
-                bail!(
-                    "s3://{}/{} is empty, but was not after the last sync. With --delete, \
-                     everything is deleted from the other side, too",
+                let e = err!(
+                    "s3://{}/{} is empty, but was not after the last sync; stopped so that nothing \
+                     is deleted from the other side",
                     self.sides[side].s3.place.bucket,
                     self.sides[side].prefix
                 );
+                return Err(e
+                    .of(ErrorKind::Conflict)
+                    .hint("add --delete to delete everything there, too"));
             }
         }
 
@@ -366,11 +371,14 @@ impl Copier {
         if self.cfg.options.dry_run {
             for task in &tasks {
                 let name = self.name(task.from, &task.path);
+                Stats::add(&self.stats.files_transferred, 1);
+                Stats::add(&self.stats.files_to_src, task.from as u64);
                 self.cfg.events.emit(Event::File(&name));
             }
             for (side, paths) in deletes.iter().enumerate() {
                 for path in paths {
                     let name = self.name(1 - side, path);
+                    Stats::add(&self.stats.files_deleted, 1);
                     self.cfg.events.emit(Event::Deleted(&name));
                 }
             }
@@ -590,7 +598,8 @@ impl Copier {
         let hash = crate::wire::hex(blake3::hash(&data).as_bytes());
         match headers.iter().find(|(name, _)| name == HASH) {
             Some((_, known)) if *known != hash => {
-                bail!("the contents do not match the checksum of the object")
+                return Err(err!("the contents do not match the checksum of the object")
+                    .of(ErrorKind::Corrupt));
             }
             Some(_) => {}
             None => headers.push((HASH.into(), hash)),
@@ -812,7 +821,9 @@ impl Large {
             return Ok(());
         };
         if crate::wire::hex(&whole_of(&hashes)) != *known {
-            bail!("the contents do not match the checksum of the object");
+            return Err(
+                err!("the contents do not match the checksum of the object").of(ErrorKind::Corrupt)
+            );
         }
         Ok(())
     }

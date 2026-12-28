@@ -11,6 +11,7 @@
 //! stays with whichever is faster ([`Lanes::choose_path`]). It does not use
 //! both at once: on a shared link, the UDP flows would leave little to TCP.
 
+use crate::error::Error;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -22,6 +23,10 @@ pub type SessionId = [u8; 16];
 
 /// How long tunnels may take to get up to speed, and how long the
 /// speed is then measured.
+/// Codes for closing a connection after an error, whose message is the reason, or
+/// [`Error::to_text`].
+const FAILED: u32 = 2;
+const FAILED_WITH: u32 = 3;
 const WARM_UP: Duration = Duration::from_secs(4);
 const TRIAL: Duration = Duration::from_secs(2);
 /// How long streams may take to finish on lanes that are no longer used.
@@ -252,8 +257,34 @@ impl Lanes {
     }
 
     pub fn close_all(&self, reason: &[u8]) {
+        self.close(0, reason);
+    }
+
+    /// Ends the session and tells the other side why. Version 0.3 shows this to
+    /// the user as it is.
+    pub fn fail(&self, e: &Error, structured: bool) {
+        match structured {
+            true => self.close(FAILED_WITH, e.to_text().as_bytes()),
+            false => self.close(FAILED, e.message().as_bytes()),
+        }
+    }
+
+    /// What the other side said when it failed.
+    pub fn why_failed(&self) -> Option<Error> {
+        let reasons = self.connections().into_iter().map(|c| c.close_reason());
+        reasons.flatten().find_map(|reason| match reason {
+            quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == quinn::VarInt::from_u32(FAILED_WITH) =>
+            {
+                Some(Error::from_text(&String::from_utf8_lossy(&close.reason)))
+            }
+            _ => None,
+        })
+    }
+
+    fn close(&self, code: u32, reason: &[u8]) {
         for conn in self.connections() {
-            conn.close(quinn::VarInt::from_u32(0), reason);
+            conn.close(quinn::VarInt::from_u32(code), reason);
         }
         // No more lanes will be accepted or watched.
         self.inner.lock().expect("lanes lock").watchers.clear();

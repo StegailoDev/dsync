@@ -22,7 +22,7 @@ use crate::session::{Config, Location, Report, Session};
 use crate::stats::{Stats, report_progress};
 use crate::web::both;
 use crate::wire::{self, read_frame};
-use crate::{bail, err};
+use crate::{ErrorKind, bail, err, misuse};
 use index::{Changes, Index, Watch, below, parent};
 use peer::{Done, Hash, Move, Work};
 use state::{Action, Both, Rules, Synced};
@@ -55,10 +55,10 @@ pub async fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let dst = Location::parse_inner(dst)?;
     no_times(cfg)?;
     if cfg.options.dry_run {
-        bail!("watching cannot be tried without changing anything; see --two-way");
+        misuse!("watching cannot be tried without changing anything; see --two-way");
     }
     match (&src, &dst) {
-        (Location::Web(_), _) | (_, Location::Web(_)) => bail!("web servers cannot be watched"),
+        (Location::Web(_), _) | (_, Location::Web(_)) => misuse!("web servers cannot be watched"),
         (Location::S3(_), _) | (_, Location::S3(_)) => places::watch(&src, &dst, cfg).await,
         _ => run(&src, &dst, cfg, false).await,
     }
@@ -67,7 +67,7 @@ pub async fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
 /// A file that is changed would seem to be deleted, or the other way round.
 pub fn no_times(cfg: &Config) -> Result<()> {
     if cfg.options.has_times() {
-        bail!("--since and --before only work for copying in one direction, once");
+        misuse!("--since and --before only work for copying in one direction, once");
     }
     Ok(())
 }
@@ -169,7 +169,7 @@ impl<'a> Engine<'a> {
         let (local, remote, src_side) = match (src, dst) {
             (Location::Local(a), b) => (a, b, LOCAL),
             (a, Location::Local(b)) => (b, a, REMOTE),
-            _ => bail!("either the source or the destination must be local"),
+            _ => misuse!("either the source or the destination must be local"),
         };
         let root = std::path::absolute(if local.is_empty() { "." } else { local })?;
         let mut remote = remote.clone();
@@ -178,7 +178,7 @@ impl<'a> Engine<'a> {
             let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
             let (a, b) = (real(&root), real(&other));
             if a.starts_with(&b) || b.starts_with(&a) {
-                bail!("one of the directories is inside the other one");
+                misuse!("one of the directories is inside the other one");
             }
             *path = peer::into(&other)?;
         }
@@ -266,7 +266,7 @@ impl<'a> Engine<'a> {
             session, _tasks, ..
         } = live;
         drop(_tasks);
-        let net = session.end(&self.cfg.events).await;
+        let net = session.end().await;
         self.net = [
             self.net[0] + net.udp_tx,
             self.net[1] + net.udp_rx,
@@ -290,11 +290,12 @@ impl<'a> Engine<'a> {
 
     fn emptied(&self, side: usize) -> Error {
         err!(
-            "everything in {} is gone; stopped so that it is not deleted in {}, too. \
-             If it is meant to be, add --delete",
+            "everything in {} is gone; stopped so that it is not deleted in {}, too",
             self.names[side],
             self.names[1 - side]
         )
+        .of(ErrorKind::Conflict)
+        .hint("add --delete if that is what you want")
     }
 
     async fn converse(&mut self, live: &mut Live) -> Result<(), Stop> {
@@ -424,10 +425,12 @@ impl<'a> Engine<'a> {
             for from in [LOCAL, REMOTE] {
                 for path in &plan.copies[from] {
                     let name = self.name(from, path);
+                    Stats::add(&self.stats.files_transferred, 1);
                     self.cfg.events.emit(Event::File(&name));
                 }
                 for path in plan.deletes[1 - from].iter().rev() {
                     let name = self.name(from, path);
+                    self.deleted += 1;
                     self.cfg.events.emit(Event::Deleted(&name));
                 }
             }

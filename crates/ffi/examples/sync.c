@@ -38,8 +38,12 @@ int main(int argc, char **argv)
 
     dsync_report report;
     int status = dsync_sync(argv[1], argv[2], config, &report);
-    if (status != DSYNC_OK)
-        fprintf(stderr, "error: %s\n", dsync_last_error());
+    if (status != DSYNC_OK) {
+        const char *hint = dsync_last_error_hint();
+        fprintf(stderr, "error: %s (%s)\n", dsync_last_error(), dsync_last_error_code());
+        if (hint)
+            fprintf(stderr, "hint: %s\n", hint);
+    }
     if (status != DSYNC_ERROR)
         printf("dsync %s: %llu files, %llu transferred\n", dsync_version(),
                (unsigned long long)report.files,

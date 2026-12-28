@@ -10,7 +10,7 @@
 use crate::error::{Context, Result};
 use crate::proto::ALPN;
 use crate::wire::hex;
-use crate::{bail, err};
+use crate::{err, gone};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -442,9 +442,10 @@ pub async fn connect_on(
     let connecting = endpoint.connect_with(cfg, addr, SERVER_NAME)?;
     let conn = match tokio::time::timeout(timeout, connecting).await {
         Ok(Ok(conn)) => conn,
-        Ok(Err(e)) => bail!("QUIC connection to {addr} failed: {e}"),
+        Ok(Err(e)) => return Err(gone!("cannot connect to {addr}: {e}")),
         Err(_) => {
-            bail!("QUIC connection to {addr} timed out (is UDP to that port allowed by firewalls?)")
+            let e = gone!("cannot connect to {addr}: no answer over UDP");
+            return Err(e.hint("does a firewall block UDP to that port?"));
         }
     };
     Ok((endpoint, conn, verifier.seen()))

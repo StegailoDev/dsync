@@ -48,6 +48,7 @@ typedef struct dsync_report {
     uint64_t literal_bytes; /* file bytes that had to be sent */
     uint64_t matched_bytes; /* file bytes reused at the destination */
     uint64_t payload_bytes; /* bytes sent for file contents, compressed */
+    uint64_t files_ignored; /* left out by exclude, since and the like */
     uint64_t errors;        /* files that failed */
     double elapsed_seconds;
 } dsync_report;
@@ -69,6 +70,16 @@ const char *dsync_version(void);
  */
 const char *dsync_last_error(void);
 
+/*
+ * The same for programs: usage, not_found, permission_denied, authentication,
+ * connection, not_installed, incompatible, conflict, corrupt, disk_full or
+ * other.
+ */
+const char *dsync_last_error_code(void);
+
+/* What may help, or NULL. */
+const char *dsync_last_error_hint(void);
+
 /* A configuration with default settings. Free it with dsync_config_free(). */
 dsync_config *dsync_config_new(void);
 void dsync_config_free(dsync_config *config);
@@ -77,11 +88,17 @@ void dsync_config_free(dsync_config *config);
  * Sets an option named like the command's long flags. Returns DSYNC_OK or
  * DSYNC_ERROR.
  *
- *   "true"/"false":  dry-run checksum delete whole-file fsync perms
- *   numbers:         compress-level jobs connections
- *   text:            exclude (repeatable) ssh remote-dsync port token
- *                    fingerprint
+ *   "true"/"false":  dry-run checksum delete whole-file fsync perms two-way
+ *                    ignore-existing
+ *   numbers:         compress-level jobs connections retries
+ *   times:           since before, such as 7d or 2026-12-31T18:30
+ *   text:            exclude exclude-regex header (these are repeatable)
+ *                    ssh remote-dsync port token fingerprint digest
+ *                    s3-endpoint s3-region s3-profile s3-source-endpoint
+ *                    s3-source-region s3-source-profile
  *   choices:         transport (auto, direct, tcp, ssh)  cc (cubic, bbr)
+ *                    time (either, modified, created)  http (1.1, 2, 3)
+ *                    prefer (newer, src, dst)
  */
 int dsync_config_set(dsync_config *config, const char *name, const char *value);
 
@@ -91,7 +108,9 @@ void dsync_config_on_progress(dsync_config *config, dsync_progress_fn callback, 
 
 /*
  * Synchronizes src into dst and blocks until done. Each is a local path,
- * [user@]host:path or dsync://host[:port]/path; at most one may be remote.
+ * [user@]host:path, dsync://host[:port]/path or s3://bucket/path; at most one
+ * may be remote, except from S3 to S3. src may also be an http://, https:// or
+ * ftp:// address.
  * "src/" means the contents of src, "src" the directory itself.
  *
  * `config` may be NULL for defaults. `report` may be NULL; it is filled in

@@ -11,10 +11,10 @@
 //!   Large files are split into segments with a stream each. Such a stream may
 //!   be reset (`MOVED`) and its segment sent again on another connection.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::meta::{Meta, ns_to_system_time, system_time_ns};
 use crate::wire::{Dec, Frame};
-use crate::{bail, err};
+use crate::{ErrorKind, bail, err};
 use std::time::SystemTime;
 
 /// Version of the messages every dsync since 0.2 understands. It stays as it is:
@@ -375,7 +375,7 @@ impl Hello {
         }
         let version = d.var()?;
         if version != VERSION {
-            bail!("{}", version_mismatch(version));
+            return Err(version_mismatch(version));
         }
         let token = d.bytes()?.to_vec();
         let server_role = match d.u8()? {
@@ -471,16 +471,18 @@ impl Totals {
 }
 
 /// Tells the user what to do when the two sides do not fit together.
-pub fn version_mismatch(other: u64) -> String {
-    format!(
+pub fn version_mismatch(other: u64) -> Error {
+    let e = err!(
         "the two sides run incompatible versions of dsync (one is {}, with protocol {VERSION}, \
          the other one uses protocol {other}); install the same version on both",
         env!("CARGO_PKG_VERSION")
-    )
+    );
+    e.of(ErrorKind::Incompatible)
 }
 
-pub fn error_frame(msg: &str) -> Frame {
+/// Version 0.3 only reads the message.
+pub fn error_frame(e: &Error) -> Frame {
     let mut f = Frame::new(T_ERROR);
-    f.str(msg);
+    f.str(e.message()).str(&e.to_text());
     f
 }

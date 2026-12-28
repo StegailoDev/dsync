@@ -9,7 +9,7 @@ use crate::error::{Context, Error, Result};
 use crate::meta::{self, Meta};
 use crate::session::Config;
 use crate::stats::Stats;
-use crate::{bail, err};
+use crate::{ErrorKind, bail, err};
 use bytes::{Bytes, BytesMut};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,7 +44,14 @@ impl Reply {
     }
 
     fn error(&self) -> Error {
-        err!("the server answered {} {}", self.code, self.text)
+        let e = err!("the server answered {} {}", self.code, self.text);
+        match self.code {
+            530 => e
+                .of(ErrorKind::Authentication)
+                .hint("a login goes into the URL: ftp://USER:PASSWORD@HOST/..."),
+            550 => e.of(ErrorKind::NotFound),
+            _ => e,
+        }
     }
 
     fn check(self) -> Result<Self> {
@@ -94,6 +101,13 @@ impl Ftp {
             .map_err(|_| err!("timed out"))
             .and_then(|r| r)
             .with_ctx(|| format!("cannot connect to {}", url.authority()))
+            .map_err(|e| match e.parts() {
+                (msg, ErrorKind::Other, hint) => {
+                    let e = Error::new(msg).of(ErrorKind::Connection);
+                    hint.into_iter().fold(e, Error::hint)
+                }
+                (msg, kind, hint) => hint.into_iter().fold(Error::new(msg).of(kind), Error::hint),
+            })
     }
 
     /// The path a URL means on the server.

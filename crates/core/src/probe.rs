@@ -8,7 +8,7 @@ use crate::scan::scan_source;
 use crate::session::{Config, Location, Session, TransportMode};
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
-use crate::{bail, err, transport, web};
+use crate::{err, misuse, transport, web};
 use bytes::Bytes;
 use std::fmt::Write;
 use std::fs::File;
@@ -125,7 +125,8 @@ impl Probe {
     }
 }
 
-fn json_string(s: &str) -> String {
+/// Text with quotes around it.
+pub fn json_string(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -144,12 +145,12 @@ pub async fn probe(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> 
     let from = Location::parse(src)?;
     let to = dst.map(Location::parse).transpose()?;
     let (remote, down, up) = match (&from, &to) {
-        (Location::Local(_), None) => bail!("name a remote place, such as host: or a URL"),
-        (Location::Local(_), Some(Location::Local(_))) => bail!("both places are local"),
+        (Location::Local(_), None) => misuse!("name a remote place, such as host: or a URL"),
+        (Location::Local(_), Some(Location::Local(_))) => misuse!("both places are local"),
         (Location::Local(_), Some(to)) => (to, false, true),
         (from, Some(Location::Local(_))) => (from, true, false),
         (from, None) => (from, true, true),
-        (_, Some(_)) => bail!("one of the places must be local"),
+        (_, Some(_)) => misuse!("one of the places must be local"),
     };
     let mut result = Probe::default();
     match remote {
@@ -223,7 +224,7 @@ async fn peer(
         Ok(())
     }
     .await;
-    session.end(&cfg.events).await;
+    session.end().await;
     result
 }
 

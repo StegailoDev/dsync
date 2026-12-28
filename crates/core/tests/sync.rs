@@ -1,6 +1,6 @@
 //! Whole transfers through the public API: local copies and a daemon.
 
-use dsync::{Config, Event, Events, ServeConfig};
+use dsync::{Config, ErrorKind, Event, Events, ServeConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -447,6 +447,8 @@ fn daemon_serves_both_directions_below_its_root() {
     cfg.set("token", "wrong").unwrap();
     let e = dsync::sync(&t.arg("src/"), &format!("{url}/up"), &cfg).unwrap_err();
     assert!(e.to_string().contains("authentication failed"), "{e}");
+    assert_eq!(e.kind(), ErrorKind::Authentication);
+    assert!(e.hint().unwrap().contains("DSYNC_TOKEN"));
 
     cfg.set("token", "secret").unwrap();
     let r = dsync::sync(&t.arg("src/"), &format!("{url}/up"), &cfg).unwrap();
@@ -456,6 +458,13 @@ fn daemon_serves_both_directions_below_its_root() {
     let r = dsync::sync(&format!("{url}/up/"), &t.arg("down"), &cfg).unwrap();
     assert_eq!((r.receiver.files_transferred, r.errors()), (2, 0));
     assert!(same(&t.path("src/big.bin"), &t.path("down/big.bin")));
+
+    let e = dsync::sync(&format!("{url}/none"), &t.arg("down"), &cfg).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound);
+    assert_eq!(
+        e.to_string(),
+        "127.0.0.1: there is no file or directory none"
+    );
 
     // Deletions and dry runs on the server are visible to the client.
     fs::remove_file(t.path("src/deep/er/x")).unwrap();
@@ -472,6 +481,31 @@ fn daemon_serves_both_directions_below_its_root() {
             "{escape}"
         );
     }
+}
+
+#[test]
+fn something_in_the_way() {
+    let t = TempDir::new("way");
+    fs::write(t.path("src/a"), "a").unwrap();
+    fs::write(t.path("src/b"), "b").unwrap();
+    fs::create_dir_all(t.path("dst/a/x")).unwrap();
+    let mut cfg = Config::default();
+    let log = recorder(&mut cfg);
+    let r = dsync::sync(&t.arg("src/"), &t.arg("dst"), &cfg).unwrap();
+    assert_eq!((r.receiver.files_transferred, r.errors()), (1, 1));
+    let expected = "warning a: a directory is in the way (--delete allows it)";
+    assert!(log.lock().unwrap().iter().any(|l| l == expected), "{log:?}");
+    cfg.options.delete = true;
+    let r = dsync::sync(&t.arg("src/"), &t.arg("dst"), &cfg).unwrap();
+    assert_eq!((r.receiver.files_transferred, r.errors()), (1, 0));
+    // Here nothing else can be done.
+    fs::write(t.path("file"), "").unwrap();
+    cfg.options.delete = false;
+    fs::create_dir_all(t.path("src/dir")).unwrap();
+    fs::write(t.path("dst/dir"), "").unwrap();
+    let e = dsync::sync(&t.arg("src/"), &t.arg("dst"), &cfg).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "{e}");
+    assert_eq!(e.hint(), Some("--delete allows it"));
 }
 
 #[test]

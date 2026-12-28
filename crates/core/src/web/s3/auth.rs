@@ -1,9 +1,9 @@
 //! Credentials, settings and signatures (AWS Signature Version 4).
 
 use super::super::http::to_civil;
-use crate::err;
 use crate::error::Result;
 use crate::wire::hex;
+use crate::{ErrorKind, err};
 use ring::{digest, hmac};
 use std::collections::HashMap;
 use std::fmt;
@@ -53,7 +53,8 @@ impl Settings {
         values.extend(section(&secrets, &name).unwrap_or_default());
         if values.is_empty() {
             if let Some(name) = given {
-                return Err(err!("there is no profile {name} in the AWS configuration"));
+                let e = err!("there is no profile {name} in the AWS configuration");
+                return Err(e.of(ErrorKind::Usage));
             }
         }
         let from_vars = || {

@@ -12,10 +12,11 @@ use crate::partial::{self, SEGMENT, Temp};
 use crate::proto::*;
 use crate::scan::{entry_from_meta, has_trailing_separator, join_safe};
 use crate::sender::{MEANTIME, WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, hash_reader};
+use crate::session::error_from;
 use crate::stats::Stats;
 use crate::watch::Sig;
 use crate::wire::{self, Dec, Frame, read_frame};
-use crate::{bail, err};
+use crate::{ErrorKind, bail, err, gone};
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -452,7 +453,9 @@ pub async fn run_receiver(
         let mut index = first_index;
         let list_incomplete = loop {
             let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
-                bail!("sender closed the control stream before the end of the list");
+                return Err(gone!(
+                    "sender closed the control stream before the end of the list"
+                ));
             };
             match ty {
                 T_ENTRIES => {
@@ -527,8 +530,15 @@ pub async fn run_receiver(
                             Kind::File => {
                                 Stats::add(&stats.files, 1);
                                 Stats::add(&stats.bytes, entry.size);
-                                if let Some(item) = plan_file(i, &entry, target, &shared)? {
+                                let item = plan_file(i, &entry, target, &shared);
+                                let item = item.unwrap_or_else(|e| {
+                                    Stats::add(&stats.errors, 1);
+                                    events.warn(format!("{}: {}", entry.path, e.full()));
+                                    None
+                                });
+                                if let Some(item) = item {
                                     if opts.dry_run {
+                                        Stats::add(&stats.files_transferred, 1);
                                         events.emit(Event::File(&entry.path));
                                         continue;
                                     }
@@ -537,7 +547,7 @@ pub async fn run_receiver(
                                     plan_tx
                                         .send(item)
                                         .await
-                                        .map_err(|_| err!("planner stopped"))?;
+                                        .map_err(|_| gone!("planner stopped"))?;
                                 }
                             }
                         }
@@ -545,7 +555,7 @@ pub async fn run_receiver(
                 }
                 T_WARN => shared.events.warn(Dec::new(&buf).str()?),
                 T_LIST_END => break Dec::new(&buf).u8()? != 0,
-                T_ERROR => bail!("sender error: {}", Dec::new(&buf).str()?),
+                T_ERROR => return Err(error_from(&buf)),
                 other => bail!("unexpected frame {other} from sender"),
             }
         };
@@ -569,10 +579,12 @@ pub async fn run_receiver(
                     ctrl_tx
                         .send(f.finish())
                         .await
-                        .map_err(|_| err!("control stream closed"))?;
+                        .map_err(|_| gone!("control stream closed"))?;
                 }
-                Some(Completion::ConnectionLost(e)) => bail!("connection lost: {e}"),
-                None => bail!("transfer tasks stopped unexpectedly"),
+                Some(Completion::ConnectionLost(e)) => {
+                    return Err(gone!("connection lost: {e}"));
+                }
+                None => return Err(gone!("transfer tasks stopped unexpectedly")),
             }
         }
         if !opts.dry_run {
@@ -621,14 +633,14 @@ pub async fn run_receiver(
     ctrl_tx
         .send(done.finish())
         .await
-        .map_err(|_| err!("control stream closed"))?;
+        .map_err(|_| gone!("control stream closed"))?;
     drop(ctrl_tx);
     writer.await??;
 
     let mut buf = Vec::new();
     let sender_totals = loop {
         let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
-            bail!("sender closed the session without a summary");
+            return Err(gone!("sender closed the session without a summary"));
         };
         match ty {
             T_BYE => {
@@ -640,7 +652,7 @@ pub async fn run_receiver(
                 break totals;
             }
             T_WARN => shared.events.warn(Dec::new(&buf).str()?),
-            T_ERROR => bail!("sender error: {}", Dec::new(&buf).str()?),
+            T_ERROR => return Err(error_from(&buf)),
             other => bail!("unexpected frame {other} from sender"),
         }
     };
@@ -729,10 +741,8 @@ fn plan_file(
             }
             if local.is_dir() {
                 if !opts.delete {
-                    bail!(
-                        "cannot replace directory {} with a file (use --delete)",
-                        target.display()
-                    );
+                    let e = err!("a directory is in the way");
+                    return Err(e.of(ErrorKind::Conflict).hint("--delete allows it"));
                 }
                 fs::remove_dir_all(&target)?;
             } else {
@@ -809,7 +819,7 @@ fn planner(
             );
             ctrl_tx
                 .blocking_send(f.finish())
-                .map_err(|_| err!("control stream closed"))?;
+                .map_err(|_| gone!("control stream closed"))?;
             sent += 1;
             continue;
         }
@@ -865,7 +875,7 @@ fn planner(
         );
         ctrl_tx
             .blocking_send(f.finish())
-            .map_err(|_| err!("control stream closed"))?;
+            .map_err(|_| gone!("control stream closed"))?;
         sent += 1;
     }
     Ok(sent)
@@ -907,11 +917,11 @@ fn want_large(
     let send = |f: Frame| {
         ctrl_tx
             .blocking_send(f.finish())
-            .map_err(|_| err!("control stream closed"))
+            .map_err(|_| gone!("control stream closed"))
     };
     let permit = tokio::runtime::Handle::current()
         .block_on(shared.large.clone().acquire_owned())
-        .map_err(|_| err!("session ended"))?;
+        .map_err(|_| gone!("session ended"))?;
     let copy = if old_size == item.size {
         // Without it, the old version is copied later.
         Temp::new(&item.target).ok()
@@ -1306,7 +1316,7 @@ fn write_segment(
                     bail!("segment shorter than announced");
                 }
                 if *hasher.finalize().as_bytes() != expected {
-                    bail!("content hash mismatch after transfer");
+                    return Err(err!("content hash mismatch after transfer").of(ErrorKind::Corrupt));
                 }
                 tmp.complete(offset / SEGMENT, &expected);
                 *done = true;
@@ -1384,7 +1394,7 @@ fn write_file(
         if is_delta {
             return Ok(Completion::Retry(0));
         }
-        bail!("content hash mismatch after transfer");
+        return Err(err!("content hash mismatch after transfer").of(ErrorKind::Corrupt));
     }
     install(tmp, &planned.target, meta, shared, index)?;
     Ok(Completion::Done)
@@ -1559,10 +1569,8 @@ pub fn make_dir(target: &Path, delete: bool) -> Result<()> {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => {
             if !delete {
-                bail!(
-                    "cannot replace file {} with a directory (use --delete)",
-                    target.display()
-                );
+                let e = err!("cannot replace file {} with a directory", target.display());
+                return Err(e.of(ErrorKind::Conflict).hint("--delete allows it"));
             }
             remove_file(target)?;
             fs::create_dir_all(target)?;
