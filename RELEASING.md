@@ -10,15 +10,24 @@ updates the website. Nothing runs on ordinary pushes.
    `[workspace.package] version` and the `dsync-core` entry of
    `[workspace.dependencies]`. Run `cargo check` to update `Cargo.lock`.
 2. Add a `## X.Y.Z` section to `CHANGELOG.md`. It becomes the release notes.
-3. Commit, push, and start the *Release* workflow on `master` by hand. It runs
-   the tests and builds everything without publishing. It also fills the build
-   cache, which makes the real release faster.
-4. Tag and push:
+3. Run what the workflow leaves out to save time: `cargo test --workspace` on
+   Windows, `cargo check --workspace` with the oldest supported Rust
+   (`rust-version` in `Cargo.toml`), `cargo doc -p dsync-core --no-deps`, and
+   `npm run build` in `site/`. After a change of the protocol, also the test
+   `older_versions` with every version since 0.2.0; the workflow only tries the
+   last release.
+4. Commit, push, and start the *Release* workflow on `master` by hand. It runs
+   the tests on Linux and builds everything without publishing. It also fills
+   the build cache, which makes the real release faster.
+5. Tag and push:
 
    ```sh
    git tag vX.Y.Z
    git push origin vX.Y.Z
    ```
+
+The release skips the tests if step 4 has passed for the same commit. Without
+it, they run then.
 
 The workflow stops before publishing anything if the tag does not match the
 version, the changelog has no such section, or a test or build fails.

@@ -1,10 +1,12 @@
-# Tests and lints. Runs as a part of the Release workflow only.
+# Tests and lints. Runs as a part of the Release workflow only. Kept small on
+# purpose: what is not here is tested before a release, see RELEASING.md.
 name: Checks
 
 on:
   workflow_call:
 
 permissions:
+  actions: read
   contents: read
 
 env:
@@ -12,69 +14,41 @@ env:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+      # The run by hand before a release has tested the same commit already.
+      - name: Look for an earlier run
+        if: github.ref_type == 'tag'
+        run: |
+          runs=$(gh run list --workflow release.yml --event workflow_dispatch \
+            --commit "$GITHUB_SHA" --status success --json databaseId --jq length || echo 0)
+          if [ "$runs" -gt 0 ]; then
+            echo "This commit has passed the tests in an earlier run"
+            echo "TESTED=true" >>"$GITHUB_ENV"
+          fi
       - uses: ./.github/actions/rust
+        if: env.TESTED != 'true'
         with:
           name: test
-      - run: cargo test --workspace --locked
-      - name: Work together with released versions
-        if: runner.os == 'Linux'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for version in 0.2.0 0.3.0 0.4.0; do
-            name=dsync-$version-x86_64-unknown-linux-musl.tar.gz
-            gh release download "v$version" -p "$name" -D "$RUNNER_TEMP/$version"
-            tar -xzf "$RUNNER_TEMP/$version/$name" -C "$RUNNER_TEMP/$version"
-            DSYNC_OLD=$(find "$RUNNER_TEMP/$version" -name dsync -type f) \
-              cargo test --locked -p dsync-cli --test cli -- --ignored older_versions
-          done
-
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/rust
-        with:
-          name: lint
           components: rustfmt,clippy
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo doc -p dsync-core --no-deps --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - run: cargo package -p dsync-core -p dsync-cli --locked
-
-  msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - id: version
-        run: sed -n 's/^rust-version = "\(.*\)"/rust=\1/p' Cargo.toml >>"$GITHUB_OUTPUT"
-      - uses: ./.github/actions/rust
-        with:
-          name: msrv
-          toolchain: ${{ steps.version.outputs.rust }}
-      - name: Check with the oldest supported Rust
-        run: cargo check --workspace --locked
-
-  site:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: site
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: site/package-lock.json
-      - run: npm ci
-      - run: npm run build
+      - name: Lint
+        if: env.TESTED != 'true'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        if: env.TESTED != 'true'
+        run: cargo test --workspace --locked
+      - name: Work together with the last released version
+        if: env.TESTED != 'true'
+        run: |
+          gh release download -p 'dsync-*-x86_64-unknown-linux-musl.tar.gz' -D "$RUNNER_TEMP/old"
+          tar -xzf "$RUNNER_TEMP"/old/*.tar.gz -C "$RUNNER_TEMP/old"
+          DSYNC_OLD=$(find "$RUNNER_TEMP/old" -name dsync -type f) \
+            cargo test --locked -p dsync-cli --test cli -- --ignored older_versions
+      - name: Package the crates
+        if: env.TESTED != 'true'
+        run: cargo package -p dsync-core -p dsync-cli --locked

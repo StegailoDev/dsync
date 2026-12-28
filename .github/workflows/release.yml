@@ -1,5 +1,5 @@
 # Pushing a tag vX.Y.Z makes a release, see RELEASING.md. Started by hand, it
-# only builds the archives.
+# only tests and builds, and the release of the same commit skips the tests.
 name: Release
 
 on:
@@ -8,6 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 env:
