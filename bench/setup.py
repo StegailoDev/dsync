@@ -38,13 +38,13 @@ def get(url):
         return r.read()
 
 
-def download(source, into, wanted):
+def download(source, into, wanted, checksums="SHA256SUMS"):
     """Unpacks the wanted files of a release archive after checking its SHA-256."""
     base, name = source
     if all(os.path.exists(os.path.join(into, w)) for w in wanted):
         return
     step(f"downloading {name}")
-    sums = dict(reversed(line.split()) for line in get(f"{base}/SHA256SUMS").decode().splitlines()
+    sums = dict(reversed(line.split()) for line in get(f"{base}/{checksums}").decode().splitlines()
                 if len(line.split()) == 2)
     archive = get(f"{base}/{name}")
     if hashlib.sha256(archive).hexdigest() != sums.get(name):

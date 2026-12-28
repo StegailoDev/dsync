@@ -49,6 +49,40 @@ too, or rsync is left out.
 To clean up, delete those directories, and `~/.mutagen` on the server if you do
 not use mutagen otherwise.
 
+## S3 and downloads from the web
+
+`s3.py` compares dsync with the AWS CLI, rclone and s5cmd for a bucket, and with
+curl, wget and aria2 for an HTTPS link to a file. It runs on Linux or in WSL and
+needs no server, only a bucket of any S3-compatible storage, 8 GB of free disk
+space, and `curl`, `wget` and `aria2c` for the links.
+
+```sh
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=... AWS_ENDPOINT_URL=...
+export BENCH_S3=s3://bucket/dsync-bench   # everything below this prefix is deleted
+python3 s3.py --setup
+python3 s3.py --runs=3
+python3 report.py results/s3.jsonl
+```
+
+One run moves about 45 GB, and storage providers may charge for that.
+`python3 s3.py dsync aws` measures only these two; `--size=200M` (also for
+`--setup`) makes it smaller.
+
+* Each tool uploads the older version of the data into an empty prefix, which is
+  *upload, new*. Then the changed files get their current content, and the
+  command runs again: *upload, changed*. Downloads work the same way, into an
+  empty directory and then over the older version.
+* dsync remembers between runs what it uploaded. That is deleted before the
+  downloads, because another computer would not have it.
+* `aws` is `aws s3 sync` and `aws-cp` is `aws s3 cp --recursive`, both with
+  default settings, except that downloads with `sync` get `--exact-timestamps`:
+  without it they leave out changed files whose size is the same. `aws-crt` is `aws s3 sync` with
+  `preferred_transfer_client = crt`, which Amazon offers for more speed.
+* `--datasets=noise` is a stress test: one file of random bytes, and an older
+  version of the same size that is entirely different. Nothing can be compressed
+  or reused, so everything a tool does besides copying is wasted.
+* *On the wire* counts both directions of the computer's network interface.
+
 ## Method
 
 * **New**: the destination is empty.
@@ -75,6 +109,7 @@ not use mutagen otherwise.
 |---|---|
 | `setup.py` | prepares both machines |
 | `run.py` | runs every tool, dataset and direction |
+| `s3.py` | runs the comparison for S3 and for links |
 | `report.py` | makes tables of the results: medians if there are several runs |
 | `procmon.py`, `measure.py` | record memory and CPU |
 | `mutate.py`, `treehash.py` | change and compare directories |

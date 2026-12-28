@@ -31,7 +31,10 @@ def main():
         return "–" if value is None else f"{value:.{digits}f} {unit}"
 
     def memory(side):
-        return lambda r: r[side].get("peak_ws_mb", r[side].get("peak_rss_mb"))
+        def value(r):
+            stats = r.get(side, {})
+            return stats.get("peak_ws_mb", stats.get("peak_rss_mb"))
+        return value
 
     for dataset, direction, phase in dict.fromkeys(k[:3] for k in cases):
         print(f"\n### {dataset}, {ARROWS[direction]}, {'new' if phase == 'full' else 'changed'}\n")
@@ -46,6 +49,10 @@ def main():
                 print(f"| {tool} | failed | | | | | | {len(rows)} |")
                 continue
             wire = "net_rx" if direction == "push" else "net_tx"
+
+            def on_the_wire(r):
+                return r["wire_mb"] if "wire_mb" in r else r["server"].get(wire, 0) / 1e6
+
             count = str(len(good)) + (f", {len(rows) - len(good)} failed" if len(good) < len(rows) else "")
             print("| " + " | ".join([
                 tool,
@@ -53,8 +60,8 @@ def main():
                 show(median(good, memory("client")), "MB"),
                 show(median(good, memory("server")), "MB"),
                 show(median(good, lambda r: r["client"].get("cpu_s")), "s", 1),
-                show(median(good, lambda r: r["server"].get("cpu_s")), "s", 1),
-                show(median(good, lambda r: r["server"].get(wire, 0) / 1e6), "MB"),
+                show(median(good, lambda r: r.get("server", {}).get("cpu_s")), "s", 1),
+                show(median(good, on_the_wire), "MB"),
                 count,
             ]) + " |")
 
