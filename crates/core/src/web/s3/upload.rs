@@ -1,10 +1,11 @@
 //! From a local directory to S3.
 
-use super::super::hash::{Hashes, hash_file, hash_of_part};
+use super::super::hash::{Hasher, Hashes, hash_file};
+use super::super::payload::{Contents, Range};
 use super::blocks::{self, Match};
 use super::client::{Call, DELETE_AT_ONCE, S3};
 use super::known::{Cache, Started};
-use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
+use super::{BULK, Known, Object, PARTS, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
 use crate::chunk::read_at;
 use crate::err;
 use crate::error::{Error, Result};
@@ -16,18 +17,23 @@ use crate::proto::{Entry, Kind};
 use crate::scan::scan_source;
 use crate::session::Config;
 use crate::stats::Stats;
-use bytes::Bytes;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
-/// Memory for the contents of requests, in KiB.
-const MEMORY: usize = 128 << 10;
+/// Larger files are read again while they are sent.
+const IN_MEMORY: u64 = 256 << 10;
+/// Large files to look through at the same time. Each of them keeps several
+/// processors busy.
+const LOOK_THROUGH: usize = 4;
 const IDLE: Duration = Duration::from_millis(100);
+/// Expected rest of a part, in seconds, that makes it worth sending it twice.
+const SLOW: f64 = 1.0;
 
 /// Where the cache for a single object is.
 pub fn scope_of_one(s3: &S3, key: &str) -> String {
@@ -38,6 +44,8 @@ pub fn scope_of_one(s3: &S3, key: &str) -> String {
 pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) -> Result<usize> {
     let s3 = Arc::new(S3::new(place.clone(), cfg)?);
     let filter = Filter::new(&cfg.options)?;
+    // It takes about as long as looking at the files.
+    s3.connect_early(1);
     let tree = {
         let (src, filter) = (src.to_string(), filter.clone());
         tokio::task::spawn_blocking(move || scan_source(&src, &filter)).await??
@@ -56,19 +64,29 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
         "" => rel.to_string(),
         key => format!("{key}/{rel}"),
     };
+    let needed: usize = tree.entries.iter().map(requests).sum();
+    let connect = |s3: &Arc<S3>, cache: &Cache| {
+        // Without a cache, everything is probably new.
+        if cache.is_empty() && !cfg.options.dry_run {
+            let most = cfg.web_connections.unwrap_or(REQUESTS);
+            s3.connect_early(needed.min(most));
+        }
+    };
     // The key of a file is `prefix` and its path.
     let mut remote = HashMap::new();
     let mut single = None;
     let prefix;
     let scope;
+    let cache;
     if tree.single_file {
         let name = &tree.entries[0].path;
-        let is_dir = key.is_empty()
-            || place.key.ends_with('/')
-            || !s3.list(&format!("{key}/"), None).await?.0.is_empty();
+        let is_dir =
+            key.is_empty() || place.key.ends_with('/') || s3.has_any(&format!("{key}/")).await?;
         let target = if is_dir { below(name) } else { key.to_string() };
         prefix = String::new();
         scope = scope_of_one(&s3, &target);
+        cache = Cache::load(&scope);
+        connect(&s3, &cache);
         if let Some((object, _)) = s3.head(&target).await? {
             remote.insert(target.clone(), object);
         }
@@ -81,14 +99,13 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
             None => prefix.clone(),
         };
         scope = format!("{} {listed}", s3.identity());
-        let mut token: Option<String> = None;
-        loop {
-            let (objects, next) = s3.list(&listed, token.as_deref()).await?;
-            remote.extend(objects.into_iter().map(|o| (o.key.clone(), o)));
-            token = next;
-            if token.is_none() {
-                break;
-            }
+        cache = Cache::load(&scope);
+        connect(&s3, &cache);
+        let files = tree.entries.iter().filter(|e| e.kind == Kind::File);
+        let keys = files.map(|e| format!("{prefix}{}", e.path)).collect();
+        let mut pages = s3.list_all(&listed, keys, false);
+        while let Some(objects) = pages.recv().await {
+            remote.extend(objects?.into_iter().map(|o| (o.key.clone(), o)));
         }
     }
 
@@ -127,30 +144,29 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     }
     stats.list_done.store(true, Relaxed);
 
-    let small = files.iter().filter(|(_, e)| !is_large(e.size)).count();
-    // Parts that the storage copies itself need time, but nothing else. What is
-    // sent has to wait for memory in any case.
-    let may_copy = |(key, e): &(String, Entry)| is_large(e.size) && remote.contains_key(key);
-    let count = match files.iter().any(may_copy) {
-        true => REQUESTS_FOR_SMALL,
-        false => small.clamp(REQUESTS, REQUESTS_FOR_SMALL),
-    };
-    let count = cfg.web_connections.unwrap_or(count);
+    // What takes the longest must not be left for the end.
+    let by_size = |(_, e): &(String, Entry)| std::cmp::Reverse(e.size);
+    files.make_contiguous().sort_by_key(by_size);
+    let useful: usize = files.iter().map(|(_, e)| requests(e)).sum();
+    let most = cfg.web_connections.unwrap_or(REQUESTS_FOR_SMALL);
+    let count = useful.clamp(1, most);
     let sender = Arc::new(Sender {
-        cache: Mutex::new(Cache::load(&scope)),
+        cache: Mutex::new(cache),
         base: tree.base.clone(),
         remote,
         queue: Mutex::new(Queue {
             files,
+            most_sending: cfg.web_connections.unwrap_or(REQUESTS),
+            most_parts: cfg.web_connections.unwrap_or(PARTS),
             ..Queue::default()
         }),
         changed: Notify::new(),
-        memory: Semaphore::new(MEMORY),
         s3,
         cfg: cfg.clone(),
         stats: stats.clone(),
         running: AtomicUsize::new(0),
         peak: AtomicUsize::new(1),
+        typical: Mutex::default(),
     });
     let mut workers = tokio::task::JoinSet::new();
     for _ in 0..count {
@@ -176,6 +192,14 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     Ok(sender.peak.load(Relaxed))
 }
 
+/// How many requests with data a file may need.
+fn requests(entry: &Entry) -> usize {
+    match is_large(entry.size) {
+        true => entry.size.div_ceil(part_size(entry.size)).min(PARTS as u64) as usize,
+        false => 1,
+    }
+}
+
 fn parent(path: &str) -> Option<&str> {
     path.rsplit_once('/').map(|(dir, _)| dir)
 }
@@ -189,21 +213,77 @@ struct Sender {
     cache: Mutex<Cache>,
     queue: Mutex<Queue>,
     changed: Notify,
-    memory: Semaphore,
     running: AtomicUsize,
     peak: AtomicUsize,
+    /// How long a part usually takes, in seconds. 0 if that is not known.
+    typical: Mutex<f64>,
 }
 
 #[derive(Default)]
 struct Queue {
     files: VecDeque<(String, Entry)>,
+    /// Large files of which something has to be sent.
+    large: VecDeque<(String, Entry, Known)>,
+    /// Those that are not small, but are sent at once.
+    bulk: VecDeque<(String, Entry)>,
     parts: VecDeque<(Arc<Large>, u64)>,
-    /// Workers that may still add parts.
+    /// Workers that do something.
+    busy: usize,
+    /// Those that may still add something to the others.
     preparing: usize,
+    looking_through: usize,
+    sending: usize,
+    /// How many parts and files from `bulk` may be sent at the same time. All of
+    /// them start at once: connections that join later stay slow for long.
+    most_sending: usize,
+    /// Those of them that may be parts.
+    most_parts: usize,
+}
+
+impl Queue {
+    fn next(&mut self) -> Option<Work> {
+        if self.sending < self.most_sending {
+            if self.sending < self.most_parts {
+                if let Some((large, index)) = self.parts.pop_front() {
+                    self.sending += 1;
+                    return Some(Work::Part(large, index));
+                }
+            }
+            if let Some((key, entry)) = self.bulk.pop_front() {
+                self.sending += 1;
+                return Some(Work::Bulk(key, entry));
+            }
+        }
+        if self.looking_through < LOOK_THROUGH && self.parts.len() < PARTS {
+            if let Some((key, entry, known)) = self.large.pop_front() {
+                self.preparing += 1;
+                self.looking_through += 1;
+                return Some(Work::Large(key, entry, known));
+            }
+        }
+        // Small files would only slow down the others.
+        let is_line_full = !(self.parts.is_empty() && self.bulk.is_empty());
+        if is_line_full && self.busy >= self.most_sending {
+            return None;
+        }
+        let (key, entry) = self.files.pop_front()?;
+        self.preparing += 1;
+        Some(Work::File(key, entry))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.files.is_empty()
+            && self.large.is_empty()
+            && self.bulk.is_empty()
+            && self.parts.is_empty()
+            && self.preparing == 0
+    }
 }
 
 enum Work {
     File(String, Entry),
+    Large(String, Entry, Known),
+    Bulk(String, Entry),
     Part(Arc<Large>, u64),
 }
 
@@ -211,7 +291,7 @@ enum Work {
 struct Large {
     key: String,
     entry: Entry,
-    file: File,
+    file: Arc<File>,
     part: u64,
     hashes: Hashes,
     upload: String,
@@ -230,25 +310,41 @@ impl Sender {
         while let Some(work) = self.take().await {
             let now = self.running.fetch_add(1, Relaxed) + 1;
             self.peak.fetch_max(now, Relaxed);
-            match work {
-                Work::File(key, entry) => {
-                    let name = entry.path.clone();
-                    if let Err(e) = self.file(key, entry).await {
-                        self.report(&name, &e);
-                    }
-                    self.queue.lock().expect("queue").preparing -= 1;
-                    self.changed.notify_waiters();
-                }
-                Work::Part(large, index) => {
-                    if large.failed.load(Relaxed) {
-                    } else if let Err(e) = self.part(&large, index).await {
-                        if !large.failed.swap(true, Relaxed) {
-                            self.report(&large.entry.path, &e);
-                        }
-                    }
-                }
-            }
+            let is_large = matches!(work, Work::Large(..));
+            let is_sending = matches!(work, Work::Bulk(..) | Work::Part(..));
+            self.do_it(work).await;
             self.running.fetch_sub(1, Relaxed);
+            let mut q = self.queue.lock().expect("queue");
+            q.busy -= 1;
+            q.preparing -= usize::from(!is_sending);
+            q.sending -= usize::from(is_sending);
+            q.looking_through -= usize::from(is_large);
+            drop(q);
+            self.changed.notify_waiters();
+        }
+    }
+
+    async fn do_it(&self, work: Work) {
+        let (name, result) = match work {
+            Work::File(key, entry) => (entry.path.clone(), self.file(key, entry).await),
+            Work::Large(key, entry, known) => {
+                (entry.path.clone(), self.large(key, entry, known).await)
+            }
+            Work::Bulk(key, entry) => {
+                let result = self.at_once(key, &entry).await;
+                (entry.path, result)
+            }
+            Work::Part(large, _) if large.failed.load(Relaxed) => return,
+            Work::Part(large, index) => {
+                let result = self.part(&large, index).await;
+                if result.is_err() && large.failed.swap(true, Relaxed) {
+                    return;
+                }
+                (large.entry.path.clone(), result)
+            }
+        };
+        if let Err(e) = result {
+            self.report(&name, &e);
         }
     }
 
@@ -258,14 +354,11 @@ impl Sender {
             changed.as_mut().enable();
             {
                 let mut q = self.queue.lock().expect("queue");
-                if let Some((large, index)) = q.parts.pop_front() {
-                    return Some(Work::Part(large, index));
+                if let Some(work) = q.next() {
+                    q.busy += 1;
+                    return Some(work);
                 }
-                if let Some((key, entry)) = q.files.pop_front() {
-                    q.preparing += 1;
-                    return Some(Work::File(key, entry));
-                }
-                if q.preparing == 0 {
+                if q.is_finished() {
                     return None;
                 }
             }
@@ -288,7 +381,7 @@ impl Sender {
         let dry_run = self.cfg.options.dry_run;
         if entry.kind == Kind::Dir {
             if !dry_run {
-                self.put(&key, &entry, Bytes::new(), Known::default())
+                self.put(&key, &entry, Contents::default(), Known::default())
                     .await?;
             }
             return Ok(());
@@ -329,26 +422,32 @@ impl Sender {
         Stats::add(&self.stats.files_planned, 1);
         Stats::add(&self.stats.bytes_planned, entry.size);
         if is_large(entry.size) {
-            return self.large(key, entry, &path, old, known).await;
+            let mut q = self.queue.lock().expect("queue");
+            q.large.push_back((key, entry, known));
+            return Ok(());
         }
-        let size = entry.size;
-        let _memory = self.memory(size).await?;
-        let data = tokio::task::spawn_blocking(move || read_part(&File::open(path)?, 0, size));
-        let data = data.await??;
-        let known = Known {
-            hash: Some(*blake3::hash(&data).as_bytes()),
-            ..Known::default()
-        };
-        self.put(&key, &entry, data, known).await?;
-        Stats::add(&self.stats.literal_bytes, size);
-        Stats::add(&self.stats.payload_bytes, size);
-        self.sent(&entry.path);
-        Ok(())
+        if entry.size > BULK {
+            let mut q = self.queue.lock().expect("queue");
+            q.bulk.push_back((key, entry));
+            return Ok(());
+        }
+        self.at_once(key, &entry).await
     }
 
-    async fn memory(&self, size: u64) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let permits = (size >> 10).clamp(1, MEMORY as u64) as u32;
-        Ok(self.memory.acquire_many(permits).await?)
+    /// Sends a whole file with one request.
+    async fn at_once(&self, key: String, entry: &Entry) -> Result<()> {
+        let path = self.base.join(&entry.path);
+        let size = entry.size;
+        let read = tokio::task::spawn_blocking(move || contents(File::open(path)?, size));
+        let (data, hash) = read.await??;
+        let known = Known {
+            hash: Some(hash),
+            ..Known::default()
+        };
+        let data = data.counted(&self.stats);
+        self.put(&key, entry, data, known).await?;
+        self.sent(&entry.path);
+        Ok(())
     }
 
     async fn is_same(
@@ -387,7 +486,7 @@ impl Sender {
         }
     }
 
-    async fn put(&self, key: &str, entry: &Entry, body: Bytes, known: Known) -> Result<()> {
+    async fn put(&self, key: &str, entry: &Entry, body: Contents, known: Known) -> Result<()> {
         let known = self.known(entry, known);
         let mut call = Call::new("PUT", key);
         call.headers = known.to_headers();
@@ -399,16 +498,16 @@ impl Sender {
     }
 
     /// Starts to send a large file. Its parts are sent by everyone.
-    async fn large(
-        &self,
-        key: String,
-        entry: Entry,
-        path: &Path,
-        old: Option<&Object>,
-        known: Known,
-    ) -> Result<()> {
-        let hashes = hash_path(path.to_path_buf(), entry.size).await?;
+    async fn large(&self, key: String, entry: Entry, known: Known) -> Result<()> {
+        let path = self.base.join(&entry.path);
+        let file = Arc::new(tokio::task::spawn_blocking(move || File::open(path)).await??);
+        let old = self.remote.get(&key);
         let part = part_size(entry.size);
+        let (hashes, blocks) = {
+            let (file, size) = (file.clone(), entry.size);
+            let work = move || blocks::describe(&file, size, part);
+            tokio::task::spawn_blocking(work).await??
+        };
         let count = hashes.parts.len();
         let same = old.is_some_and(|o| o.size == entry.size) && known.hash == Some(hashes.whole);
         let comparable = old.is_some_and(|o| part_size(o.size) == part);
@@ -418,15 +517,13 @@ impl Sender {
             .map(|i| is_there(i).then_some(offset(i)))
             .collect();
         let search = old.filter(|_| old_parts.contains(&None) && !self.cfg.options.whole_file);
-        let (blocks, matches) = {
-            let (path, size) = (path.to_path_buf(), entry.size);
-            let old = search.map_or(0, |old| old.size);
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let file = File::open(path)?;
-                let matches = blocks::search(&file, size, &known.blocks, old)?;
-                Ok((blocks::describe(&file, size)?, matches))
-            })
-            .await??
+        let matches = match search.map(|old| old.size) {
+            Some(old) => {
+                let (file, size) = (file.clone(), entry.size);
+                let work = move || blocks::search(&file, size, &known.blocks, old);
+                tokio::task::spawn_blocking(work).await??
+            }
+            None => Vec::new(),
         };
         for (i, place) in old_parts.iter_mut().enumerate() {
             let (offset, len) = segment(entry.size, part, i as u64);
@@ -475,7 +572,7 @@ impl Sender {
             Stats::add(&self.stats.matched_bytes, len);
         }
         let large = Arc::new(Large {
-            file: File::open(path)?,
+            file,
             key,
             entry,
             part,
@@ -499,7 +596,7 @@ impl Sender {
     }
 
     async fn part(&self, large: &Arc<Large>, index: u64) -> Result<()> {
-        let (offset, len) = segment(large.entry.size, large.part, index);
+        let (_, len) = segment(large.entry.size, large.part, index);
         let copied = match large.old[index as usize] {
             // Not every storage can do that.
             Some(from) => self.copy(large, index, from, len).await.ok(),
@@ -510,12 +607,7 @@ impl Sender {
                 Stats::add(&self.stats.matched_bytes, len);
                 etag
             }
-            None => {
-                let etag = self.send(large, index, offset, len).await?;
-                Stats::add(&self.stats.literal_bytes, len);
-                Stats::add(&self.stats.payload_bytes, len);
-                etag
-            }
+            None => self.send(large, index, len).await?,
         };
         large.etags.lock().expect("etags")[index as usize] = Some(etag);
         if large.left.fetch_sub(1, Relaxed) == 1 {
@@ -524,21 +616,109 @@ impl Sender {
         Ok(())
     }
 
-    async fn send(&self, large: &Arc<Large>, index: u64, offset: u64, len: u64) -> Result<String> {
-        let _memory = self.memory(len).await?;
-        let file = large.clone();
-        let data = tokio::task::spawn_blocking(move || {
-            let data = read_part(&file.file, offset, len)?;
-            if hash_of_part(&data, offset) != file.hashes.parts[index as usize] {
-                return Err(err!("file changed while being sent"));
+    async fn send(&self, large: &Arc<Large>, index: u64, len: u64) -> Result<String> {
+        let start = Instant::now();
+        let taken = [Arc::default(), Arc::default()];
+        let mut first = Box::pin(self.send_once(large, index, &taken[0]));
+        let done = loop {
+            if let Ok(done) = tokio::time::timeout(IDLE, first.as_mut()).await {
+                break done;
             }
-            Ok(data)
-        });
+            if self.is_stuck(start, taken[0].load(Relaxed), len) {
+                // The connection of a part that is done already is faster.
+                let second = Box::pin(self.send_once(large, index, &taken[1]));
+                break self.race(large, index, first, second, &taken, len).await;
+            }
+        };
+        let time = start.elapsed().as_secs_f64();
+        let mut typical = self.typical.lock().expect("typical");
+        *typical = match *typical {
+            0.0 => time,
+            typical => 0.8 * typical + 0.2 * time,
+        };
+        done
+    }
+
+    /// Whether everyone waits for a part that takes much longer than others.
+    fn is_stuck(&self, start: Instant, taken: u64, len: u64) -> bool {
+        let is_last = {
+            let q = self.queue.lock().expect("queue");
+            q.parts.is_empty() && q.bulk.is_empty() && q.large.is_empty()
+        };
+        let typical = *self.typical.lock().expect("typical");
+        let time = start.elapsed().as_secs_f64();
+        let rest = (len - taken.min(len)) as f64 * time / taken.max(1) as f64;
+        is_last && typical > 0.0 && time > typical && rest > SLOW.max(1.2 * typical)
+    }
+
+    /// Takes the answer of the faster one of two requests for the same part.
+    async fn race(
+        &self,
+        large: &Large,
+        index: u64,
+        first: impl Future<Output = Result<String>>,
+        second: impl Future<Output = Result<String>>,
+        taken: &[Arc<AtomicU64>; 2],
+        len: u64,
+    ) -> Result<String> {
+        let (mut first, mut second) = (std::pin::pin!(first), std::pin::pin!(second));
+        let (which, done) = std::future::poll_fn(|cx| {
+            if let Poll::Ready(done) = first.as_mut().poll(cx) {
+                return Poll::Ready((0, done));
+            }
+            second.as_mut().poll(cx).map(|done| (1, done))
+        })
+        .await;
+        let is_incomplete = taken[1 - which].load(Relaxed) < len;
+        if done.is_ok() && is_incomplete {
+            // The storage will never have all of the other one.
+            return done;
+        }
+        let other = match which {
+            0 => second.await,
+            _ => first.await,
+        };
+        if done.is_ok() && other.is_ok() {
+            // It was sent twice, but it is only once in the file.
+            self.stats.literal_bytes.fetch_sub(len, Relaxed);
+        }
+        match (done, other) {
+            (Ok(a), Ok(b)) if a != b => {
+                // Which one was the last there? Only encrypted parts differ.
+                let part = large.part;
+                let there = self
+                    .s3
+                    .uploaded(&large.key, &large.upload, large.entry.size, part);
+                let there = there.await?.unwrap_or_default();
+                let found = there.into_iter().find(|(i, _)| *i as u64 == index);
+                let found = found.map(|(_, etag)| etag);
+                found.ok_or_else(|| err!("the storage has lost a part"))
+            }
+            (Ok(etag), _) | (Err(_), Ok(etag)) => Ok(etag),
+            (Err(e), Err(_)) => Err(e),
+        }
+    }
+
+    async fn send_once(
+        &self,
+        large: &Arc<Large>,
+        index: u64,
+        taken: &Arc<AtomicU64>,
+    ) -> Result<String> {
+        let (offset, len) = segment(large.entry.size, large.part, index);
         let number = (index + 1).to_string();
         let query = [("partNumber", &number[..]), ("uploadId", &large.upload)];
         let mut call = Call::new("PUT", &large.key);
         call.query = &query;
-        call.body = data.await??;
+        call.body = Contents::file(Range {
+            file: large.file.clone(),
+            offset,
+            len,
+            hash: large.hashes.parts[index as usize],
+            is_part: true,
+        })
+        .counted(&self.stats)
+        .watched(taken);
         self.s3.call(call).await?.etag()
     }
 
@@ -635,10 +815,29 @@ async fn hash_path(path: PathBuf, size: u64) -> Result<Hashes> {
     tokio::task::spawn_blocking(work).await?
 }
 
-fn read_part(file: &File, offset: u64, len: u64) -> Result<Bytes> {
-    let mut data = vec![0; len as usize];
-    read_at(file, &mut data, offset)?;
-    Ok(data.into())
+/// What to send of a small file, and its hash.
+fn contents(file: File, size: u64) -> Result<(Contents, [u8; 32])> {
+    let mut buf = vec![0; size.min(IN_MEMORY) as usize];
+    let mut hasher = Hasher::new(None);
+    let mut done = 0;
+    while done < size {
+        let n = (size - done).min(IN_MEMORY) as usize;
+        read_at(&file, &mut buf[..n], done)?;
+        hasher.update(&buf[..n]);
+        done += n as u64;
+    }
+    let hash = hasher.finish();
+    if size <= IN_MEMORY {
+        return Ok((buf.into(), hash));
+    }
+    let range = Range {
+        file: Arc::new(file),
+        offset: 0,
+        len: size,
+        hash,
+        is_part: false,
+    };
+    Ok((Contents::file(range), hash))
 }
 
 /// Browsers go by this when they get an object directly.

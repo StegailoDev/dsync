@@ -7,7 +7,6 @@ use super::s3::{Call, Known, S3};
 use crate::err;
 use crate::error::{Error, Result};
 use bytes::Bytes;
-use http_body_util::Full;
 use hyper::StatusCode;
 use std::sync::{Arc, Mutex};
 
@@ -220,7 +219,7 @@ impl Source {
             }
         }
         let request = request
-            .body(Full::default())
+            .body(super::payload::Payload::default())
             .map_err(|e| Failure::File(e.into()))?;
         let response = conn.send(request).await.map_err(Failure::Connection)?;
         let status = response.status();

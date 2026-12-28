@@ -904,6 +904,7 @@ fn rest_of(item: &PlanItem, shared: &Shared) -> Option<(Temp, Vec<bool>)> {
         item.size,
         SEGMENT,
         &identity(item.size, item.meta.mtime),
+        partial::plain_hash,
     )
 }
 

@@ -10,7 +10,7 @@
 //! enough that connections are rarely given up.
 
 use super::digest::Digest;
-use super::hash::in_parallel;
+use super::hash::{Hashes, Units, from_units, hash_of_part, in_parallel, merge};
 use super::http::Url;
 use super::s3::{self, Known};
 use super::source::{Body, Connection, Failure, Source};
@@ -47,7 +47,7 @@ const SHORT: f64 = 0.5;
 const GROWTH: usize = 4;
 /// Files up to this size are small: most of the time goes into waiting for
 /// the server's answer.
-pub const SMALL: u64 = 8 << 20;
+pub const SMALL: u64 = 1 << 20;
 /// Pause after a connection failed before the number grows again. It doubles
 /// every time.
 const HOLD: Duration = Duration::from_secs(10);
@@ -148,6 +148,9 @@ struct Loading {
     item: Item,
     /// Size of a segment.
     segment: u64,
+    /// What the hashes are of, see [`Units`].
+    unit: u64,
+    hashes: Mutex<Vec<Option<[u8; 32]>>>,
     temp: Mutex<Option<Arc<Temp>>>,
     done: Vec<AtomicBool>,
     left: AtomicU64,
@@ -267,6 +270,18 @@ impl Loading {
         partial::segment(self.item.size, self.segment, index)
     }
 
+    /// Of the whole file, if all of it was hashed on its way.
+    fn hashes(&self) -> Option<Hashes> {
+        let units = self.hashes.lock().expect("hashes");
+        let units: Vec<_> = units.iter().copied().collect::<Option<_>>()?;
+        Some(from_units(&units, self.unit, s3::part_size(self.item.size)))
+    }
+
+    fn put_hashes(&self, segment: u64, new: &[[u8; 32]]) {
+        let mut all = self.hashes.lock().expect("hashes");
+        put_hashes(&mut all, segment * self.segment, self.unit, new);
+    }
+
     fn is_done(&self, index: u64) -> bool {
         self.done[index as usize].load(Relaxed)
     }
@@ -277,7 +292,7 @@ impl Loading {
 }
 
 /// Copies the segments that are missing from the version of the file that is
-/// there. Returns which.
+/// there. Returns the hashes of their units.
 fn copy_from(
     old: &Path,
     blocks: &str,
@@ -285,18 +300,18 @@ fn copy_from(
     size: u64,
     segment: u64,
     have: &[bool],
-) -> Result<Vec<bool>> {
+) -> Result<Vec<Option<Vec<[u8; 32]>>>> {
     let old = File::open(old)?;
     let matches = s3::search(&old, old.metadata()?.len(), blocks, size)?;
     in_parallel(have.len() as u64, |i| {
         let (offset, len) = partial::segment(size, segment, i);
         let covers = |m: &&s3::Match| m.object <= offset && offset + len <= m.object + m.len;
         let Some(m) = matches.iter().find(covers).filter(|_| !have[i as usize]) else {
-            return Ok(false);
+            return Ok(None);
         };
         let from = m.file + (offset - m.object);
         let mut buf = vec![0; BUFFER.min(len as usize)];
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = Units::new(unit_size(size, segment), offset);
         let mut done = 0;
         while done < len {
             let n = (len - done).min(BUFFER as u64) as usize;
@@ -305,15 +320,30 @@ fn copy_from(
             hasher.update(&buf[..n]);
             done += n as u64;
         }
-        temp.complete(i, hasher.finalize().as_bytes());
-        Ok(true)
+        let hashes = hasher.finish();
+        temp.complete(i, &merge(&hashes));
+        Ok(Some(hashes))
     })
+}
+
+fn put_hashes(all: &mut [Option<[u8; 32]>], offset: u64, unit: u64, new: &[[u8; 32]]) {
+    let first = offset.checked_div(unit).unwrap_or(0) as usize;
+    for (old, new) in all[first..].iter_mut().zip(new) {
+        *old = Some(*new);
+    }
 }
 
 fn segment_size(size: u64) -> u64 {
     (size / SEGMENTS)
         .next_power_of_two()
         .clamp(1 << 20, 64 << 20)
+}
+
+fn unit_size(size: u64, segment: u64) -> u64 {
+    match size > segment {
+        true => segment.min(s3::part_size(size)),
+        false => 0,
+    }
 }
 
 impl Pool {
@@ -493,13 +523,14 @@ impl Pool {
         let segment = segment_size(item.size);
         let (target, size, identity) = (item.target.clone(), item.size, item.identity);
         let blocks = item.known.as_ref().map(|known| known.blocks.clone());
+        let unit = unit_size(size, segment);
         let find = move || -> Result<(Temp, Vec<bool>)> {
             if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
                 fs::create_dir_all(dir)?;
             }
             let count = size.div_ceil(segment) as usize;
             if count > 1 {
-                if let Some(rest) = Temp::resume(&target, size, segment, &identity) {
+                if let Some(rest) = Temp::resume(&target, size, segment, &identity, hash_of_part) {
                     return Ok(rest);
                 }
                 let temp = Temp::resumable(&target, size, segment, &identity)?;
@@ -508,29 +539,33 @@ impl Pool {
             Ok((Temp::new(&target)?, vec![false; count]))
         };
         let target = item.target.clone();
-        let create = move || -> Result<(Temp, Vec<bool>)> {
+        let create = move || -> Result<(Temp, Vec<bool>, Vec<_>)> {
             let (temp, mut have) = find()?;
+            let units = size.div_ceil(unit.max(1)) as usize;
+            let mut hashes = vec![None; if unit == 0 { 1 } else { units }];
             if let Some(blocks) = blocks {
                 // What cannot be used is loaded.
                 if let Ok(new) = copy_from(&target, &blocks, &temp, size, segment, &have) {
-                    for (have, new) in have.iter_mut().zip(new) {
-                        *have |= new;
+                    for (i, new) in new.into_iter().enumerate() {
+                        let Some(new) = new else { continue };
+                        have[i] = true;
+                        put_hashes(&mut hashes, i as u64 * segment, unit, &new);
                     }
                 }
             }
-            Ok((temp, have))
+            Ok((temp, have, hashes))
         };
         let created = match tokio::task::spawn_blocking(create).await {
             Ok(result) => result,
             Err(e) => Err(e.into()),
         };
-        let (temp, have) = match created {
-            Ok((temp, mut have)) => {
+        let (temp, have, hashes) = match created {
+            Ok((temp, mut have, hashes)) => {
                 if item.late && have.iter().all(|have| *have) {
                     // The metadata is still missing.
                     have.iter_mut().take(1).for_each(|have| *have = false);
                 }
-                (Some(Arc::new(temp)), have)
+                (Some(Arc::new(temp)), have, hashes)
             }
             Err(e) => {
                 self.report(&item.name, &e);
@@ -540,6 +575,8 @@ impl Pool {
         };
         let file = Arc::new(Loading {
             segment,
+            unit,
+            hashes: Mutex::new(hashes),
             temp: Mutex::new(temp),
             left: AtomicU64::new(have.iter().filter(|have| !**have).count() as u64),
             done: have.iter().map(|have| AtomicBool::new(*have)).collect(),
@@ -609,7 +646,7 @@ impl Pool {
                     if file.item.late {
                         meta = known.meta_or(meta.mtime);
                     }
-                    let known = s3::verify(temp.path(), file.item.size, known);
+                    let known = s3::verify(temp.path(), file.item.size, known, file.hashes());
                     let known = known.inspect_err(|_| temp.discard())?;
                     // Otherwise, nothing was loaded and nothing is new.
                     if is_new {
@@ -771,24 +808,27 @@ struct Cursor {
     end: u64,
     /// Not written yet.
     buf: Vec<u8>,
-    hasher: Option<Box<blake3::Hasher>>,
+    hasher: Option<Units>,
     writing: Option<JoinHandle<Written>>,
     spare: Vec<u8>,
 }
 
-type Written = (Vec<u8>, Box<blake3::Hasher>, Result<()>);
+type Written = (Vec<u8>, Units, Result<()>);
 
 impl Cursor {
-    fn new(file: &Loading, segment: u64) -> Self {
+    /// The last one may leave its buffers.
+    fn new(file: &Loading, segment: u64, (mut buf, spare): (Vec<u8>, Vec<u8>)) -> Self {
         let (pos, len) = file.range(segment);
+        buf.clear();
+        buf.reserve(BUFFER.min(len as usize));
         Self {
             segment,
             pos,
             end: pos + len,
-            buf: Vec::with_capacity(BUFFER.min(len as usize)),
-            hasher: Some(Box::default()),
+            buf,
+            hasher: Some(Units::new(file.unit, pos)),
             writing: None,
-            spare: Vec::new(),
+            spare,
         }
     }
 
@@ -940,7 +980,7 @@ impl Link {
         // After an interruption, it goes on in the middle of a segment.
         let mut at = match cursor.take() {
             Some(c) if c.segment == from => c,
-            _ => Cursor::new(file, from),
+            _ => Cursor::new(file, from, Default::default()),
         };
         let result = self.read(id, file, &mut at, to).await;
         *cursor = Some(at);
@@ -1014,13 +1054,14 @@ impl Link {
                 }
                 at.flush(file).await.map_err(Failure::File)?;
                 at.written().await.map_err(Failure::File)?;
-                let hash = at.hasher.as_ref().expect("written").finalize();
+                let hashes = at.hasher.take().expect("written").finish();
                 // No one may see the segment as done, but still as active here.
                 let useful = !file.done[at.segment as usize].swap(true, Relaxed);
                 let next = pool.advance(id, useful);
                 if useful {
+                    file.put_hashes(at.segment, &hashes);
                     if let Some(temp) = file.temp() {
-                        temp.complete(at.segment, hash.as_bytes());
+                        temp.complete(at.segment, &merge(&hashes));
                     }
                     if file.left.fetch_sub(1, Relaxed) == 1 {
                         pool.finish(file).await;
@@ -1028,7 +1069,9 @@ impl Link {
                 }
                 match next {
                     Some(next) => {
-                        *at = Cursor::new(file, next);
+                        let buf = std::mem::take(&mut at.buf);
+                        let spare = std::mem::take(&mut at.spare);
+                        *at = Cursor::new(file, next, (buf, spare));
                         if !self.conn.as_ref().is_none_or(|c| pool.source.wants(c)) {
                             // It goes on with another protocol.
                             self.disconnect();

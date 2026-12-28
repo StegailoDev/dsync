@@ -29,6 +29,14 @@ const RECORD: usize = 4 + 32;
 /// Threads that check what an earlier attempt left.
 const CHECKERS: usize = 8;
 
+/// Hash of a segment that starts at an offset.
+pub type HashOf = fn(&[u8], u64) -> [u8; 32];
+
+/// For segments between two dsyncs.
+pub fn plain_hash(data: &[u8], _offset: u64) -> [u8; 32] {
+    *blake3::hash(data).as_bytes()
+}
+
 /// A temporary file. Unless it is installed, it is deleted when dropped. One
 /// with a log stays if any segment of it is complete.
 pub struct Temp {
@@ -100,6 +108,7 @@ impl Temp {
         size: u64,
         segment: u64,
         identity: &[u8; 32],
+        hash_of: HashOf,
     ) -> Option<(Self, Vec<bool>)> {
         let path = sibling(target, PART);
         let log_path = sibling(target, LOG);
@@ -139,7 +148,7 @@ impl Temp {
                 *slot = Some(<[u8; 32]>::try_from(hash).expect("32 bytes"));
             }
         }
-        let have = check(temp.file(), size, segment, &hashes);
+        let have = check(temp.file(), size, segment, &hashes, hash_of);
         let count = have.iter().filter(|h| **h).count();
         temp.log.as_mut().expect("log").segments = AtomicU64::new(count as u64);
         // The crash may have left half a record at the end.
@@ -227,7 +236,13 @@ impl Drop for Temp {
 }
 
 /// Which segments of a file have the hashes from its log.
-fn check(file: &File, size: u64, segment_size: u64, hashes: &[Option<[u8; 32]>]) -> Vec<bool> {
+fn check(
+    file: &File,
+    size: u64,
+    segment_size: u64,
+    hashes: &[Option<[u8; 32]>],
+    hash_of: HashOf,
+) -> Vec<bool> {
     let next = AtomicUsize::new(0);
     let have: Vec<_> = hashes.iter().map(|_| AtomicBool::new(false)).collect();
     let threads = std::thread::available_parallelism()
@@ -244,8 +259,8 @@ fn check(file: &File, size: u64, segment_size: u64, hashes: &[Option<[u8; 32]>])
                     let Some(hash) = hash else { continue };
                     let (offset, len) = segment(size, segment_size, i as u64);
                     buf.resize(len as usize, 0);
-                    let ok = read_at(file, &mut buf, offset).is_ok()
-                        && blake3::hash(&buf).as_bytes() == hash;
+                    let ok =
+                        read_at(file, &mut buf, offset).is_ok() && hash_of(&buf, offset) == *hash;
                     have[i].store(ok, Relaxed);
                 }
             });
@@ -363,7 +378,7 @@ mod tests {
             write(&t, i);
         }
         // Someone else has to use another file.
-        assert!(Temp::resume(&target, size, SEGMENT, &id).is_none());
+        assert!(Temp::resume(&target, size, SEGMENT, &id, plain_hash).is_none());
         let other = Temp::resumable(&target, size, SEGMENT, &id).unwrap();
         assert!(other.log.is_none());
         drop(other);
@@ -377,12 +392,12 @@ mod tests {
         let mut f = OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(&[7; 9]).unwrap();
         drop(f);
-        let (t, have) = Temp::resume(&target, size, SEGMENT, &id).unwrap();
+        let (t, have) = Temp::resume(&target, size, SEGMENT, &id, plain_hash).unwrap();
         assert_eq!(have, [true, false, false, false, true]);
         assert_eq!(from_bits(&to_bits(&have), 5).unwrap(), have);
         write(&t, 1);
         drop(t);
-        let (t, have) = Temp::resume(&target, size, SEGMENT, &id).unwrap();
+        let (t, have) = Temp::resume(&target, size, SEGMENT, &id, plain_hash).unwrap();
         assert_eq!(have, [true, true, false, false, true]);
         for i in [2, 3] {
             write(&t, i);
@@ -395,7 +410,7 @@ mod tests {
         let t = Temp::resumable(&target, size, SEGMENT, &id).unwrap();
         write(&t, 0);
         drop(t);
-        assert!(Temp::resume(&target, size, SEGMENT, &[2; 32]).is_none());
+        assert!(Temp::resume(&target, size, SEGMENT, &[2; 32], plain_hash).is_none());
         assert_eq!(files(), 1);
         fs::remove_dir_all(dir).unwrap();
     }

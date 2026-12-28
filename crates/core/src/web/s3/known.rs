@@ -45,6 +45,14 @@ impl Cache {
         (known == etag && !etag.is_empty()).then_some(value)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
     pub fn put(&mut self, key: &str, etag: &str, known: Known) {
         self.changed = true;
         self.entries.insert(key.into(), (etag.into(), known));

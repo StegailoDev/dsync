@@ -6,17 +6,18 @@
 
 use super::super::hash::{hash_of_part, whole_of};
 use super::super::http::{both, parse_date};
-use super::client::{Call, DELETE_AT_ONCE, S3};
+use super::client::{Call, DELETE_AT_ONCE, Passed, S3};
 use super::known::Started;
 use super::pair::{Action, Pair, Rules, Tags};
-use super::{HASH, Known, MTIME, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, for_all};
-use super::{is_large, part_size, seconds};
+use super::{BULK, HASH, Known, MTIME, Object, PARTS, Place, REQUESTS, REQUESTS_FOR_SMALL};
+use super::{for_all, is_large, part_size, seconds};
 use crate::error::{Error, Result};
 use crate::event::Event;
 use crate::filter::Filter;
 use crate::partial::segment;
 use crate::session::Config;
 use crate::stats::Stats;
+use crate::wire::unhex;
 use crate::{ErrorKind, err, misuse};
 use bytes::Bytes;
 use hyper::HeaderMap;
@@ -70,6 +71,8 @@ struct Copier {
     direct: AtomicBool,
     requests: Semaphore,
     memory: Semaphore,
+    /// For objects that are not small and go through this computer.
+    bulk: Semaphore,
     running: AtomicUsize,
     peak: AtomicUsize,
     /// The new `ETag`s of what was copied, by path.
@@ -125,6 +128,7 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
         direct: AtomicBool::new(same_storage),
         requests: Semaphore::new(cfg.web_connections.unwrap_or(REQUESTS_FOR_SMALL)),
         memory: Semaphore::new(MEMORY),
+        bulk: Semaphore::new(REQUESTS),
         running: AtomicUsize::new(0),
         peak: AtomicUsize::new(1),
         copied: Mutex::default(),
@@ -193,11 +197,7 @@ async fn resolve(
     };
     let is_dir = dst.key.is_empty()
         || dst.key.ends_with('/')
-        || !stores[1]
-            .list(&directory(&dst.key), None)
-            .await?
-            .0
-            .is_empty();
+        || stores[1].has_any(&directory(&dst.key)).await?;
     let target = if is_dir { inside } else { dst.key.clone() };
     let old = stores[1].head(&target).await?.map(|(object, _)| object);
     Ok(([src.key.clone(), target], Some([Some(object), old])))
@@ -226,21 +226,18 @@ impl Copier {
     async fn list(&self, side: usize) -> Result<Listing> {
         let Side { s3, prefix } = &self.sides[side];
         let mut out = Listing::new();
-        let mut token: Option<String> = None;
-        loop {
-            let (objects, next) = s3.list(prefix, token.as_deref()).await?;
-            for object in objects {
+        // What is missing may be deleted from the other side, or not be copied.
+        let mut pages = s3.list_all(prefix, Vec::new(), true);
+        while let Some(objects) = pages.recv().await {
+            for object in objects? {
                 let path = object.key.strip_prefix(prefix.as_str());
                 // The directory itself may have an object, too.
                 if let Some(path) = path.filter(|p| !p.is_empty()) {
                     out.insert(path.to_string(), object);
                 }
             }
-            token = next;
-            if token.is_none() {
-                return Ok(out);
-            }
         }
+        Ok(out)
     }
 
     /// For the user.
@@ -389,6 +386,8 @@ impl Copier {
             return Ok(());
         }
 
+        // What takes the longest must not be left for the end.
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.object.size));
         let (large, small): (Vec<_>, Vec<_>) =
             tasks.into_iter().partition(|t| is_large(t.object.size));
         let work = |task: Task| {
@@ -396,7 +395,7 @@ impl Copier {
             async move {
                 let name = copier.name(task.from, &task.path);
                 let to_src = task.from as u64;
-                match copier.copy(task).await {
+                match Box::pin(copier.copy(task)).await {
                     Ok(()) => {
                         Stats::add(&copier.stats.files_transferred, 1);
                         Stats::add(&copier.stats.files_to_src, to_src);
@@ -564,8 +563,8 @@ impl Copier {
         answer.etag_of_copy()
     }
 
-    /// Loads some bytes of an object. They stay in memory with the permit.
-    async fn load(&self, from: usize, source: &Object, offset: u64, len: u64) -> Result<Bytes> {
+    /// Asks for some bytes of an object.
+    fn get<'a>(source: &'a Object, offset: u64, len: u64) -> Call<'a> {
         let mut call = Call::new("GET", &source.key);
         call.headers
             .push(("if-match".into(), format!("\"{}\"", source.etag)));
@@ -573,8 +572,13 @@ impl Copier {
             let range = format!("bytes={offset}-{}", offset + len - 1);
             call.headers.push(("range".into(), range));
         }
-        let data = self.sides[from].s3.load(call, len).await?;
-        Ok(data)
+        call
+    }
+
+    /// Loads some bytes of an object. They stay in memory with the permit.
+    async fn load(&self, from: usize, source: &Object, offset: u64, len: u64) -> Result<Bytes> {
+        let call = Self::get(source, offset, len);
+        Ok(self.sides[from].s3.load(call, len).await?)
     }
 
     async fn memory(&self, size: u64) -> Result<SemaphorePermit<'_>> {
@@ -596,6 +600,30 @@ impl Copier {
                 return Ok(etag);
             }
         }
+        let to = &self.sides[1 - task.from].s3;
+        let _bulk = match source.size > BULK {
+            true => Some(self.bulk.acquire().await?),
+            false => None,
+        };
+        let known = headers.iter().find(|(name, _)| name == HASH);
+        let known = known.and_then(|(_, hash)| unhex(hash).ok()?.try_into().ok());
+        if known.is_some() && source.size > 0 && !to.wants_hash_first() {
+            let get = Self::get(source, 0, source.size);
+            let mut put = Call::new("PUT", &key);
+            put.headers = headers;
+            let _running = self.request().await?;
+            let from = &self.sides[task.from].s3;
+            let what = Passed {
+                len: source.size,
+                part: None,
+                expected: known,
+            };
+            let stored = to.pass_on(from, &get, &put, what, &self.stats);
+            // These futures are too large for the stack.
+            let etag = Box::pin(stored).await?.0.etag()?;
+            self.no_longer_direct(direct);
+            return Ok(etag);
+        }
         let _memory = self.memory(source.size).await?;
         let _running = self.request().await?;
         let data = self.load(task.from, source, 0, source.size).await?;
@@ -610,8 +638,8 @@ impl Copier {
         }
         let mut call = Call::new("PUT", &key);
         call.headers = headers;
-        call.body = data;
-        let etag = self.sides[1 - task.from].s3.call(call).await?.etag()?;
+        call.body = data.into();
+        let etag = to.call(call).await?.etag()?;
         self.moved(source.size);
         self.no_longer_direct(direct);
         Ok(etag)
@@ -719,7 +747,9 @@ impl Copier {
             hashes: Mutex::new(vec![None; count]),
         });
         let failed = Arc::new(AtomicBool::new(false));
-        let results = for_all(missing, REQUESTS, |index| {
+        let most = if direct { REQUESTS } else { PARTS };
+        let at_once = self.cfg.web_connections.unwrap_or(most);
+        let results = for_all(missing, at_once, |index| {
             let (copier, large, failed) = (self.clone(), large.clone(), failed.clone());
             async move {
                 if failed.load(Relaxed) {
@@ -773,13 +803,26 @@ impl Copier {
             let etag = to.call(call).await?.etag_of_copy()?;
             Stats::add(&self.stats.matched_bytes, len);
             etag
+        } else if !to.wants_hash_first() {
+            let _running = self.request().await?;
+            let source = &self.sides[from].s3;
+            let get = Self::get(&large.source, offset, len);
+            let what = Passed {
+                len,
+                part: Some(offset),
+                expected: None,
+            };
+            let stored = to.pass_on(source, &get, &call, what, &self.stats);
+            let (answer, hash) = Box::pin(stored).await?;
+            large.hashes.lock().expect("hashes")[index] = Some(hash);
+            answer.etag()?
         } else {
             let _memory = self.memory(len).await?;
             let _running = self.request().await?;
             let data = self.load(from, &large.source, offset, len).await?;
             let hash = hash_of_part(&data, offset);
             large.hashes.lock().expect("hashes")[index] = Some(hash);
-            call.body = data;
+            call.body = data.into();
             let etag = to.call(call).await?.etag()?;
             self.moved(len);
             etag

@@ -9,7 +9,7 @@ use std::fs::File;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-const THREADS: usize = 8;
+const THREADS: usize = 16;
 const BUFFER: usize = 1 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,6 +83,102 @@ fn hash_part(file: &File, offset: u64, len: u64) -> Result<[u8; 32]> {
     Ok(hasher.finalize_non_root())
 }
 
+/// Hashes what comes piece by piece: a whole file, or one of its parts.
+pub struct Hasher {
+    hasher: Box<blake3::Hasher>,
+    is_part: bool,
+}
+
+impl Hasher {
+    /// `part` is the offset, if it is a part.
+    pub fn new(part: Option<u64>) -> Self {
+        let mut hasher = Box::new(blake3::Hasher::new());
+        hasher.set_input_offset(part.unwrap_or(0));
+        Self {
+            hasher,
+            is_part: part.is_some(),
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.hasher.update(data);
+    }
+
+    pub fn finish(&self) -> [u8; 32] {
+        match self.is_part {
+            true => self.hasher.finalize_non_root(),
+            false => *self.hasher.finalize().as_bytes(),
+        }
+    }
+}
+
+/// Hashes a segment of a file unit by unit, so that the hashes of larger and
+/// smaller parts of the file can be made of it.
+pub struct Units {
+    /// 0 if the segment is the whole file.
+    unit: u64,
+    at: u64,
+    hasher: Hasher,
+    done: Vec<[u8; 32]>,
+}
+
+impl Units {
+    /// `offset` is a multiple of `unit`.
+    pub fn new(unit: u64, offset: u64) -> Self {
+        Self {
+            unit,
+            at: offset,
+            hasher: Hasher::new((unit > 0).then_some(offset)),
+            done: Vec::new(),
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let left = match self.unit {
+                0 => u64::MAX,
+                unit => unit - self.at % unit,
+            };
+            let (now, rest) = data.split_at(left.min(data.len() as u64) as usize);
+            self.hasher.update(now);
+            self.at += now.len() as u64;
+            data = rest;
+            if now.len() as u64 == left {
+                self.done.push(self.hasher.finish());
+                self.hasher = Hasher::new(Some(self.at));
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<[u8; 32]> {
+        if self.unit == 0 || self.at % self.unit != 0 {
+            self.done.push(self.hasher.finish());
+        }
+        self.done
+    }
+}
+
+/// Hashes of a whole file and its parts from those of its units.
+pub fn from_units(units: &[[u8; 32]], unit: u64, part: u64) -> Hashes {
+    let [_, _, ..] = units else {
+        return Hashes {
+            whole: units
+                .first()
+                .copied()
+                .unwrap_or(*blake3::hash(&[]).as_bytes()),
+            parts: Vec::new(),
+        };
+    };
+    let mut parts: Vec<_> = units.chunks((part / unit) as usize).map(merge).collect();
+    if parts.len() == 1 {
+        parts.clear();
+    }
+    Hashes {
+        whole: whole_of(units),
+        parts,
+    }
+}
+
 /// The hash of one of several parts.
 pub fn hash_of_part(data: &[u8], offset: u64) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -108,7 +204,8 @@ fn left_len(count: usize) -> usize {
     count.next_power_of_two() / 2
 }
 
-fn merge(parts: &[[u8; 32]]) -> [u8; 32] {
+/// The hash of a part from those of its own parts.
+pub fn merge(parts: &[[u8; 32]]) -> [u8; 32] {
     if let [one] = parts {
         return *one;
     }
@@ -126,6 +223,25 @@ mod tests {
         let data: Vec<u8> = (0..40_000u32).flat_map(|i| (i * i).to_le_bytes()).collect();
         std::fs::write(&path, &data).unwrap();
         let file = File::open(&path).unwrap();
+        for size in [20_480, 32_768, 100_001, 160_000] {
+            let expected = hash_file(&file, size, 8192).unwrap();
+            for (unit, segment) in [(4096, 4096), (4096, 32_768), (8192, 16_384)] {
+                let mut units = Vec::new();
+                for offset in (0..size).step_by(segment) {
+                    let end = size.min(offset + segment as u64);
+                    let mut u = Units::new(unit, offset);
+                    let data = &data[offset as usize..end as usize];
+                    data.chunks(5000).for_each(|piece| u.update(piece));
+                    let done = u.finish();
+                    assert_eq!(merge(&done), hash_of_part(data, offset));
+                    units.extend(done);
+                }
+                assert_eq!(from_units(&units, unit, 8192), expected);
+            }
+        }
+        let mut one = Units::new(0, 0);
+        one.update(&data);
+        assert_eq!(one.finish(), [*blake3::hash(&data).as_bytes()]);
         for size in [0, 1, 4096, 8192, 8193, 20_480, 32_768, 100_001, 160_000] {
             let data = &data[..size as usize];
             let hashes = hash_file(&file, size, 8192).unwrap();

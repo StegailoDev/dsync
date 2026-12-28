@@ -2,11 +2,12 @@
 
 use super::super::digest::Digest;
 use super::super::fetch::{Loaded, Pool};
+use super::super::hash::{Hashes, hash_file};
 use super::super::source::Source;
 use super::super::tree::{Remote, Tree};
 use super::client::S3;
 use super::known::Cache;
-use super::{AT_FIRST, Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
+use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
 use crate::error::{Context, Result};
 use crate::scan::{has_trailing_separator, join_safe};
 use crate::session::Config;
@@ -30,7 +31,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     let key = place.key.trim_end_matches('/');
     let whole = key.is_empty() || place.key.ends_with('/');
     if is_new(&root) {
-        s3.connect_early(count.min(AT_FIRST));
+        s3.connect_early(count);
     }
     if !whole {
         if let Some((object, known)) = s3.head(key).await? {
@@ -46,8 +47,12 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         true => String::new(),
         false => format!("{}/", key.rsplit('/').next().unwrap_or(key)),
     };
-    let first = s3.list(&prefix, None).await?;
-    if first.0.is_empty() && !prefix.is_empty() {
+    let scope = format!("{} {prefix}", s3.identity());
+    let cache = Cache::load(&scope);
+    // What is missing will be missing here, too.
+    let mut pages = s3.list_all(&prefix, cache.keys().cloned().collect(), true);
+    let first = pages.recv().await.unwrap_or(Ok(Vec::new()))?;
+    if first.is_empty() && !prefix.is_empty() {
         return Err(
             err!("there is nothing at s3://{}/{prefix}", place.bucket).of(ErrorKind::NotFound)
         );
@@ -59,7 +64,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         cfg,
         cfg.options.preserve_perms,
     );
-    pool.start_with(AT_FIRST);
+    pool.start_with(REQUESTS);
     if cfg.web_connections.is_none() {
         pool.allow_for_small(REQUESTS_FOR_SMALL);
     }
@@ -70,7 +75,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     };
     let mut planner = Planner {
         s3: s3.clone(),
-        cache: Cache::load(&format!("{} {prefix}", s3.identity())),
+        cache,
         tree,
         root,
         prefix,
@@ -81,16 +86,16 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     };
     let mut page = first;
     let listed = loop {
-        let result = planner.plan(page.0).await;
+        let result = planner.plan(page).await;
         if let Err(e) = result {
             pool.close();
             loading.abort();
             return Err(e);
         }
-        let Some(token) = page.1 else { break true };
-        page = match s3.list(&planner.prefix, Some(&token)).await {
-            Ok(page) => page,
-            Err(e) => {
+        page = match pages.recv().await {
+            None => break true,
+            Some(Ok(page)) => page,
+            Some(Err(e)) => {
                 cfg.events.warn(format!("cannot list all objects: {e}"));
                 Stats::add(&stats.errors, 1);
                 break false;
@@ -138,7 +143,9 @@ struct Planner<'a> {
 
 impl Planner<'_> {
     /// Decides about the objects of a page.
-    async fn plan(&mut self, objects: Vec<Object>) -> Result<()> {
+    async fn plan(&mut self, mut objects: Vec<Object>) -> Result<()> {
+        // What takes the longest must not be left for the end.
+        objects.sort_by_key(|o| std::cmp::Reverse(o.size));
         let mut unknown = Vec::new();
         tokio::task::block_in_place(|| {
             for object in objects {
@@ -276,7 +283,7 @@ async fn one(
         cfg,
         cfg.options.preserve_perms,
     );
-    pool.start_with(AT_FIRST);
+    pool.start_with(REQUESTS);
     // Other files in the directory have nothing to do with this one.
     let mut only = cfg.clone();
     only.options.delete = false;
@@ -286,7 +293,7 @@ async fn one(
     tree.file(file);
     stats.list_done.store(true, Relaxed);
     pool.close();
-    let count = cfg.web_connections.unwrap_or(super::super::CONNECTIONS);
+    let count = cfg.web_connections.unwrap_or(REQUESTS);
     pool.run(count.min(Pool::useful(object.size)), None).await?;
     tree.finish(true);
     // Its parts make later uploads of the file faster.
@@ -317,14 +324,19 @@ pub fn split_target(dst: &str, target: PathBuf, from: &str) -> Result<(PathBuf, 
     Ok((dir, name))
 }
 
-/// Checks a file that was loaded and finds out what later runs can use.
-pub fn verify(path: &Path, size: u64, known: Known) -> Result<Known> {
+/// Checks a file that was loaded and finds out what later runs can use. Without
+/// its `hashes`, it is read once more.
+pub fn verify(path: &Path, size: u64, known: Known, hashes: Option<Hashes>) -> Result<Known> {
     if known.hash.is_none() && !is_large(size) {
         return Ok(known);
     }
-    let file = std::fs::File::open(path)?;
-    let hashes = super::super::hash::hash_file(&file, size, part_size(size))
-        .with_ctx(|| "cannot read what was loaded")?;
+    let hashes = match hashes {
+        Some(hashes) => hashes,
+        None => {
+            let file = std::fs::File::open(path)?;
+            hash_file(&file, size, part_size(size)).with_ctx(|| "cannot read what was loaded")?
+        }
+    };
     if known.hash.is_some_and(|hash| hash != hashes.whole) {
         return Err(
             err!("the contents do not match the checksum of the object").of(ErrorKind::Corrupt)

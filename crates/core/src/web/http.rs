@@ -1,10 +1,11 @@
 //! A small HTTP client: connections are explicit, because downloads are about
 //! using several of them.
 
+use super::payload::Payload;
 use crate::error::{Context, Error, Result};
 use crate::{ErrorKind, bail, err, transport};
 use bytes::{Buf, Bytes};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper::header::{HOST, HeaderValue, LOCATION, USER_AGENT};
@@ -207,8 +208,8 @@ pub struct Conn {
 }
 
 enum Sender {
-    Http1(http1::SendRequest<Full<Bytes>>),
-    Http2(http2::SendRequest<Full<Bytes>>),
+    Http1(http1::SendRequest<Payload>),
+    Http2(http2::SendRequest<Payload>),
     Http3(
         h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         quinn::Connection,
@@ -362,7 +363,7 @@ impl Client {
                     request = request.header(name, value);
                 }
             }
-            let response = conn.send(request.body(Full::default())?).await?;
+            let response = conn.send(request.body(Payload::default())?).await?;
             let location = response.headers().get(LOCATION);
             match location.filter(|_| response.status().is_redirection()) {
                 Some(location) => {
@@ -453,7 +454,8 @@ where
 }
 
 impl Conn {
-    pub async fn send(&mut self, mut request: Request<Full<Bytes>>) -> Result<Answer> {
+    pub async fn send(&mut self, mut request: Request<Payload>) -> Result<Answer> {
+        let progress = request.body().progress();
         let answer = async {
             match &mut self.sender {
                 Sender::Http1(s) => {
@@ -485,9 +487,18 @@ impl Conn {
                 }
             }
         };
-        let answer: Result<Answer> = tokio::time::timeout(ANSWER_TIMEOUT, answer)
-            .await
-            .map_err(|_| err!("the server does not answer"))?;
+        let mut answer = std::pin::pin!(answer);
+        let mut taken = 0;
+        let answer: Result<Answer> = loop {
+            if let Ok(answer) = tokio::time::timeout(ANSWER_TIMEOUT, answer.as_mut()).await {
+                break answer;
+            }
+            // On a slow line, sending may take longer.
+            if progress.taken() == taken {
+                bail!("the server does not answer");
+            }
+            taken = progress.taken();
+        };
         let answer = answer?;
         self.closing |=
             header(&answer, "connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));

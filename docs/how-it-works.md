@@ -98,6 +98,12 @@ There is little space for metadata, so a block is large: 19 MiB for a file of 1 
 Changes that are spread over the whole file touch every block, and then all of it
 is transferred.
 
+Many requests run at the same time. For small files most of the time goes into
+waiting for answers, so there are up to 256 of them. Large files are sent in parts,
+the largest files first. All connections start together, because one that joins a
+busy line later stays slow for long. If in the end everything waits for one part, it
+is sent once more over another connection, and the faster one counts.
+
 ## Writing safely
 
 Every file, or every segment of a large one, carries a BLAKE3 hash. Data is

@@ -6,6 +6,7 @@ mod ftp;
 mod hash;
 mod http;
 mod login;
+mod payload;
 mod route;
 mod s3;
 mod source;

@@ -295,7 +295,7 @@ impl Config {
                 "connections" => {
                     let count = count()?.max(1);
                     self.connections = count.min(16);
-                    self.web_connections = Some(count.min(64));
+                    self.web_connections = Some(count.min(256));
                 }
                 "header" => self.headers.push(crate::web::parse_header(value)?),
                 "digest" => self.digest = Some(crate::web::Digest::parse(value)?),

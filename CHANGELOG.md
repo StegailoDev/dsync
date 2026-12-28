@@ -3,6 +3,20 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
+## Unreleased
+
+* **S3 is faster**, above all with many small files: up to 256 requests at the same
+  time, and connections that are open before they are needed. Long listings are read in
+  several places at once.
+* From one storage to another, data is passed on as it arrives, instead of part by part.
+* A part of an upload that is stuck on a slow connection is sent again over a faster
+  one.
+* Uploads to S3 read files while sending them, so they need less memory. Downloads are
+  no longer read once more to check them.
+* Uploads to S3 over very slow lines no longer time out.
+* `--connections` goes up to 256 for S3 and downloads.
+* A download from the web or from S3 that an older version has begun starts over.
+
 ## 0.4.0
 
 Works together with 0.2.0 and 0.3.0 on the other side. The new filters need 0.4.0 on

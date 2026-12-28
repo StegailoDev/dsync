@@ -1,20 +1,23 @@
 //! Requests to S3.
 
+use super::super::hash::Hasher;
 use super::super::http::{self, Client, Conn, Protocol, Url, decode, parse_iso};
-use super::auth::{Credentials, Settings, Signed, encode, sha256, sign};
+use super::super::payload::{Contents, Payload};
+use super::auth::{Credentials, Settings, Signed, encode, sign};
 use super::{Known, Object, Place, REQUESTS_FOR_SMALL, for_all, missing, no_bucket, xml};
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::partial::segment;
 use crate::session::Config;
+use crate::stats::Stats;
 use crate::{ErrorKind, err};
 use bytes::Bytes;
-use http_body_util::Full;
 use hyper::{HeaderMap, Request};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
 const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
@@ -26,6 +29,21 @@ const DELETE_BATCH: usize = 100;
 const DELETE_REQUESTS: usize = 16;
 /// Objects to delete before telling about it.
 pub const DELETE_AT_ONCE: usize = DELETE_BATCH * DELETE_REQUESTS;
+
+/// Parts of a listing to read at the same time.
+const LISTS: usize = 32;
+/// Expected objects in each of them. A bit less than a page has.
+const LISTED_AT_ONCE: usize = 900;
+
+/// Where a listing goes on.
+#[derive(Clone)]
+pub enum Start {
+    Beginning,
+    /// With the first key behind this one.
+    After(String),
+    /// Where the last page has ended.
+    Token(String),
+}
 
 /// A bucket.
 pub struct S3 {
@@ -87,7 +105,15 @@ pub struct Call<'a> {
     pub query: &'a [(&'a str, &'a str)],
     /// Names in lower case.
     pub headers: Vec<(String, String)>,
-    pub body: Bytes,
+    pub body: Contents,
+}
+
+/// Contents that go from one storage to another.
+pub struct Passed {
+    pub len: u64,
+    /// The offset, if it is a part.
+    pub part: Option<u64>,
+    pub expected: Option<[u8; 32]>,
 }
 
 impl<'a> Call<'a> {
@@ -97,7 +123,7 @@ impl<'a> Call<'a> {
             key,
             query: &[],
             headers: Vec::new(),
-            body: Bytes::new(),
+            body: Contents::default(),
         }
     }
 }
@@ -128,6 +154,13 @@ impl Answer {
 
 pub fn plain_etag(s: &str) -> String {
     s.trim_matches('"').to_string()
+}
+
+fn plain_key(key: String, encoded: bool) -> String {
+    match encoded {
+        true => decode(&key.replace('+', " ")),
+        false => key,
+    }
 }
 
 impl S3 {
@@ -203,7 +236,7 @@ impl S3 {
         self.client.connect(&self.url(""), Protocol::Http1).await
     }
 
-    fn request(&self, call: &Call<'_>) -> Result<Request<Full<Bytes>>> {
+    async fn request(&self, call: &Call<'_>, body: Payload) -> Result<Request<Payload>> {
         let mut url = self.url(call.key);
         let mut query: Vec<_> = call
             .query
@@ -215,7 +248,7 @@ impl S3 {
         // Over TLS, nobody can change the body anyway.
         let payload = match url.tls() {
             true => UNSIGNED.to_string(),
-            false => sha256(&call.body),
+            false => call.body.sha256().await?,
         };
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
         let region = self.region.lock().expect("region").clone();
@@ -237,16 +270,25 @@ impl S3 {
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        if call.body.is_empty() && matches!(call.method, "PUT" | "POST") {
+        if body.left() == 0 && matches!(call.method, "PUT" | "POST") {
             request = request.header("content-length", "0");
         }
-        Ok(request.body(Full::new(call.body.clone()))?)
+        Ok(request.body(body)?)
     }
 
     /// Sends a request through a connection and returns the answer without its
     /// body.
     pub async fn send(&self, conn: &mut Conn, call: &Call<'_>) -> Result<http::Answer> {
-        conn.send(self.request(call)?).await
+        self.send_attempt(conn, call, call.body.payload()).await
+    }
+
+    async fn send_attempt(
+        &self,
+        conn: &mut Conn,
+        call: &Call<'_>,
+        body: Payload,
+    ) -> Result<http::Answer> {
+        conn.send(self.request(call, body).await?).await
     }
 
     /// Learns from an error how to do better. Returns whether to try again.
@@ -345,15 +387,16 @@ impl S3 {
     ) -> Result<(HeaderMap, Vec<u8>), Failure> {
         let mut failures = 0;
         loop {
-            let idle = self.idle.lock().expect("idle").pop();
-            let idle = idle.filter(|conn| !conn.is_closed());
-            let used = idle.is_some();
-            let mut conn = match idle {
-                Some(conn) => conn,
-                None => self.connect().await?,
-            };
-            let e = match self.attempt(&mut conn, call, data).await {
+            let (mut conn, used) = self.connection().await?;
+            let body = call.body.payload();
+            let attempt = body.attempt();
+            let result = self.attempt(&mut conn, call, body, data).await;
+            if attempt.progress.has_changed() {
+                return Err(err!("file changed while being sent").into());
+            }
+            let e = match result {
                 Ok(Ok(answer)) => {
+                    attempt.done();
                     self.idle.lock().expect("idle").push(conn);
                     return Ok(answer);
                 }
@@ -371,13 +414,97 @@ impl S3 {
         }
     }
 
+    /// A connection, and whether it was used before.
+    async fn connection(&self) -> Result<(Conn, bool)> {
+        let idle = self.idle.lock().expect("idle").pop();
+        match idle.filter(|conn| !conn.is_closed()) {
+            Some(conn) => Ok((conn, true)),
+            None => Ok((self.connect_for_data().await?, false)),
+        }
+    }
+
+    /// Whether what is stored has to be known before the first byte is sent.
+    pub fn wants_hash_first(&self) -> bool {
+        !self.url("").tls()
+    }
+
+    /// Stores what another request loads from `source`, without keeping it in
+    /// memory. Returns their hash, too. Tries again if that may help.
+    pub async fn pass_on(
+        &self,
+        source: &S3,
+        get: &Call<'_>,
+        put: &Call<'_>,
+        what: Passed,
+        stats: &Arc<Stats>,
+    ) -> Result<(Answer, [u8; 32]), Failure> {
+        let mut failures = 0;
+        loop {
+            let opened = async {
+                let (mut conn, used) = source.connection().await?;
+                let answer = source.send(&mut conn, get).await;
+                Ok::<_, Error>((conn, used, answer))
+            };
+            let (from, to) = http::both(opened, self.connection()).await;
+            let ((mut to, to_used), (from, from_used, answer)) = (to?, from?);
+            let e: Failure = match answer {
+                Err(_) if from_used => {
+                    self.idle.lock().expect("idle").push(to);
+                    continue;
+                }
+                Err(e) => e.into(),
+                Ok(answer) if !answer.status().is_success() => {
+                    let (failure, again) = source.failure(answer).await;
+                    if !again {
+                        return Err(failure);
+                    }
+                    failure
+                }
+                Ok(answer) => {
+                    let http::Body::Tcp(body) = answer.into_body() else {
+                        return Err(err!("unexpected protocol").into());
+                    };
+                    let hasher = Hasher::new(what.part);
+                    let body = Payload::passing(body, what.len, hasher, what.expected, stats);
+                    let attempt = body.attempt();
+                    match self.attempt(&mut to, put, body, None).await {
+                        Ok(Ok((headers, body))) => {
+                            let hash = attempt.progress.hash();
+                            let hash = hash.ok_or_else(|| err!("nothing was sent"))?;
+                            attempt.done();
+                            source.idle.lock().expect("idle").push(from);
+                            self.idle.lock().expect("idle").push(to);
+                            let body = String::from_utf8(body).map_err(Error::from)?;
+                            return Ok((Answer { headers, body }, hash));
+                        }
+                        _ if attempt.progress.has_changed() => {
+                            let e = err!("the contents do not match the checksum of the object");
+                            return Err(e.of(ErrorKind::Corrupt).into());
+                        }
+                        Ok(Err((failure, false))) => return Err(failure),
+                        Ok(Err((failure, true))) => failure,
+                        // The server had closed it. The next one may be new.
+                        Err(_) if to_used => continue,
+                        Err(e) => e.into(),
+                    }
+                }
+            };
+            if failures >= self.retries {
+                return Err(e);
+            }
+            tokio::time::sleep(Duration::from_millis(100 << failures.min(6))).await;
+            failures += 1;
+        }
+    }
+
     async fn attempt(
         &self,
         conn: &mut Conn,
         call: &Call<'_>,
+        body: Payload,
         data: Option<u64>,
     ) -> Result<Result<(HeaderMap, Vec<u8>), (Failure, bool)>> {
-        let response = self.send(conn, call).await?;
+        let response = self.send_attempt(conn, call, body).await?;
         if !response.status().is_success() {
             return Ok(Err(self.failure(response).await));
         }
@@ -419,7 +546,7 @@ impl S3 {
                 return Ok((object.key, object.size));
             }
         }
-        let (objects, _) = self.list(&key, None).await?;
+        let (objects, _) = self.list(&key, &Start::Beginning).await?;
         let largest = objects.into_iter().max_by_key(|o| o.size);
         largest
             .filter(|o| o.size > 0)
@@ -472,28 +599,13 @@ impl S3 {
     }
 
     /// One page of a listing, and where the next one starts.
-    pub async fn list(
-        &self,
-        prefix: &str,
-        token: Option<&str>,
-    ) -> Result<(Vec<Object>, Option<String>)> {
-        let mut query = vec![
-            ("list-type", "2"),
-            ("encoding-type", "url"),
-            ("prefix", prefix),
-        ];
-        query.extend(token.map(|t| ("continuation-token", t)));
-        let mut call = Call::new("GET", "");
-        call.query = &query;
-        let xml = self.call(call).await?.body;
+    pub async fn list(&self, prefix: &str, start: &Start) -> Result<(Vec<Object>, Option<String>)> {
+        let xml = self.listing(prefix, start, false).await?;
         let encoded = xml::text(&xml, "EncodingType").is_some();
         let objects = xml::all(&xml, "Contents").filter_map(|c| {
             let key = xml::text(c, "Key")?;
             Some(Object {
-                key: match encoded {
-                    true => decode(&key.replace('+', " ")),
-                    false => key,
-                },
+                key: plain_key(key, encoded),
                 size: xml::text(c, "Size")?.parse().ok()?,
                 etag: plain_etag(&xml::text(c, "ETag").unwrap_or_default()),
                 modified: xml::text(c, "LastModified")
@@ -504,6 +616,157 @@ impl S3 {
         let more = xml::text(&xml, "IsTruncated").as_deref() == Some("true");
         let next = xml::text(&xml, "NextContinuationToken").filter(|_| more);
         Ok((objects.collect(), next))
+    }
+
+    async fn listing(&self, prefix: &str, start: &Start, directories: bool) -> Result<String> {
+        let mut query = vec![
+            ("list-type", "2"),
+            ("encoding-type", "url"),
+            ("prefix", prefix),
+        ];
+        match start {
+            Start::Beginning => {}
+            Start::After(key) => query.push(("start-after", key)),
+            Start::Token(token) => query.push(("continuation-token", token)),
+        }
+        if directories {
+            query.push(("delimiter", "/"));
+        }
+        let mut call = Call::new("GET", "");
+        call.query = &query;
+        Ok(self.call(call).await?.body)
+    }
+
+    /// Lists everything with a prefix. The pages come in any order, and an error
+    /// is the last thing that comes.
+    ///
+    /// Long listings are read in several places at once. `keys` are some that are
+    /// probably there and tell where to start. That depends on the order of the
+    /// objects, which only AWS promises. Where nothing may be missing, the listing
+    /// has to be `strict`. Otherwise, objects may come twice.
+    pub fn list_all(
+        self: &Arc<Self>,
+        prefix: &str,
+        keys: Vec<String>,
+        strict: bool,
+    ) -> mpsc::Receiver<Result<Vec<Object>>> {
+        let (pages, out) = mpsc::channel(LISTS);
+        let (s3, prefix) = (self.clone(), prefix.to_string());
+        let at_once = match &self.endpoint {
+            Some(_) => !strict,
+            // Those with one availability zone have no order.
+            None => !self.place.bucket.ends_with("--x-s3"),
+        };
+        tokio::spawn(async move {
+            let listed = s3.list_into(&pages, &prefix, keys, at_once).await;
+            if let Err(e) = listed {
+                let _ = pages.send(Err(e)).await;
+            }
+        });
+        out
+    }
+
+    async fn list_into(
+        self: &Arc<Self>,
+        pages: &mpsc::Sender<Result<Vec<Object>>>,
+        prefix: &str,
+        keys: Vec<String>,
+        at_once: bool,
+    ) -> Result<()> {
+        let (first, next) = self.list(prefix, &Start::Beginning).await?;
+        let in_order = first.is_sorted_by(|a, b| a.key < b.key);
+        let last = first.last().map(|o| o.key.clone());
+        let _ = pages.send(Ok(first)).await;
+        let Some(next) = next else { return Ok(()) };
+        let places = match last.filter(|_| at_once && in_order) {
+            Some(last) => self.places(prefix, keys, &last).await,
+            None => Vec::new(),
+        };
+        let mut lists = JoinSet::new();
+        let mut start = Start::Token(next);
+        for end in places.into_iter().map(Some).chain([None]) {
+            let (s3, pages, prefix) = (self.clone(), pages.clone(), prefix.to_string());
+            let next = end.clone().map(Start::After);
+            lists.spawn(async move { s3.list_range(&pages, &prefix, start, end).await });
+            match next {
+                Some(next) => start = next,
+                None => break,
+            }
+        }
+        let mut in_order = true;
+        while let Some(result) = lists.join_next().await {
+            in_order &= result??;
+        }
+        if !in_order {
+            let all = self.list_range(pages, prefix, Start::Beginning, None);
+            all.await?;
+        }
+        Ok(())
+    }
+
+    /// Keys behind `last` that divide the rest of a listing.
+    async fn places(&self, prefix: &str, mut keys: Vec<String>, last: &str) -> Vec<String> {
+        keys.retain(|key| key.as_str() > last && key.starts_with(prefix));
+        let mut lists = keys.len().div_ceil(LISTED_AT_ONCE);
+        if keys.is_empty() {
+            // The directories have to do.
+            let start = Start::After(last.to_string());
+            let Ok(xml) = self.listing(prefix, &start, true).await else {
+                return Vec::new();
+            };
+            let encoded = xml::text(&xml, "EncodingType").is_some();
+            let names = xml::all(&xml, "CommonPrefixes").filter_map(|p| xml::text(p, "Prefix"));
+            keys = names.map(|name| plain_key(name, encoded)).collect();
+            keys.retain(|key| key.as_str() > last);
+            lists = keys.len() + 1;
+        }
+        keys.sort();
+        let lists = lists.min(LISTS);
+        let mut places: Vec<_> = (1..lists)
+            .map(|i| keys[(i * keys.len() / lists).min(keys.len() - 1)].clone())
+            .collect();
+        places.dedup();
+        places
+    }
+
+    /// Lists up to and including the key `end`. Returns whether the objects came
+    /// in the expected order.
+    async fn list_range(
+        &self,
+        pages: &mpsc::Sender<Result<Vec<Object>>>,
+        prefix: &str,
+        mut start: Start,
+        end: Option<String>,
+    ) -> Result<bool> {
+        let mut in_order = true;
+        let mut before = String::new();
+        // Even if the storage does not know how to start there.
+        let after = match &start {
+            Start::After(key) => key.clone(),
+            _ => String::new(),
+        };
+        loop {
+            let (mut objects, next) = self.list(prefix, &start).await?;
+            for object in &objects {
+                in_order &= before < object.key;
+                before.clone_from(&object.key);
+            }
+            let passed = |end: &String| objects.last().is_some_and(|o| o.key >= *end);
+            let is_done = end.as_ref().is_some_and(passed);
+            objects.retain(|o| o.key > after && end.as_ref().is_none_or(|end| o.key <= *end));
+            if pages.send(Ok(objects)).await.is_err() {
+                return Ok(true);
+            }
+            match next.filter(|_| !is_done) {
+                Some(next) => start = Start::Token(next),
+                None => return Ok(in_order),
+            }
+        }
+    }
+
+    /// Whether there is anything with a prefix.
+    pub async fn has_any(&self, prefix: &str) -> Result<bool> {
+        Ok(!self.list(prefix, &Start::Beginning).await?.0.is_empty())
     }
 
     /// Starts an upload in parts and returns its ID.

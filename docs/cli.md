@@ -186,7 +186,7 @@ their metadata says what they consist of.
 | `--s3-profile NAME` | section of the AWS configuration files |
 | `--s3-source-…` | each of these for `SRC`, if both are in S3 and it differs, such as `--s3-source-access-key` |
 | `--ignore-existing` | from S3 to S3: copy only what is missing |
-| `--connections N` | requests at the same time |
+| `--connections N` | requests at the same time, default 64, and 256 for small files |
 
 Without these options, keys and settings come from the same places as those of the
 AWS tools: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,

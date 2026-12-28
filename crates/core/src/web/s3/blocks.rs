@@ -9,7 +9,7 @@
 //! place in it where a hash of the last 64 bytes is the smallest. Such places
 //! are rare, and are the same wherever the block is.
 
-use super::super::hash::in_parallel;
+use super::super::hash::{Hashes, hash_file, hash_of_part, in_parallel, merge, whole_of};
 use super::super::http::{base64, unbase64};
 use crate::chunk::{GEAR, read_at};
 use crate::error::Result;
@@ -27,7 +27,8 @@ const VERSION: &str = "1";
 const WINDOW: usize = 64;
 /// Smaller hashes than this are anchors. The others are not rare enough.
 const NO_ANCHOR: u32 = u32::MAX;
-const BUFFER: usize = 1 << 20;
+/// A [`UNIT`], so that what is read at once can be hashed at once.
+const BUFFER: usize = UNIT as usize;
 /// How much a thread searches at a time.
 const SLICE: u64 = 8 << 20;
 /// Places where a block could be that are looked at. Files that repeat the same
@@ -60,18 +61,23 @@ fn block(size: u64, index: u64) -> (u64, u64) {
     crate::partial::segment(size, block_size(size), index)
 }
 
-/// Describes the contents of a file. Empty if that is not possible.
-pub fn describe(file: &File, size: u64) -> Result<String> {
-    if size == 0 || block_size(size) > u64::from(u32::MAX) {
-        return Ok(String::new());
+/// Describes the contents of a file, and hashes it with parts of `part` bytes in
+/// the same pass. The description is empty if there is none.
+pub fn describe(file: &File, size: u64, part: u64) -> Result<(Hashes, String)> {
+    if size <= part || block_size(size) > u64::from(u32::MAX) {
+        return Ok((hash_file(file, size, part)?, String::new()));
     }
     let blocks = in_parallel(size.div_ceil(block_size(size)), |i| {
         let (offset, len) = block(size, i);
         let mut hasher = blake3::Hasher::new();
         let mut finder = Finder::default();
+        let mut units = Vec::new();
+        let mut at = offset;
         read(file, offset, len, |data| {
             hasher.update(data);
             finder.lowest(data);
+            units.push(hash_of_part(data, at));
+            at += data.len() as u64;
         })?;
         let (hash, at) = finder.found;
         let mut record = [0; RECORD];
@@ -79,9 +85,20 @@ pub fn describe(file: &File, size: u64) -> Result<String> {
         record[..4].copy_from_slice(&anchor.to_le_bytes());
         record[4..8].copy_from_slice(&(at as u32).to_le_bytes());
         record[8..].copy_from_slice(&hasher.finalize().as_bytes()[..STRONG]);
-        Ok(record)
+        Ok((record, units))
     })?;
-    Ok(format!("{VERSION}{}", base64(&blocks.concat())))
+    let (records, units): (Vec<_>, Vec<_>) = blocks.into_iter().unzip();
+    let parts: Vec<_> = units
+        .concat()
+        .chunks((part / UNIT) as usize)
+        .map(merge)
+        .collect();
+    let hashes = Hashes {
+        whole: whole_of(&parts),
+        parts,
+    };
+    let description = format!("{VERSION}{}", base64(&records.concat()));
+    Ok((hashes, description))
 }
 
 fn parse(blocks: &str, object_size: u64) -> Option<Vec<Block>> {
@@ -302,7 +319,9 @@ mod tests {
         std::fs::write(path("a"), object).unwrap();
         std::fs::write(path("b"), file).unwrap();
         let open = |n| File::open(path(n)).unwrap();
-        let blocks = describe(&open("a"), object.len() as u64).unwrap();
+        let size = object.len() as u64;
+        let (hashes, blocks) = describe(&open("a"), size, 8 << 20).unwrap();
+        assert_eq!(hashes, hash_file(&open("a"), size, 8 << 20).unwrap());
         assert!(blocks.len() < 1600, "{}", blocks.len());
         let found = search(&open("b"), file.len() as u64, &blocks, object.len() as u64);
         for n in ["a", "b"] {

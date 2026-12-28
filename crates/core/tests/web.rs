@@ -746,6 +746,78 @@ fn copies_to_and_from_s3() {
     assert!(run(&src, &remote).files_deleted >= 2);
 }
 
+/// More objects than one answer lists, in an order that is easy to get wrong, and
+/// files of all the sizes that are treated differently.
+#[test]
+#[ignore = "needs a storage in DSYNC_TEST_S3"]
+fn keeps_track_of_many_objects() {
+    let t = TempDir::new("s3-many");
+    let place = std::env::var("DSYNC_TEST_S3").unwrap();
+    let remote = format!("{place}/dsync-many-{}/", std::process::id());
+    let data = noise(20 << 20);
+    let mut count = 0;
+    for dir in ["a", "a-b", "a.b", "a/b", "a b", "z", "я"] {
+        fs::create_dir_all(t.arg("src/") + dir).unwrap();
+        for i in 0..450 {
+            fs::write(t.arg("src/") + dir + &format!("/{i}.txt"), i.to_string()).unwrap();
+            count += 1;
+        }
+    }
+    for size in [
+        0,
+        1,
+        256 << 10,
+        (256 << 10) + 1,
+        3 << 20,
+        16 << 20,
+        20 << 20,
+    ] {
+        fs::write(t.arg("src/a.") + &size.to_string(), &data[..size]).unwrap();
+        count += 1;
+    }
+    let run = |from: &str, to: &str, delete: bool| {
+        let (mut cfg, _) = config();
+        cfg.set("delete", &delete.to_string()).unwrap();
+        let r = dsync::sync(from, to, &cfg).unwrap();
+        assert_eq!(r.errors(), 0);
+        let r = r.receiver;
+        assert_eq!(r.files, r.files_transferred + r.files_unchanged);
+        (r.files_transferred, r.files_unchanged, r.files_deleted)
+    };
+    let (src, dst) = (t.arg("src/"), t.arg("dst/"));
+    assert_eq!(run(&src, &remote, false), (count, 0, 0));
+    assert_eq!(run(&src, &remote, true), (0, count, 0));
+    assert_eq!(run(&remote, &dst, false), (count, 0, 0));
+    assert_eq!(run(&remote, &dst, true), (0, count, 0));
+    for i in (0..450).step_by(50) {
+        fs::remove_file(t.arg(&format!("src/a-b/{i}.txt"))).unwrap();
+        fs::write(t.arg(&format!("src/a/{i}.new")), "new").unwrap();
+    }
+    assert_eq!(run(&src, &remote, true), (9, count - 9, 9));
+    assert_eq!(run(&remote, &dst, true), (9, count - 9, 9));
+    let other = remote.replace("-many-", "-many-copy-");
+    assert_eq!(run(&remote, &other, false), (count, 0, 0));
+    let again = t.arg("again/");
+    assert_eq!(run(&other, &again, false), (count, 0, 0));
+    for size in [
+        0,
+        1,
+        256 << 10,
+        (256 << 10) + 1,
+        3 << 20,
+        16 << 20,
+        20 << 20,
+    ] {
+        let name = format!("a.{size}");
+        assert!(fs::read(again.clone() + &name).unwrap() == data[..size]);
+    }
+    fs::remove_dir_all(&src).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    for place in [&remote, &other] {
+        assert_eq!(run(&src, place, true), (0, 0, count));
+    }
+}
+
 /// Like `copies_to_and_from_s3`. If `DSYNC_TEST_S3_SOURCE` is the name of a
 /// profile, the first place is in the bucket `DSYNC_TEST_S3_SOURCE_PLACE` there.
 /// By the time of the files, not that of the objects.

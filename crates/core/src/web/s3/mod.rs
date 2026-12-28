@@ -14,6 +14,7 @@ mod pair;
 mod upload;
 mod xml;
 
+pub use auth::sha256;
 pub use between::between;
 pub use blocks::{Match, search};
 pub use client::{Call, S3};
@@ -30,12 +31,16 @@ use tokio::task::JoinSet;
 /// Files that are larger than two of these are sent in parts.
 const PART: u64 = 8 << 20;
 const MOST_PARTS: u64 = 9_000;
-/// Requests at once, unless the user wants another number.
-const REQUESTS: usize = 32;
-/// Connections for downloads to start with.
-const AT_FIRST: usize = 16;
+/// Requests at once for large files, unless the user wants another number.
+const REQUESTS: usize = 64;
+/// Parts of files to send at the same time. What was sent of those that are not
+/// complete is lost after an interruption.
+const PARTS: usize = 32;
+/// With larger files than this, the time goes into the data and not into
+/// waiting for answers.
+const BULK: u64 = 1 << 20;
 /// Requests at the same time for many small files.
-const REQUESTS_FOR_SMALL: usize = 128;
+const REQUESTS_FOR_SMALL: usize = 256;
 
 /// `s3://bucket/key`
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +68,7 @@ impl Place {
 
 /// Size of the parts of a file. Always the same for the same size, so that
 /// parts can be compared.
-fn part_size(size: u64) -> u64 {
+pub fn part_size(size: u64) -> u64 {
     size.div_ceil(MOST_PARTS).next_power_of_two().max(PART)
 }
 
