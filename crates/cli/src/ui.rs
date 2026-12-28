@@ -1,6 +1,6 @@
 //! Terminal output.
 
-use dsync::{Event, Progress, Report, Synced};
+use dsync::{Event, Probe, Progress, Report, Route, Synced};
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -209,6 +209,57 @@ pub fn print_summary(r: &Report) {
         secs,
         human_bytes((t.literal_bytes + t.matched_bytes) as f64 / secs)
     );
+}
+
+/// A table of the ways, with the fastest one marked.
+pub fn print_probe(p: &Probe) {
+    let speed = |v: Option<f64>| v.map_or(String::new(), |v| format!("{:.1} MB/s", v / 1e6));
+    let has = |f: fn(&Route) -> bool| p.routes.iter().any(f);
+    let (down, up) = (has(|r| r.down.is_some()), has(|r| r.up.is_some()));
+    let mut rows = vec![["", "", "download", "upload", "answer after", ""].map(String::from)];
+    for (i, r) in p.routes.iter().enumerate() {
+        let note = match &r.error {
+            Some(e) => e.clone(),
+            None if p.fastest() == Some(i) => "fastest".into(),
+            None => String::new(),
+        };
+        let rtt = r.rtt.filter(|_| r.error.is_none());
+        rows.push([
+            r.name.clone(),
+            r.detail.clone(),
+            speed(r.down),
+            speed(r.up),
+            rtt.map_or(String::new(), |t| {
+                format!("{:.1} ms", t.as_secs_f64() * 1e3)
+            }),
+            note,
+        ]);
+    }
+    let shown = [true, true, down, up, down || up, true];
+    let width = |c: usize| rows.iter().map(|r| r[c].len()).max().unwrap_or(0);
+    let widths: Vec<_> = (0..6).map(width).collect();
+    for row in &rows {
+        let mut line = String::new();
+        for c in (0..6).filter(|c| shown[*c]) {
+            let w = widths[c];
+            line += &match c {
+                0 | 1 | 5 => format!("{:w$}  ", row[c]),
+                _ => format!("{:>w$}  ", row[c]),
+            };
+        }
+        print_line(line.trim_end());
+    }
+    if let Some(c) = &p.compression {
+        let result = match c.ratio {
+            r if r < 1.05 => "the data cannot be compressed and is sent as it is".into(),
+            r => format!("{r:.1} times less to send"),
+        };
+        print_line(&format!(
+            "\nzstd level {}: {result}, at up to {:.0} MB/s",
+            c.level,
+            c.speed / 1e6
+        ));
+    }
 }
 
 fn human_bytes(mut v: f64) -> String {

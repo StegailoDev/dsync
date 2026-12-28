@@ -363,6 +363,16 @@ impl Pool {
         std::mem::take(&mut self.loaded.lock().expect("loaded"))
     }
 
+    /// Bytes from the source, without those that were there already.
+    pub fn received_so_far(&self) -> u64 {
+        self.stats.literal_bytes.load(Relaxed)
+    }
+
+    /// Whether the server did not want as many connections.
+    pub fn was_refused(&self) -> bool {
+        self.queue().refusals > 0
+    }
+
     pub fn peak(&self) -> usize {
         self.peak.load(Relaxed)
     }
@@ -918,7 +928,8 @@ impl Link {
                     self.disconnect();
                 }
                 let end = (to * file.segment).min(size);
-                if self.conn.as_ref().is_some_and(Connection::is_closed) {
+                let useless = |c: &Connection| c.is_closed() || !pool.source.wants(c);
+                if self.conn.as_ref().is_some_and(useless) {
                     self.disconnect();
                 }
                 // It may have been closed just now, which says nothing.
@@ -982,6 +993,11 @@ impl Link {
                 match next {
                     Some(next) => {
                         *at = Cursor::new(file, next);
+                        if !self.conn.as_ref().is_none_or(|c| pool.source.wants(c)) {
+                            // It goes on with another protocol.
+                            self.disconnect();
+                            return Ok(());
+                        }
                         if received == end && data.is_empty() {
                             self.reuse(body).await;
                             return Ok(());

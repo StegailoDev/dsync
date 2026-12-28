@@ -300,6 +300,29 @@ fn watches_until_interrupted() {
     );
 }
 
+/// Measures all ways to a server, and nothing is left there.
+#[test]
+fn probes() {
+    let t = TempDir::new("probe");
+    fs::write(t.0.join("src/text"), "again and again\n".repeat(9999)).unwrap();
+    let remote = format!("me@test:{}", t.arg("remote"));
+    let o = t.dsync(&["probe", &t.arg("src"), &remote]);
+    check(&o);
+    let text = stdout(&o);
+    for part in ["UDP", "TCP", "SSH", "upload", "fastest", "times less"] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(!text.contains("download"), "{text}");
+    let o = t.dsync(&["probe", "--json", "--transport", "tcp", &remote]);
+    check(&o);
+    let text = stdout(&o);
+    assert!(
+        text.contains("\"fastest\":0") && !text.contains("SSH"),
+        "{text}"
+    );
+    assert!(!t.0.join("remote").exists());
+}
+
 #[test]
 fn exit_codes() {
     let t = TempDir::new("exit");

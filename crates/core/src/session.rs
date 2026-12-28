@@ -155,6 +155,8 @@ pub struct Config {
     /// Leave files alone that exist in the destination, even if they differ.
     /// Only between two places in S3.
     pub ignore_existing: bool,
+    /// What to download with. Otherwise that is tried if it takes long.
+    pub(crate) http: Option<crate::web::Protocol>,
     /// What a downloaded file must have.
     pub(crate) digest: Option<crate::web::Digest>,
 }
@@ -209,6 +211,7 @@ impl Default for Config {
             prefer: None,
             ignore_existing: false,
             headers: Vec::new(),
+            http: None,
             digest: None,
         }
     }
@@ -249,6 +252,15 @@ impl Config {
                 }
                 "header" => self.headers.push(crate::web::parse_header(value)?),
                 "digest" => self.digest = Some(crate::web::Digest::parse(value)?),
+                "http" => {
+                    self.http = match value {
+                        "auto" => None,
+                        "1" | "1.1" => Some(crate::web::Protocol::Http1),
+                        "2" => Some(crate::web::Protocol::Http2),
+                        "3" => Some(crate::web::Protocol::Http3),
+                        _ => bail!("expected auto, 1.1, 2 or 3, got {value:?}"),
+                    }
+                }
                 "s3-endpoint" => self.s3_endpoint = Some(value.into()),
                 "s3-region" => self.s3_region = Some(value.into()),
                 "s3-profile" => self.s3_profile = Some(value.into()),
@@ -795,7 +807,7 @@ impl Session {
             Some(T_ERROR) => {
                 let why = Dec::new(&buf).str()?.to_string();
                 session.end(&Events::default()).await;
-                if role == Role::Watch && why.starts_with("unknown role") {
+                if why.starts_with("unknown role") {
                     bail!(
                         "the server runs a dsync that cannot do this; install 0.3 or later there"
                     );
@@ -816,6 +828,11 @@ impl Session {
             use quinn::ConnectionError::*;
             matches!(c.close_reason(), Some(TimedOut | Reset | TransportError(_)))
         })
+    }
+
+    /// Waits for the extra connections, if they are made at all.
+    pub async fn all_connected(&mut self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, &mut self.joiner).await;
     }
 
     pub async fn end(self, events: &Events) -> NetStats {
@@ -1199,8 +1216,18 @@ pub async fn serve_connection(
     if !transport::constant_time_eq(&hello.token, token) {
         return refuse(&conn, &mut cs, "authentication failed").await;
     }
+    if hello.server_role == Role::Probe {
+        let id: SessionId = transport::random_bytes::<16>()?;
+        let lanes = Lanes::new(conn.clone());
+        let _registration = lanes::register(id, &lanes);
+        let mut ok = Frame::new(T_HELLO_OK);
+        ok.var(VERSION).raw(&id).var(FEATURES);
+        wire::write(&mut cs, ok.finish()).await?;
+        crate::probe::serve(lanes, cr).await;
+        return Ok(true);
+    }
     let writes = match hello.server_role {
-        Role::Sender => false,
+        Role::Sender | Role::Probe => false,
         Role::Receiver => true,
         Role::Watch => hello.watch & W_WRITES != 0,
     };

@@ -3,7 +3,8 @@
 use super::digest::Digest;
 use super::fetch::{FIRST_REQUEST, Item, Pool};
 use super::ftp;
-use super::http::{self, Client, Conn, Protocol, Url, header};
+use super::http::{self, Answer, Client, Conn, Protocol, Url, header};
+use super::route;
 use super::s3;
 use super::source::{Body, Connection, Source, parse_range};
 use crate::error::{Context, Result};
@@ -15,8 +16,7 @@ use crate::scan::{has_trailing_separator, join_safe};
 use crate::session::{Config, Location, Report};
 use crate::stats::{Stats, report_progress};
 use crate::{bail, err};
-use hyper::body::Incoming;
-use hyper::{Response, StatusCode};
+use hyper::StatusCode;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -80,13 +80,7 @@ async fn with_report(
 async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -> Result<usize> {
     let client = Client::default();
     let mut headers = cfg.headers.clone();
-    if let Some((name, password)) = &url.user {
-        let value = format!(
-            "Basic {}",
-            http::base64(format!("{name}:{password}").as_bytes())
-        );
-        headers.push(("authorization".into(), value));
-    }
+    headers.extend(url.authorization());
     // The answer already brings data and tells the size. If the server knows
     // ranges, more connections help with the rest.
     let protocol = Protocol::Http1;
@@ -183,12 +177,22 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
         .web_connections
         .unwrap_or(super::CONNECTIONS)
         .min(Pool::useful(size));
-    let source = Source::http(client, protocol, url, headers);
+    let source = Source::http(client, cfg.http.unwrap_or(protocol), url, headers);
     let pool = Pool::new(source, stats.clone(), cfg, false);
+    let http3 = route::offers_http3(&response);
+    let routes = {
+        let (pool, url) = (pool.clone(), item.url.clone());
+        async move {
+            if cfg.http.is_none() {
+                route::choose(&pool, &url, size, http3, &cfg.events).await;
+            }
+            std::future::pending().await
+        }
+    };
     pool.add(item);
     pool.close();
     let first = (Connection::Http(conn), Body::Http(response.into_body()));
-    pool.run(connections, Some(first)).await?;
+    crate::lanes::first(pool.run(connections, Some(first)), routes).await?;
     Ok(pool.peak())
 }
 
@@ -233,7 +237,7 @@ struct Whole {
 impl Whole {
     async fn save(
         self,
-        (_conn, response): (Conn, Response<Incoming>),
+        (_conn, response): (Conn, Answer),
         stats: &Stats,
         cfg: &Config,
     ) -> Result<()> {
@@ -282,7 +286,7 @@ fn target(dst: &str, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn file_name(url: &Url, at: &Url, response: &Response<Incoming>) -> String {
+fn file_name(url: &Url, at: &Url, response: &Answer) -> String {
     let given = header(response, "content-disposition").and_then(disposition_name);
     let names = [given.unwrap_or_default(), url.file_name(), at.file_name()];
     let clean = |name: &String| {

@@ -5,13 +5,15 @@ mod fetch;
 mod ftp;
 mod hash;
 mod http;
+mod route;
 mod s3;
 mod source;
 mod tree;
 mod url;
 
 pub use digest::Digest;
-pub use http::both;
+pub use http::{Protocol, both};
+pub use route::{probe_s3, probe_url};
 pub use s3::{Place, cache_name};
 pub use url::{download, parse_header, s3_sync};
 

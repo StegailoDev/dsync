@@ -18,6 +18,8 @@ name = "dsync"
 [dependencies]
 blake3 = "1"
 bytes = "1"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }

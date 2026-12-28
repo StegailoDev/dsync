@@ -31,6 +31,7 @@ mod event;
 mod lanes;
 mod meta;
 mod partial;
+mod probe;
 mod proto;
 mod receiver;
 mod relay;
@@ -46,6 +47,7 @@ mod wire;
 pub(crate) use error::{bail, err};
 
 pub use event::{Event, Events, Progress, Synced};
+pub use probe::{Compression, Probe, Route};
 pub use proto::{Options, Totals};
 pub use session::{Config, DEFAULT_PORT, Location, Prefer, Report, ServeConfig, TransportMode};
 pub use transport::{Congestion, Fingerprint};
@@ -110,6 +112,20 @@ pub fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
 /// Like [`watch`], on the caller's Tokio runtime. Drop the future to stop.
 pub async fn watch_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     Ok(watch::watch(src, dst, cfg).await?)
+}
+
+/// Measures how fast the ways to a place are: connections over UDP, TCP and SSH,
+/// or protocols and numbers of connections for web servers, FTP and S3.
+///
+/// With `dst`, only the direction from `src` to `dst` is measured. Nothing is
+/// written anywhere.
+pub fn probe(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> {
+    session::runtime()?.block_on(probe_async(src, dst, cfg))
+}
+
+/// Like [`probe`], on the caller's Tokio runtime.
+pub async fn probe_async(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> {
+    Ok(probe::probe(src, dst, cfg).await?)
 }
 
 /// Runs a daemon for `dsync://` clients. Returns only on failure.

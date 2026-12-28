@@ -13,6 +13,7 @@ dsync: fast, verified file synchronization over QUIC
 Usage:
   dsync [OPTIONS] SRC DST
   dsync watch [OPTIONS] A B            keep both the same until Ctrl-C
+  dsync probe [OPTIONS] SRC [DST]      measure which way is the fastest
   dsync serve --root DIR [OPTIONS]     (see dsync serve --help)
 
 Locations:
@@ -55,6 +56,8 @@ Downloads from web servers:
       --digest NAME:HEX    fail unless the file has this md5, sha1, sha256, sha512
                            or blake3 checksum
       --header 'NAME: VALUE'  send this, too (repeatable)
+      --http VERSION       1.1, 2 or 3; by default, files from 1 GiB on that take
+                           long are loaded with whichever is the fastest
 
 S3:
       --s3-endpoint URL    storage other than AWS
@@ -192,8 +195,8 @@ fn run() -> Result<ExitCode> {
                 "no-compress" => cfg.set("compress-level", "0")?,
                 "compress-level" | "jobs" | "exclude" | "ssh" | "remote-dsync" | "port" | "cc"
                 | "connections" | "transport" | "token" | "fingerprint" | "retries" | "header"
-                | "digest" | "s3-endpoint" | "s3-region" | "s3-profile" | "s3-source-endpoint"
-                | "s3-source-region" | "s3-source-profile" | "prefer" => {
+                | "digest" | "http" | "s3-endpoint" | "s3-region" | "s3-profile"
+                | "s3-source-endpoint" | "s3-source-region" | "s3-source-profile" | "prefer" => {
                     cfg.set(name, &args.value(&format!("--{name}"), inline)?)?;
                 }
                 "progress" => output.progress = true,
@@ -233,6 +236,9 @@ fn run() -> Result<ExitCode> {
             positional.push(arg);
         }
     }
+    if positional.len() > 1 && positional[0] == "probe" {
+        return probe(&positional[1..], cfg, output, json);
+    }
     let watch = positional.len() == 3 && positional[0] == "watch";
     if watch {
         positional.remove(0);
@@ -268,6 +274,28 @@ fn run() -> Result<ExitCode> {
         ExitCode::from(23)
     } else {
         ExitCode::SUCCESS
+    })
+}
+
+fn probe(places: &[String], mut cfg: Config, output: ui::Output, json: bool) -> Result<ExitCode> {
+    let (src, dst) = match places {
+        [src] => (src, None),
+        [src, dst] => (src, Some(&dst[..])),
+        _ => return Err("dsync probe takes one or two places".into()),
+    };
+    let ui = ui::Ui::new(output);
+    cfg.events = Events::new({
+        let ui = ui.clone();
+        move |event| ui.event(event)
+    });
+    let result = dsync::probe(src, dst, &cfg)?;
+    match json {
+        true => println!("{}", result.to_json()),
+        false => ui::print_probe(&result),
+    }
+    Ok(match result.fastest() {
+        Some(_) => ExitCode::SUCCESS,
+        None => ExitCode::from(1),
     })
 }
 

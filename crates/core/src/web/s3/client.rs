@@ -9,8 +9,7 @@ use crate::partial::segment;
 use crate::session::Config;
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::{HeaderMap, Request, Response};
+use hyper::{HeaderMap, Request};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -231,7 +230,7 @@ impl S3 {
 
     /// Sends a request through a connection and returns the answer without its
     /// body.
-    pub async fn send(&self, conn: &mut Conn, call: &Call<'_>) -> Result<Response<Incoming>> {
+    pub async fn send(&self, conn: &mut Conn, call: &Call<'_>) -> Result<http::Answer> {
         conn.send(self.request(call)?).await
     }
 
@@ -259,7 +258,7 @@ impl S3 {
     }
 
     /// Reads what went wrong.
-    pub async fn failure(&self, response: Response<Incoming>) -> (Failure, bool) {
+    pub async fn failure(&self, response: http::Answer) -> (Failure, bool) {
         let status = response.status();
         let headers = response.headers().clone();
         let body = http::read_all(response.into_body(), 1 << 20).await;
@@ -389,6 +388,22 @@ impl S3 {
             )));
         }
         Ok(Ok((headers, body)))
+    }
+
+    /// An object to measure with: the one that is meant, or a large one below it.
+    pub async fn example(&self) -> Result<(String, u64)> {
+        let key = self.place.key.clone();
+        if !key.is_empty() && !key.ends_with('/') {
+            if let Some((object, _)) = self.head(&key).await? {
+                return Ok((object.key, object.size));
+            }
+        }
+        let (objects, _) = self.list(&key, None).await?;
+        let largest = objects.into_iter().max_by_key(|o| o.size);
+        largest
+            .filter(|o| o.size > 0)
+            .map(|o| (o.key, o.size))
+            .ok_or_else(|| err!("there is no object to measure with"))
     }
 
     /// `None` if there is no such object.

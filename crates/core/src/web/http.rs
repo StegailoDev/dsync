@@ -2,8 +2,8 @@
 //! using several of them.
 
 use crate::error::{Context, Error, Result};
-use crate::{bail, err};
-use bytes::Bytes;
+use crate::{bail, err, transport};
+use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
@@ -21,6 +21,8 @@ use tokio::sync::OnceCell;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// UDP may be blocked, and there are other ways.
+const QUIC_TIMEOUT: Duration = Duration::from_secs(3);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest silence in the middle of a transfer.
 pub const SILENCE: Duration = Duration::from_secs(30);
@@ -94,6 +96,13 @@ impl Url {
         }
     }
 
+    /// The header for name and password.
+    pub fn authorization(&self) -> Option<(String, String)> {
+        let (name, password) = self.user.as_ref()?;
+        let value = base64(format!("{name}:{password}").as_bytes());
+        Some(("authorization".into(), format!("Basic {value}")))
+    }
+
     /// Last component of the path, decoded.
     pub fn file_name(&self) -> String {
         let path = self.path.split('?').next().unwrap_or_default();
@@ -158,12 +167,34 @@ fn encode_rest(s: &str) -> String {
 pub enum Protocol {
     Http1,
     Http2,
+    /// Over QUIC, that is over UDP.
+    Http3,
 }
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Protocol::Http1 => "HTTP/1.1",
+            Protocol::Http2 => "HTTP/2",
+            Protocol::Http3 => "HTTP/3",
+        })
+    }
+}
+
+/// What a server answers with.
+pub enum Body {
+    Tcp(Incoming),
+    Quic(Box<RequestStream>),
+}
+
+type RequestStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+pub type Answer = Response<Body>;
 
 /// Shared by all connections.
 #[derive(Default)]
 pub struct Client {
     tls: OnceCell<Arc<rustls::ClientConfig>>,
+    quic: OnceCell<quinn::ClientConfig>,
     next_address: AtomicUsize,
 }
 
@@ -178,6 +209,10 @@ pub struct Conn {
 enum Sender {
     Http1(http1::SendRequest<Full<Bytes>>),
     Http2(http2::SendRequest<Full<Bytes>>),
+    Http3(
+        h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+        quinn::Connection,
+    ),
 }
 
 impl Client {
@@ -192,6 +227,9 @@ impl Client {
     }
 
     async fn connect_inner(&self, url: &Url, protocol: Protocol) -> Result<Conn> {
+        if protocol == Protocol::Http3 {
+            return self.connect_quic(url).await;
+        }
         // Reading the certificates takes a while, so it is done meanwhile.
         let tls = async {
             match url.tls() {
@@ -207,7 +245,7 @@ impl Client {
         let mut config = (*config).clone();
         config.alpn_protocols = match protocol {
             Protocol::Http1 => vec![b"http/1.1".to_vec()],
-            Protocol::Http2 => vec![b"h2".to_vec()],
+            _ => vec![b"h2".to_vec()],
         };
         let name = ServerName::try_from(url.host.clone())?;
         let stream = TlsConnector::from(Arc::new(config))
@@ -218,6 +256,57 @@ impl Client {
             bail!("the server does not support HTTP/2");
         }
         handshake(stream, protocol).await
+    }
+
+    async fn connect_quic(&self, url: &Url) -> Result<Conn> {
+        if !url.tls() {
+            bail!("HTTP/3 needs https://");
+        }
+        let config = self.quic.get_or_try_init(async || {
+            let mut tls = (*self.tls().await?).clone();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+            let mut config = quinn::ClientConfig::new(Arc::new(tls));
+            let transport = transport::transport_config(transport::Congestion::Cubic, false);
+            config.transport_config(Arc::new(transport));
+            Ok::<_, Error>(config)
+        });
+        let config = config.await?.clone();
+        let host = (&url.host[..], url.port);
+        let mut addresses: Vec<SocketAddr> = tokio::net::lookup_host(host).await?.collect();
+        addresses.sort_by_key(|a| a.is_ipv6());
+        let mut last = err!("no address for {}", url.host);
+        for address in addresses {
+            let bind = match address.is_ipv6() {
+                true => "[::]:0",
+                false => "0.0.0.0:0",
+            };
+            let endpoint = transport::endpoint(bind.parse()?, None)?;
+            let connecting = endpoint.connect_with(config.clone(), address, &url.host)?;
+            let conn = match tokio::time::timeout(QUIC_TIMEOUT, connecting).await {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(e)) => {
+                    last = e.into();
+                    continue;
+                }
+                Err(_) => {
+                    last = err!("no answer over UDP");
+                    continue;
+                }
+            };
+            let quic = h3_quinn::Connection::new(conn.clone());
+            let (mut driver, sender) = h3::client::new(quic).await?;
+            tokio::spawn(async move {
+                std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+                drop(endpoint);
+            });
+            return Ok(Conn {
+                sender: Sender::Http3(sender, conn),
+                protocol: Protocol::Http3,
+                closing: false,
+            });
+        }
+        Err(last)
     }
 
     async fn tls(&self) -> Result<Arc<rustls::ClientConfig>> {
@@ -261,7 +350,7 @@ impl Client {
         url: &Url,
         protocol: Protocol,
         headers: &[(String, String)],
-    ) -> Result<(Url, Conn, Response<Incoming>)> {
+    ) -> Result<(Url, Conn, Answer)> {
         let mut at = url.clone();
         for _ in 0..REDIRECTS {
             let mut conn = self.connect(&at, protocol).await?;
@@ -344,7 +433,7 @@ where
             tokio::spawn(conn);
             Sender::Http1(sender)
         }
-        Protocol::Http2 => {
+        _ => {
             let (sender, conn) = http2::Builder::new(TokioExecutor::new())
                 .initial_stream_window_size(WINDOW)
                 .initial_connection_window_size(2 * WINDOW)
@@ -363,7 +452,7 @@ where
 }
 
 impl Conn {
-    pub async fn send(&mut self, mut request: Request<Full<Bytes>>) -> Result<Response<Incoming>> {
+    pub async fn send(&mut self, mut request: Request<Full<Bytes>>) -> Result<Answer> {
         let answer = async {
             match &mut self.sender {
                 Sender::Http1(s) => {
@@ -374,16 +463,28 @@ impl Conn {
                     let path = uri.path_and_query().expect("absolute").as_str();
                     *request.uri_mut() = path.parse()?;
                     request.headers_mut().insert(HOST, host);
-                    Ok(s.send_request(request).await?)
+                    Ok(s.send_request(request).await?.map(Body::Tcp))
                 }
                 Sender::Http2(s) => {
                     s.ready().await?;
                     *request.version_mut() = Version::HTTP_2;
-                    Ok(s.send_request(request).await?)
+                    Ok(s.send_request(request).await?.map(Body::Tcp))
+                }
+                Sender::Http3(s, _) => {
+                    let (mut head, body) = request.into_parts();
+                    head.version = Version::HTTP_3;
+                    let mut stream = s.send_request(Request::from_parts(head, ())).await?;
+                    let body = body.collect().await?.to_bytes();
+                    if !body.is_empty() {
+                        stream.send_data(body).await?;
+                    }
+                    stream.finish().await?;
+                    let answer = stream.recv_response().await?;
+                    Ok(answer.map(|()| Body::Quic(Box::new(stream))))
                 }
             }
         };
-        let answer: Result<Response<Incoming>> = tokio::time::timeout(ANSWER_TIMEOUT, answer)
+        let answer: Result<Answer> = tokio::time::timeout(ANSWER_TIMEOUT, answer)
             .await
             .map_err(|_| err!("the server does not answer"))?;
         let answer = answer?;
@@ -397,19 +498,22 @@ impl Conn {
             || match &self.sender {
                 Sender::Http1(s) => s.is_closed(),
                 Sender::Http2(s) => s.is_closed(),
+                Sender::Http3(_, conn) => conn.close_reason().is_some(),
             }
     }
 
-    /// Another handle to the same HTTP/2 connection.
+    /// Another handle to the same connection, except with HTTP/1.1.
     pub fn share(&self) -> Option<Self> {
-        match &self.sender {
-            Sender::Http1(_) => None,
-            Sender::Http2(s) => Some(Self {
-                sender: Sender::Http2(s.clone()),
-                protocol: self.protocol,
-                closing: false,
-            }),
-        }
+        let sender = match &self.sender {
+            Sender::Http1(_) => return None,
+            Sender::Http2(s) => Sender::Http2(s.clone()),
+            Sender::Http3(s, conn) => Sender::Http3(s.clone(), conn.clone()),
+        };
+        Some(Self {
+            sender,
+            protocol: self.protocol,
+            closing: false,
+        })
     }
 }
 
@@ -423,7 +527,16 @@ pub fn request(method: &str, url: &Url) -> hyper::http::request::Builder {
 }
 
 /// The next piece of an answer, `None` at its end.
-pub async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>> {
+pub async fn next_chunk(body: &mut Body) -> Result<Option<Bytes>> {
+    let body = match body {
+        Body::Tcp(body) => body,
+        Body::Quic(stream) => {
+            let data = tokio::time::timeout(SILENCE, stream.recv_data())
+                .await
+                .map_err(|_| err!("no data for {} s", SILENCE.as_secs()))??;
+            return Ok(data.map(|mut data| data.copy_to_bytes(data.remaining())));
+        }
+    };
     loop {
         let frame = tokio::time::timeout(SILENCE, body.frame())
             .await
@@ -440,7 +553,7 @@ pub async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>> {
 }
 
 /// Reads a whole answer that should be small.
-pub async fn read_all(mut body: Incoming, limit: usize) -> Result<Vec<u8>> {
+pub async fn read_all(mut body: Body, limit: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(chunk) = next_chunk(&mut body).await? {
         if out.len() + chunk.len() > limit {
@@ -462,7 +575,7 @@ pub fn is_temporary(status: StatusCode) -> bool {
         || [StatusCode::TOO_MANY_REQUESTS, StatusCode::REQUEST_TIMEOUT].contains(&status)
 }
 
-pub fn header<'a>(response: &'a Response<Incoming>, name: &str) -> Option<&'a str> {
+pub fn header<'a>(response: &'a Answer, name: &str) -> Option<&'a str> {
     response.headers().get(name)?.to_str().ok()
 }
 

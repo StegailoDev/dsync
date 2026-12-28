@@ -56,6 +56,9 @@ pub const T_ROUND: u8 = 14;
 /// Server -> client: what has changed in the directory it watches.
 pub const T_CHANGES: u8 = 15;
 
+/// The client of a `Probe` wants to get data for so many milliseconds.
+pub const T_PROBE: u8 = 16;
+
 pub const T_FILE: u8 = 20;
 pub const T_DATA: u8 = 21;
 pub const T_DATA_Z: u8 = 22;
@@ -159,6 +162,8 @@ pub enum Role {
     /// Tells what is there and what changes, and does what the client asks for
     /// in `ROUND`s. Version 0.2 does not know it.
     Watch = 2,
+    /// Measures the speed. Version 0.2 does not know it either.
+    Probe = 3,
 }
 
 /// What a client that watches says after its features.
@@ -293,6 +298,7 @@ impl Hello {
             0 => Role::Sender,
             1 => Role::Receiver,
             2 => Role::Watch,
+            3 => Role::Probe,
             v => bail!("unknown role {v}"),
         };
         let path = d.str()?.to_string();

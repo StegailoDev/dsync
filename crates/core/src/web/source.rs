@@ -9,8 +9,11 @@ use crate::error::{Error, Result};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::StatusCode;
-use hyper::body::Incoming;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Requests that share a connection. More of them are not faster than one if
+/// the network limits every connection.
+const STREAMS: usize = 4;
 
 /// Why something could not be loaded.
 pub enum Failure {
@@ -23,12 +26,13 @@ pub enum Failure {
 pub enum Source {
     Http {
         client: Client,
-        protocol: Protocol,
+        protocol: Mutex<Protocol>,
         /// Sent with every request to the host they are meant for.
         headers: Vec<(String, String)>,
         host: String,
-        /// The connection all requests share with HTTP/2.
-        shared: tokio::sync::Mutex<Option<Conn>>,
+        /// The connection for the next requests with HTTP/2 or HTTP/3, and how
+        /// many use it.
+        shared: tokio::sync::Mutex<Option<(Conn, usize)>>,
     },
     Ftp {
         client: Client,
@@ -42,7 +46,7 @@ pub enum Connection {
 }
 
 pub enum Body {
-    Http(Incoming),
+    Http(http::Body),
     Ftp(ftp::Data),
 }
 
@@ -64,7 +68,7 @@ impl Source {
     ) -> Self {
         Self::Http {
             client,
-            protocol,
+            protocol: Mutex::new(protocol),
             headers,
             host: url.host.clone(),
             shared: tokio::sync::Mutex::new(None),
@@ -79,20 +83,24 @@ impl Source {
                 shared,
                 ..
             } => {
-                if *protocol == Protocol::Http1 {
-                    let conn = client.connect(&item.url, *protocol).await;
+                let protocol = *protocol.lock().expect("protocol");
+                if protocol == Protocol::Http1 {
+                    let conn = client.connect(&item.url, protocol).await;
                     return conn.map(Connection::Http).map_err(Failure::Connection);
                 }
                 let mut shared = shared.lock().await;
-                let usable = shared.as_ref().filter(|c| !c.is_closed());
-                if let Some(conn) = usable.and_then(Conn::share) {
-                    return Ok(Connection::Http(conn));
+                if let Some((conn, users)) = shared.as_mut() {
+                    let usable = !conn.is_closed() && conn.protocol == protocol;
+                    if let Some(conn) = conn.share().filter(|_| usable && *users < STREAMS) {
+                        *users += 1;
+                        return Ok(Connection::Http(conn));
+                    }
                 }
                 let conn = client
-                    .connect(&item.url, *protocol)
+                    .connect(&item.url, protocol)
                     .await
                     .map_err(Failure::Connection)?;
-                *shared = conn.share();
+                *shared = conn.share().map(|conn| (conn, 1));
                 Ok(Connection::Http(conn))
             }
             Source::S3(s3) => {
@@ -105,6 +113,38 @@ impl Source {
                     .map_err(Failure::Connection)
             }
         }
+    }
+
+    /// What new connections speak.
+    pub fn protocol(&self) -> Option<Protocol> {
+        match self {
+            Source::Http { protocol, .. } => Some(*protocol.lock().expect("protocol")),
+            _ => None,
+        }
+    }
+
+    /// Changes the protocol. Requests that are running come to an end soon.
+    pub fn change_to(&self, new: Protocol) {
+        if let Source::Http { protocol, .. } = self {
+            *protocol.lock().expect("protocol") = new;
+        }
+    }
+
+    /// Whether a connection speaks what is wanted now.
+    pub fn wants(&self, conn: &Connection) -> bool {
+        match (self.protocol(), conn) {
+            (Some(protocol), Connection::Http(conn)) => conn.protocol == protocol,
+            _ => true,
+        }
+    }
+
+    /// Whether a protocol can be used. If so, the connection is kept.
+    pub async fn offers(&self, url: &Url, protocol: Protocol) -> Result<()> {
+        if let Source::Http { client, shared, .. } = self {
+            let conn = client.connect(url, protocol).await?;
+            *shared.lock().await = Some((conn, 0));
+        }
+        Ok(())
     }
 
     /// How long a request should take, in seconds. Where one costs more, it is

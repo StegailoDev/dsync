@@ -259,7 +259,7 @@ impl Ftp {
     }
 
     /// Size and time of a file, `None` if it is none.
-    async fn stat(&mut self, path: &str) -> Result<Option<(u64, Option<i64>)>> {
+    pub async fn stat(&mut self, path: &str) -> Result<Option<(u64, Option<i64>)>> {
         let ask = [format!("SIZE {path}"), format!("MDTM {path}")];
         let ask = ask.iter().map(|c| command(c)).collect::<Result<String>>()?;
         self.send(&ask).await?;

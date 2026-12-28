@@ -767,3 +767,24 @@ fn syncs_between_places_in_s3() {
     let everything = [("two-way", "true"), ("delete", "true")];
     assert_eq!(counts(&everything), (0, 4, 0));
 }
+
+/// `DSYNC_TEST_HTTP3` is the URL of a file of some MB on a server that speaks
+/// HTTP/1.1, 2 and 3. `SSL_CERT_FILE` can name its certificate.
+#[test]
+#[ignore = "needs a server in DSYNC_TEST_HTTP3"]
+fn speaks_all_versions_of_http() {
+    let t = TempDir::new("http3");
+    let url = std::env::var("DSYNC_TEST_HTTP3").unwrap();
+    let mut files = Vec::new();
+    for version in ["1.1", "2", "3"] {
+        let (mut cfg, _) = config();
+        cfg.set("http", version).unwrap();
+        let file = t.arg(version);
+        dsync::sync(&url, &file, &cfg).unwrap();
+        files.push(fs::read(file).unwrap());
+    }
+    assert!(!files[0].is_empty() && files[0] == files[1] && files[0] == files[2]);
+    let probe = dsync::probe(&url, None, &config().0).unwrap();
+    assert_eq!(probe.routes.len(), 4);
+    assert!(probe.routes.iter().all(|r| r.error.is_none()), "{probe:?}");
+}
