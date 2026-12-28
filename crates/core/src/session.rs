@@ -356,6 +356,9 @@ pub struct Report {
     pub connections: usize,
     /// The source was local and the destination remote (or both local).
     pub push: bool,
+    /// How many of the transferred files went to the source. That only happens
+    /// between two places in S3, if it is allowed.
+    pub files_to_src: u64,
 }
 
 impl Report {
@@ -370,7 +373,7 @@ impl Report {
         let t = &self.receiver;
         format!(
             concat!(
-                "{{\"files\":{},\"dirs\":{},\"bytes\":{},\"files_transferred\":{},",
+                "{{\"files\":{},\"dirs\":{},\"bytes\":{},\"files_transferred\":{},\"files_to_src\":{},",
                 "\"files_unchanged\":{},\"files_deleted\":{},\"literal_bytes\":{},",
                 "\"matched_bytes\":{},\"payload_bytes\":{},\"errors\":{},",
                 "\"udp_tx\":{},\"udp_rx\":{},\"rtt_ms\":{:.1},\"lost_packets\":{},\"connections\":{},",
@@ -380,6 +383,7 @@ impl Report {
             t.dirs,
             t.bytes,
             t.files_transferred,
+            self.files_to_src,
             t.files_unchanged,
             t.files_deleted,
             t.literal_bytes,
@@ -565,6 +569,7 @@ async fn run_session(
         lost_packets: net.lost,
         connections: net.connections,
         push: server_role == Role::Receiver,
+        files_to_src: 0,
     })
 }
 

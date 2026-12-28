@@ -726,7 +726,10 @@ fn syncs_between_places_in_s3() {
     // An empty directory would become an object.
     fs::remove_dir_all(t.arg("b/sub")).unwrap();
     publish(1);
-    assert_eq!(counts(&two_way), (4, 2, 0));
+    let r = run(&two_way).unwrap();
+    let n = &r.receiver;
+    assert_eq!((n.files_transferred, n.files_deleted, n.errors), (4, 2, 0));
+    assert_eq!(r.files_to_src, 2);
     assert_eq!(counts(&two_way), (0, 0, 0));
     for side in 0..2 {
         fetch(side);

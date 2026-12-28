@@ -774,6 +774,7 @@ impl<'a> Engine<'a> {
             lost_packets: self.net[2],
             connections: self.connections,
             push: self.rules.src == LOCAL,
+            files_to_src: 0,
         }
     }
 }

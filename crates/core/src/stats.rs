@@ -14,6 +14,8 @@ pub struct Stats {
     pub files_planned: AtomicU64,
     pub bytes_planned: AtomicU64,
     pub files_transferred: AtomicU64,
+    /// Those of them that went to the source.
+    pub files_to_src: AtomicU64,
     pub files_unchanged: AtomicU64,
     pub files_deleted: AtomicU64,
     pub literal_bytes: AtomicU64,

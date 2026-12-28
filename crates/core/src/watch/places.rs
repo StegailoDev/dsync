@@ -60,7 +60,8 @@ pub async fn watch(src: &Location, dst: &Location, cfg: &Config) -> Result<Repor
                 }
                 if t.files_transferred + t.files_deleted > 0 {
                     cfg.events.emit(Event::Synced(Synced {
-                        to_dst: t.files_transferred,
+                        to_dst: t.files_transferred - report.files_to_src,
+                        to_src: report.files_to_src,
                         deleted: t.files_deleted,
                         literal_bytes: t.literal_bytes,
                         elapsed: report.elapsed,

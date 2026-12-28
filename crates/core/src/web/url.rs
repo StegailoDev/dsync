@@ -21,6 +21,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Copies between S3 and a local path, or from S3 to S3.
@@ -73,6 +74,7 @@ async fn with_report(
         receiver: totals,
         elapsed: started.elapsed(),
         connections,
+        files_to_src: stats.files_to_src.load(Relaxed),
         ..Report::default()
     })
 }
@@ -130,9 +132,7 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
 
     Stats::add(&stats.files, 1);
     Stats::add(&stats.bytes, size.unwrap_or(0));
-    stats
-        .list_done
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    stats.list_done.store(true, Relaxed);
     if is_current(&target, size, modified, cfg).await? {
         Stats::add(&stats.files_unchanged, 1);
         return Ok(1);

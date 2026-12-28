@@ -381,9 +381,11 @@ impl Copier {
             let copier = self.clone();
             async move {
                 let name = copier.name(task.from, &task.path);
+                let to_src = task.from as u64;
                 match copier.copy(task).await {
                     Ok(()) => {
                         Stats::add(&copier.stats.files_transferred, 1);
+                        Stats::add(&copier.stats.files_to_src, to_src);
                         copier.cfg.events.emit(Event::File(&name));
                     }
                     Err(e) => copier.report(&name, &e),

@@ -58,7 +58,8 @@ impl Ui {
                 "{{\"watching\":true,\"files\":{files},\"bytes\":{bytes}}}"
             )),
             Event::Watching { files, bytes } if !o.quiet => self.line(&format!(
-                "watching {files} files ({}), Ctrl-C to stop",
+                "watching {} ({}), Ctrl-C to stop",
+                counted(files),
                 human_bytes(bytes as f64)
             )),
             Event::Synced(s) if o.json => print_line(&synced_as_json(&s)),
@@ -127,15 +128,18 @@ impl Ui {
     }
 }
 
+fn counted(files: u64) -> String {
+    format!("{files} file{}", if files == 1 { "" } else { "s" })
+}
+
 /// "2 files ->, 1 file <-, 1 deleted, 3.20 KiB in 41 ms"
 fn synced(s: &Synced) -> String {
-    let files = |n: u64| format!("{n} file{}", if n == 1 { "" } else { "s" });
     let mut parts = Vec::new();
     if s.to_dst > 0 {
-        parts.push(format!("{} ->", files(s.to_dst)));
+        parts.push(format!("{} ->", counted(s.to_dst)));
     }
     if s.to_src > 0 {
-        parts.push(format!("{} <-", files(s.to_src)));
+        parts.push(format!("{} <-", counted(s.to_src)));
     }
     if s.moved > 0 {
         parts.push(format!("{} moved", s.moved));
@@ -188,8 +192,8 @@ pub fn print_summary(r: &Report) {
     let t = &r.receiver;
     let secs = r.elapsed.as_secs_f64().max(1e-9);
     let mut line = format!(
-        "{} files ({}), {} updated, {} unchanged",
-        t.files,
+        "{} ({}), {} updated, {} unchanged",
+        counted(t.files),
         human_bytes(t.bytes as f64),
         t.files_transferred,
         t.files_unchanged
