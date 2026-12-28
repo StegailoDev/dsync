@@ -2,9 +2,10 @@
 
 use crate::error::Result;
 use crate::event::Events;
+use crate::filter::Filter;
 use crate::partial::is_temporary;
 use crate::proto::{Entry, Kind, Options};
-use crate::scan::{Excludes, entry_from_meta, join_safe, walk};
+use crate::scan::{entry_from_meta, join_safe, walk};
 use notify::Watcher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -87,6 +88,8 @@ impl Sig {
                     && meta.len() == expected.size
                     && mtime.is_ok_and(|mtime| mtime == expected.mtime)
             }
+            // Never here, as times do not go together with this.
+            Kind::Ignored => false,
         }
     }
 }
@@ -118,7 +121,7 @@ struct Current {
 
 pub struct Index {
     pub root: PathBuf,
-    excludes: Excludes,
+    filter: Filter,
     permissions: bool,
     current: Mutex<Current>,
     tx: mpsc::UnboundedSender<Changes>,
@@ -133,18 +136,18 @@ impl Index {
         root: &Path,
         options: &Options,
         events: Events,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Changes>) {
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Changes>)> {
         let (tx, rx) = mpsc::unbounded_channel();
         let index = Self {
             root: root.to_path_buf(),
-            excludes: Excludes::new(&options.excludes),
+            filter: Filter::new(options)?,
             permissions: options.preserve_perms,
             current: Mutex::default(),
             tx,
             events,
             warned: Mutex::default(),
         };
-        (Arc::new(index), rx)
+        Ok((Arc::new(index), rx))
     }
 
     pub fn sig(&self, e: &Entry) -> Sig {
@@ -171,7 +174,7 @@ impl Index {
             let rel = &path[..end];
             let last = end == path.len();
             end += 1;
-            is_temporary(name) || self.excludes.matches(rel, name, is_dir || !last)
+            is_temporary(name) || self.filter.excludes(rel, is_dir || !last)
         })
     }
 
@@ -197,7 +200,7 @@ impl Index {
             walk(
                 dir,
                 prefix,
-                &self.excludes,
+                &self.filter,
                 &mut entries,
                 &mut warnings,
                 &mut errors,
@@ -508,7 +511,7 @@ mod tests {
             excludes: vec!["skip/".into()],
             ..Options::default()
         };
-        let (index, mut rx) = Index::new(&dir, &options, Events::default());
+        let (index, mut rx) = Index::new(&dir, &options, Events::default()).unwrap();
         let mut next = || {
             let c = rx.try_recv().ok()?;
             let mut changed: Vec<_> = c.changed.into_iter().map(|e| e.path).collect();

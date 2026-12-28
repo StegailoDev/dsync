@@ -356,6 +356,7 @@ pub fn tree(index: &Index, entries: Vec<Entry>) -> SourceTree {
         top: None,
         warnings: Vec::new(),
         read_errors: 0,
+        ignored: 0,
     }
 }
 
@@ -395,7 +396,7 @@ pub async fn serve(
     // The client asks for every single deletion.
     options.delete = false;
     let root = Path::new(&root).to_path_buf();
-    let (index, mut changes) = Index::new(&root, &options, events.clone());
+    let (index, mut changes) = Index::new(&root, &options, events.clone())?;
     let watching = {
         let (index, events) = (index.clone(), events.clone());
         tokio::task::spawn_blocking(move || {

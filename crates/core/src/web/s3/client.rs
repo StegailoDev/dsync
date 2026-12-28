@@ -2,15 +2,16 @@
 
 use super::super::http::{self, Client, Conn, Protocol, Url, decode, parse_iso};
 use super::auth::{Credentials, Settings, Signed, encode, sha256, sign};
-use super::{Known, Object, Place, missing, no_bucket, xml};
+use super::{Known, Object, Place, REQUESTS_FOR_SMALL, for_all, missing, no_bucket, xml};
 use crate::err;
 use crate::error::{Error, Result};
+use crate::filter::Filter;
 use crate::partial::segment;
 use crate::session::Config;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{HeaderMap, Request};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -410,6 +411,27 @@ impl S3 {
     pub async fn head(&self, key: &str) -> Result<Option<(Object, Known)>> {
         let found = self.head_with_headers(key).await?;
         Ok(found.map(|(object, headers)| (object, Known::from_headers(&headers))))
+    }
+
+    /// The keys of those objects whose files have the right time.
+    pub async fn with_time(
+        self: &Arc<Self>,
+        mut objects: Vec<Object>,
+        filter: &Filter,
+    ) -> Result<HashSet<String>> {
+        // A file cannot have changed after it was stored.
+        objects.retain(|o| !filter.is_too_old(o.modified));
+        let ask = |object: Object| {
+            let s3 = self.clone();
+            async move {
+                let found = s3.head(&object.key).await?;
+                Ok(found.map(|(now, known)| (now.key, known.meta_or(now.modified))))
+            }
+        };
+        let found: Vec<Result<_>> = for_all(objects, REQUESTS_FOR_SMALL, ask).await?;
+        let found: Vec<_> = found.into_iter().collect::<Result<_>>()?;
+        let wanted = found.into_iter().flatten().filter(|(_, m)| filter.wants(m));
+        Ok(wanted.map(|(key, _)| key).collect())
     }
 
     pub async fn head_with_headers(&self, key: &str) -> Result<Option<(Object, HeaderMap)>> {

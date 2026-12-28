@@ -22,6 +22,7 @@ pub struct Stats {
     pub matched_bytes: AtomicU64,
     pub payload_bytes: AtomicU64,
     pub errors: AtomicU64,
+    pub files_ignored: AtomicU64,
     pub list_done: AtomicBool,
 }
 
@@ -42,6 +43,7 @@ impl Stats {
             matched_bytes: self.matched_bytes.load(Relaxed),
             payload_bytes: self.payload_bytes.load(Relaxed),
             errors: self.errors.load(Relaxed),
+            files_ignored: self.files_ignored.load(Relaxed),
         }
     }
 }

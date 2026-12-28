@@ -29,6 +29,7 @@
 mod chunk;
 mod error;
 mod event;
+mod filter;
 mod lanes;
 mod meta;
 mod partial;
@@ -43,13 +44,14 @@ mod stats;
 mod transport;
 mod watch;
 mod web;
+mod when;
 mod wire;
 
 pub(crate) use error::{bail, err};
 
 pub use event::{Event, Events, Progress, Synced};
 pub use probe::{Compression, Probe, Route};
-pub use proto::{Options, Totals};
+pub use proto::{FileTime, Options, Totals};
 pub use session::{Config, DEFAULT_PORT, Location, Prefer, Report, ServeConfig, TransportMode};
 pub use transport::{Congestion, Fingerprint};
 

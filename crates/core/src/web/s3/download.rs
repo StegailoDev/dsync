@@ -159,6 +159,9 @@ impl Planner<'_> {
                 if self.tree.is_excluded(&rel, false) {
                     continue;
                 }
+                if self.tree.is_too_old(&rel, object.modified) {
+                    continue;
+                }
                 match self.cache.get(&object.key, &object.etag).cloned() {
                     Some(known) => self.file(rel, object, Some(known)),
                     None if self.needs_to_know(&rel, &object) => unknown.push((rel, object)),
@@ -215,7 +218,9 @@ impl Planner<'_> {
         let local = || join_safe(&self.root, rel).ok()?.symlink_metadata().ok();
         // Of a large one, it may have parts.
         let is_similar = |len: u64| len == object.size || is_large(len) && is_large(object.size);
-        object.size == 0 || local().is_some_and(|l| l.is_file() && is_similar(l.len()))
+        object.size == 0
+            || self.tree.has_times()
+            || local().is_some_and(|l| l.is_file() && is_similar(l.len()))
     }
 
     fn file(&mut self, rel: String, object: Object, known: Option<Known>) {

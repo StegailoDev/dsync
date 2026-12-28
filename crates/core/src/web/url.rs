@@ -9,6 +9,7 @@ use super::s3;
 use super::source::{Body, Connection, Source, parse_range};
 use crate::error::{Context, Result};
 use crate::event::Event;
+use crate::filter::Filter;
 use crate::meta::{self, Meta};
 use crate::partial::Temp;
 use crate::proto::Totals;
@@ -130,9 +131,14 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
     let identity = format!("{}{path} {size:?} {validator:?}", url.authority());
     let validator = validator.map(str::to_string);
 
+    stats.list_done.store(true, Relaxed);
+    let filter = Filter::new(&cfg.options)?;
+    if modified.is_some_and(|time| !filter.wants_time(time)) {
+        Stats::add(&stats.files_ignored, 1);
+        return Ok(1);
+    }
     Stats::add(&stats.files, 1);
     Stats::add(&stats.bytes, size.unwrap_or(0));
-    stats.list_done.store(true, Relaxed);
     if is_current(&target, size, modified, cfg).await? {
         Stats::add(&stats.files_unchanged, 1);
         return Ok(1);

@@ -9,12 +9,12 @@ use super::super::http::{both, parse_date};
 use super::client::{Call, DELETE_AT_ONCE, S3};
 use super::known::Started;
 use super::pair::{Action, Pair, Rules, Tags};
-use super::{HASH, Known, MTIME, Object, Place, REQUESTS, REQUESTS_FOR_SMALL};
-use super::{is_large, is_unwanted, part_size, seconds};
+use super::{HASH, Known, MTIME, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, for_all};
+use super::{is_large, part_size, seconds};
 use crate::error::{Error, Result};
 use crate::event::Event;
+use crate::filter::Filter;
 use crate::partial::segment;
-use crate::scan::Excludes;
 use crate::session::Config;
 use crate::stats::Stats;
 use crate::{bail, err};
@@ -24,7 +24,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, SemaphorePermit};
-use tokio::task::JoinSet;
 
 /// Memory for the contents of objects, in KiB.
 const MEMORY: usize = 256 << 10;
@@ -87,6 +86,9 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
     };
     if rules.two_way && rules.ignore_existing {
         bail!("--ignore-existing does not go together with --two-way");
+    }
+    if rules.two_way {
+        crate::watch::no_times(cfg)?;
     }
     if rules.prefer.is_some() && !rules.two_way {
         bail!("--prefer is for --two-way");
@@ -195,30 +197,6 @@ async fn resolve(
     Ok(([src.key.clone(), target], Some([Some(object), old])))
 }
 
-/// Does something with all items, a limited number of them at a time.
-async fn for_all<T, R, F>(
-    items: impl IntoIterator<Item = T>,
-    limit: usize,
-    work: impl Fn(T) -> F,
-) -> Result<Vec<R>>
-where
-    R: Send + 'static,
-    F: Future<Output = R> + Send + 'static,
-{
-    let mut tasks = JoinSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        while tasks.len() >= limit {
-            out.extend(tasks.join_next().await.transpose()?);
-        }
-        tasks.spawn(work(item));
-    }
-    while let Some(result) = tasks.join_next().await {
-        out.push(result?);
-    }
-    Ok(out)
-}
-
 /// Something to copy from side `from` to the other one.
 struct Task {
     from: usize,
@@ -278,7 +256,7 @@ impl Copier {
     }
 
     async fn run(self: &Arc<Self>, listings: [Listing; 2], rules: Rules) -> Result<()> {
-        let excludes = Excludes::new(&self.cfg.options.excludes);
+        let filter = Filter::new(&self.cfg.options)?;
         let mut pair = Pair::load([&self.sides[0].place(), &self.sides[1].place()]);
         for side in 0..2 {
             // More likely a mistake than what everyone wants to have deleted.
@@ -298,7 +276,8 @@ impl Copier {
         let mut deletes: [Vec<String>; 2] = Default::default();
         let mut compare = Vec::new();
         for path in paths {
-            if !path.is_empty() && is_unwanted(&excludes, path) {
+            if !path.is_empty() && filter.excludes_below(path) {
+                Stats::add(&self.stats.files_ignored, 1);
                 continue;
             }
             let now = [0, 1].map(|side| listings[side].get(path));
@@ -322,6 +301,29 @@ impl Copier {
                     Stats::add(&self.stats.files_unchanged, 1);
                 }
             }
+        }
+
+        if filter.has_times() {
+            let mut objects: Vec<Object> = tasks.iter().map(|t| t.object.clone()).collect();
+            objects.extend(compare.iter().map(|(_, [a, _])| a.clone()));
+            let all = objects.len();
+            let bytes: u64 = objects.iter().map(|o| o.size).sum();
+            let wanted = self.sides[0].s3.with_time(objects, &filter).await?;
+            tasks.retain(|t| wanted.contains(&t.object.key));
+            compare.retain(|(_, [a, _])| wanted.contains(&a.key));
+            let left = tasks.iter().map(|t| &t.object);
+            let left = left.chain(compare.iter().map(|(_, [a, _])| a));
+            let ignored = (all - tasks.len() - compare.len()) as u64;
+            Stats::add(&self.stats.files_ignored, ignored);
+            self.stats.files.fetch_sub(ignored, Relaxed);
+            let bytes = bytes - left.map(|o| o.size).sum::<u64>();
+            self.stats.bytes.fetch_sub(bytes, Relaxed);
+
+            // What only the destination has is older or newer, too.
+            let object = |path: &String| listings[1].get(path).cloned();
+            let extra = deletes[1].iter().filter_map(object).collect();
+            let wanted = self.sides[1].s3.with_time(extra, &filter).await?;
+            deletes[1].retain(|path| object(path).is_some_and(|o| wanted.contains(&o.key)));
         }
 
         let copier = self.clone();

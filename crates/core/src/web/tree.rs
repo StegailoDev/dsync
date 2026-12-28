@@ -7,9 +7,10 @@ use super::s3::Known;
 use crate::bail;
 use crate::error::{Context, Result};
 use crate::event::Event;
+use crate::filter::Filter;
 use crate::meta::{self, Meta};
 use crate::receiver::{delete_extraneous, ensure_no_symlink_parents, make_dir};
-use crate::scan::{Excludes, join_safe};
+use crate::scan::join_safe;
 use crate::session::Config;
 use crate::stats::Stats;
 use std::collections::HashSet;
@@ -23,7 +24,7 @@ pub struct Remote {
     pub rel: String,
     pub size: u64,
     pub meta: Meta,
-    /// How exact the time is, in nanoseconds.
+    /// How exact the time is, in nanoseconds, or 0 if it is not known.
     pub precision: i64,
     pub url: Url,
     pub validator: Option<String>,
@@ -41,7 +42,7 @@ pub struct Tree<'a> {
     cfg: &'a Config,
     stats: Arc<Stats>,
     pool: Arc<Pool>,
-    excludes: Excludes,
+    filter: Filter,
     keep: HashSet<String>,
     safe: HashSet<PathBuf>,
     dirs: Vec<(PathBuf, Meta)>,
@@ -57,7 +58,7 @@ impl<'a> Tree<'a> {
             cfg,
             stats,
             pool,
-            excludes: Excludes::new(&cfg.options.excludes),
+            filter: Filter::new(&cfg.options)?,
             keep: HashSet::new(),
             safe: HashSet::new(),
             dirs: Vec::new(),
@@ -67,8 +68,31 @@ impl<'a> Tree<'a> {
     /// Whether the user does not want a path. Whoever lists the files asks
     /// before going into a directory.
     pub fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
-        let name = rel.rsplit('/').next().unwrap_or(rel);
-        self.excludes.matches(rel, name, is_dir)
+        let excluded = self.filter.excludes(rel, is_dir);
+        if excluded && !is_dir {
+            Stats::add(&self.stats.files_ignored, 1);
+        }
+        excluded
+    }
+
+    /// Whether the time of files matters.
+    pub fn has_times(&self) -> bool {
+        self.filter.has_times()
+    }
+
+    /// Leaves a file alone that was stored before the time asked for. It cannot
+    /// have changed later.
+    pub fn is_too_old(&mut self, rel: &str, stored: i64) -> bool {
+        let too_old = self.filter.is_too_old(stored);
+        if too_old {
+            self.ignore(rel);
+        }
+        too_old
+    }
+
+    fn ignore(&mut self, rel: &str) {
+        self.keep.insert(rel.to_string());
+        Stats::add(&self.stats.files_ignored, 1);
     }
 
     fn target(&mut self, rel: &str) -> Result<PathBuf> {
@@ -104,6 +128,9 @@ impl<'a> Tree<'a> {
     }
 
     pub fn file(&mut self, remote: Remote) {
+        if remote.precision != 0 && !self.filter.wants(&remote.meta) {
+            return self.ignore(&remote.rel);
+        }
         self.keep.insert(remote.rel.clone());
         Stats::add(&self.stats.files, 1);
         Stats::add(&self.stats.bytes, remote.size);
@@ -186,8 +213,8 @@ impl<'a> Tree<'a> {
         }
         if options.delete && listed {
             let (stats, events) = (&self.stats, &self.cfg.events);
-            let (keep, excludes) = (&self.keep, &self.excludes);
-            delete_extraneous(&self.root, keep, excludes, options.dry_run, stats, events);
+            let (keep, filter) = (&self.keep, &self.filter);
+            delete_extraneous(&self.root, keep, filter, options.dry_run, stats, events);
         } else if options.delete {
             self.cfg
                 .events

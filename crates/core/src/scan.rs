@@ -1,6 +1,7 @@
-//! Source tree walking, path mapping and exclude patterns.
+//! Source tree walking and path mapping.
 
 use crate::error::{Context, Result};
+use crate::filter::Filter;
 use crate::meta::Meta;
 use crate::partial::is_temporary;
 use crate::proto::{Entry, Kind};
@@ -21,6 +22,8 @@ pub struct SourceTree {
     /// How many of the warnings are read errors, which leave the listing
     /// incomplete. Deleting by an incomplete listing would destroy data.
     pub read_errors: u64,
+    /// Files that are not copied because of their name or time.
+    pub ignored: u64,
 }
 
 /// `true` when the user-supplied path ends with a separator (rsync semantics:
@@ -29,7 +32,7 @@ pub fn has_trailing_separator(path: &str) -> bool {
     path.ends_with('/') || (cfg!(windows) && path.ends_with('\\'))
 }
 
-pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
+pub fn scan_source(path: &str, filter: &Filter) -> Result<SourceTree> {
     let trailing = has_trailing_separator(path);
     let root = PathBuf::from(if path.is_empty() { "." } else { path });
     let meta = fs::metadata(&root).with_ctx(|| format!("cannot read source {}", root.display()))?;
@@ -41,13 +44,16 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
             .to_string();
         let base = root.parent().map(Path::to_path_buf).unwrap_or_default();
         let entry = entry_from_meta(Kind::File, name, &root, &meta, String::new());
+        // Whoever names a file wants it, whatever the patterns say.
+        let wanted = filter.wants(&entry.meta);
         return Ok(SourceTree {
             base,
-            entries: vec![entry],
+            entries: if wanted { vec![entry] } else { Vec::new() },
             single_file: true,
             top: None,
             warnings: Vec::new(),
             read_errors: 0,
+            ignored: u64::from(!wanted),
         });
     }
     if !meta.is_dir() {
@@ -83,10 +89,10 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
     } else {
         base.join(&prefix)
     };
-    walk(
+    let ignored = walk(
         &walk_root,
         &prefix,
-        excludes,
+        filter,
         &mut entries,
         &mut warnings,
         &mut read_errors,
@@ -98,6 +104,7 @@ pub fn scan_source(path: &str, excludes: &Excludes) -> Result<SourceTree> {
         top: (!prefix.is_empty()).then_some(prefix),
         warnings,
         read_errors,
+        ignored,
     })
 }
 
@@ -105,14 +112,32 @@ fn is_dot_path(p: &Path) -> bool {
     p.components().all(|c| matches!(c, Component::CurDir))
 }
 
+/// Returns how many files are not copied because of their name or time.
 pub fn walk(
     dir: &Path,
     prefix: &str,
-    excludes: &Excludes,
+    filter: &Filter,
     out: &mut Vec<Entry>,
     warnings: &mut Vec<String>,
     read_errors: &mut u64,
-) {
+) -> u64 {
+    let mut ignored = 0;
+    let mut add = |out: &mut Vec<Entry>, entry: Entry| {
+        if filter.wants(&entry.meta) {
+            out.push(entry);
+            return;
+        }
+        ignored += 1;
+        if filter.lists_ignored {
+            out.push(Entry {
+                kind: Kind::Ignored,
+                size: 0,
+                link: String::new(),
+                ..entry
+            });
+        }
+    };
+    let mut excluded = 0;
     let mut stack = vec![(dir.to_path_buf(), prefix.to_string())];
     while let Some((dir, prefix)) = stack.pop() {
         let read = match fs::read_dir(&dir) {
@@ -160,7 +185,8 @@ pub fn walk(
             };
             let ft = meta.file_type();
             let is_dir = ft.is_dir();
-            if excludes.matches(&rel, &name, is_dir) {
+            if filter.excludes(&rel, is_dir) {
+                excluded += u64::from(!is_dir);
                 continue;
             }
             if ft.is_symlink() {
@@ -170,13 +196,10 @@ pub fn walk(
                 }
                 match fs::read_link(&path) {
                     Ok(target) => match target.to_str() {
-                        Some(t) => out.push(entry_from_meta(
-                            Kind::Symlink,
-                            rel,
-                            &path,
-                            &meta,
-                            t.to_string(),
-                        )),
+                        Some(t) => {
+                            let link = t.to_string();
+                            add(out, entry_from_meta(Kind::Symlink, rel, &path, &meta, link));
+                        }
                         None => warnings.push(format!("skipping symlink {rel}: target not UTF-8")),
                     },
                     Err(e) => {
@@ -194,13 +217,8 @@ pub fn walk(
                 ));
                 subdirs.push((path, rel));
             } else if ft.is_file() {
-                out.push(entry_from_meta(
-                    Kind::File,
-                    rel,
-                    &path,
-                    &meta,
-                    String::new(),
-                ));
+                let entry = entry_from_meta(Kind::File, rel, &path, &meta, String::new());
+                add(out, entry);
             } else {
                 warnings.push(format!("skipping special file {rel}"));
             }
@@ -208,6 +226,7 @@ pub fn walk(
         // Reverse so the stack pops directories in sorted order.
         stack.extend(subdirs.into_iter().rev());
     }
+    ignored + excluded
 }
 
 /// `meta` belongs to the file `at`.
@@ -246,79 +265,9 @@ pub fn join_safe(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Glob-style exclude patterns (rsync-like subset):
-/// `*` matches within one path component, `**` matches across components,
-/// `?` matches one character, a trailing `/` matches directories only, and a
-/// pattern without `/` matches the entry's name at any depth.
-#[derive(Clone, Debug, Default)]
-pub struct Excludes {
-    patterns: Vec<(String, bool, bool)>, // (pattern, dir_only, anchored_to_path)
-}
-
-impl Excludes {
-    pub fn new(patterns: &[String]) -> Self {
-        let patterns = patterns
-            .iter()
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let dir_only = p.ends_with('/');
-                let p = p.trim_end_matches('/');
-                let anchored = p.contains('/');
-                (p.trim_start_matches('/').to_string(), dir_only, anchored)
-            })
-            .collect();
-        Self { patterns }
-    }
-
-    pub fn matches(&self, rel: &str, name: &str, is_dir: bool) -> bool {
-        self.patterns.iter().any(|(p, dir_only, anchored)| {
-            (!dir_only || is_dir)
-                && glob(p.as_bytes(), if *anchored { rel } else { name }.as_bytes())
-        })
-    }
-}
-
-fn glob(p: &[u8], s: &[u8]) -> bool {
-    if p.is_empty() {
-        return s.is_empty();
-    }
-    if p.starts_with(b"**") {
-        let rest = p[2..].strip_prefix(b"/").unwrap_or(&p[2..]);
-        return (0..=s.len()).any(|i| glob(rest, &s[i..]));
-    }
-    match p[0] {
-        b'*' => {
-            let mut i = 0;
-            loop {
-                if glob(&p[1..], &s[i..]) {
-                    return true;
-                }
-                if i == s.len() || s[i] == b'/' {
-                    return false;
-                }
-                i += 1;
-            }
-        }
-        b'?' => !s.is_empty() && s[0] != b'/' && glob(&p[1..], &s[1..]),
-        c => !s.is_empty() && s[0] == c && glob(&p[1..], &s[1..]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn glob_rules() {
-        let ex = Excludes::new(&["*.tmp".into(), "build/".into(), "docs/**/draft?.md".into()]);
-        assert!(ex.matches("a/b/c.tmp", "c.tmp", false));
-        assert!(!ex.matches("a/b/c.tmpx", "c.tmpx", false));
-        assert!(ex.matches("x/build", "build", true));
-        assert!(!ex.matches("x/build", "build", false));
-        assert!(ex.matches("docs/a/b/draft1.md", "draft1.md", false));
-        assert!(ex.matches("docs/draft2.md", "draft2.md", false));
-        assert!(!ex.matches("docs/a/draft10.md", "draft10.md", false));
-    }
 
     #[test]
     fn unsafe_paths_are_rejected() {

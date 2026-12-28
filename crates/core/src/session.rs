@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Default UDP port of the daemon, and the first one tried by servers
 /// started over SSH.
@@ -242,6 +242,20 @@ impl Config {
                 }
                 "jobs" => o.jobs = value.parse::<usize>()?.clamp(1, 64),
                 "exclude" => o.excludes.push(value.to_string()),
+                "exclude-regex" => {
+                    crate::filter::regex(value)?;
+                    o.exclude_regexes.push(value.to_string());
+                }
+                "since" => o.since = Some(crate::when::parse(value, SystemTime::now())?),
+                "before" => o.before = Some(crate::when::parse(value, SystemTime::now())?),
+                "time" => {
+                    o.time = match value {
+                        "either" => FileTime::Either,
+                        "modified" => FileTime::Modified,
+                        "created" => FileTime::Created,
+                        _ => bail!("expected either, modified or created, got {value:?}"),
+                    }
+                }
                 "ssh" => self.ssh = split_command(value),
                 "remote-dsync" => self.remote_dsync = value.to_string(),
                 "port" => self.ports = Some(parse_ports(value)?),
@@ -375,7 +389,7 @@ impl Report {
             concat!(
                 "{{\"files\":{},\"dirs\":{},\"bytes\":{},\"files_transferred\":{},\"files_to_src\":{},",
                 "\"files_unchanged\":{},\"files_deleted\":{},\"literal_bytes\":{},",
-                "\"matched_bytes\":{},\"payload_bytes\":{},\"errors\":{},",
+                "\"matched_bytes\":{},\"payload_bytes\":{},\"errors\":{},\"files_ignored\":{},",
                 "\"udp_tx\":{},\"udp_rx\":{},\"rtt_ms\":{:.1},\"lost_packets\":{},\"connections\":{},",
                 "\"elapsed_s\":{:.3},\"direction\":\"{}\"}}"
             ),
@@ -390,6 +404,7 @@ impl Report {
             t.matched_bytes,
             t.payload_bytes,
             self.errors(),
+            self.sender.files_ignored,
             self.udp_tx,
             self.udp_rx,
             self.rtt.as_secs_f64() * 1000.0,
@@ -824,6 +839,13 @@ impl Session {
                 d.var()?;
                 let id = d.raw(16)?.try_into()?;
                 session.features = decode_features(&mut d)?;
+                if session.features & F_FILTERS == 0 && cfg.options.needs_filters() {
+                    session.end(&Events::default()).await;
+                    bail!(
+                        "the server runs a dsync that does not know --since, --before and \
+                         --exclude-regex; install 0.4 or later there"
+                    );
+                }
                 if role == Role::Watch {
                     session.watch = d.var()?;
                 }

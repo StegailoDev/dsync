@@ -12,9 +12,10 @@
 //!   be reset (`MOVED`) and its segment sent again on another connection.
 
 use crate::error::Result;
-use crate::meta::Meta;
+use crate::meta::{Meta, ns_to_system_time, system_time_ns};
 use crate::wire::{Dec, Frame};
 use crate::{bail, err};
+use std::time::SystemTime;
 
 /// Version of the messages every dsync since 0.2 understands. It stays as it is:
 /// whatever is new gets a bit in `FEATURES` instead, which both sides announce
@@ -26,7 +27,10 @@ pub const VERSION: u64 = 2;
 pub const F_ATTRIBUTES: u64 = 1;
 /// `WANT` may say which segments of a file the receiver has.
 pub const F_RESUME: u64 = 2;
-pub const FEATURES: u64 = F_ATTRIBUTES | F_RESUME;
+/// `HELLO` ends with [`Options::encode_filters`], `BYE` with the number of files
+/// that were ignored, and the list may have entries that are.
+pub const F_FILTERS: u64 = 4;
+pub const FEATURES: u64 = F_ATTRIBUTES | F_RESUME | F_FILTERS;
 pub const MAGIC: &[u8; 4] = b"DSYN";
 pub const ALPN: &[u8] = b"dsync/1";
 
@@ -83,6 +87,8 @@ pub enum Kind {
     File = 0,
     Dir = 1,
     Symlink = 2,
+    /// It is there, but not copied: whoever deletes files has to know.
+    Ignored = 3,
 }
 
 impl Kind {
@@ -91,6 +97,7 @@ impl Kind {
             0 => Kind::File,
             1 => Kind::Dir,
             2 => Kind::Symlink,
+            3 => Kind::Ignored,
             _ => bail!("unknown entry kind {v}"),
         })
     }
@@ -176,6 +183,8 @@ pub const W_EXISTS: u64 = 4;
 /// And what the server says there: links are not supported.
 pub const W_NO_LINKS: u64 = 1;
 
+const MOST_PATTERNS: usize = 10_000;
+
 /// What to transfer and how; both peers follow it.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -197,6 +206,28 @@ pub struct Options {
     pub jobs: usize,
     /// Patterns of paths to leave alone on both sides.
     pub excludes: Vec<String>,
+    /// The same as regular expressions. They match any part of the path below
+    /// the directory that is copied, with `/` between names.
+    pub exclude_regexes: Vec<String>,
+    /// Only copy files that were created or modified at this time or later.
+    /// Others are left alone, also with `delete`.
+    pub since: Option<SystemTime>,
+    /// Only copy files that were neither created nor modified at this time or
+    /// later.
+    pub before: Option<SystemTime>,
+    /// Which time counts for these two.
+    pub time: FileTime,
+}
+
+/// Which time of a file counts. One that does not tell when it was created was
+/// created when it was modified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileTime {
+    /// Whichever is later.
+    #[default]
+    Either = 0,
+    Modified = 1,
+    Created = 2,
 }
 
 impl Default for Options {
@@ -211,6 +242,10 @@ impl Default for Options {
             preserve_perms: true,
             jobs: 8,
             excludes: Vec::new(),
+            exclude_regexes: Vec::new(),
+            since: None,
+            before: None,
+            time: FileTime::default(),
         }
     }
 }
@@ -237,7 +272,7 @@ impl Options {
         let compress_level = i32::try_from(d.i64()?).map_err(|_| err!("bad compress level"))?;
         let jobs = d.usize()?.clamp(1, 64);
         let n = d.usize()?;
-        if n > 10_000 {
+        if n > MOST_PATTERNS {
             bail!("too many exclude patterns");
         }
         let mut excludes = Vec::with_capacity(n);
@@ -254,7 +289,53 @@ impl Options {
             preserve_perms: flags & 32 != 0,
             jobs,
             excludes,
+            ..Self::default()
         })
+    }
+
+    pub fn has_times(&self) -> bool {
+        self.since.is_some() || self.before.is_some()
+    }
+
+    /// What version 0.3 does not know.
+    pub fn needs_filters(&self) -> bool {
+        self.has_times() || !self.exclude_regexes.is_empty()
+    }
+
+    pub fn encode_filters(&self, f: &mut Frame) {
+        f.var(self.exclude_regexes.len() as u64);
+        for regex in &self.exclude_regexes {
+            f.str(regex);
+        }
+        f.u8(self.time as u8);
+        for time in [self.since, self.before] {
+            f.u8(u8::from(time.is_some()));
+            if let Some(time) = time {
+                f.i64(system_time_ns(time));
+            }
+        }
+    }
+
+    pub fn decode_filters(&mut self, d: &mut Dec<'_>) -> Result<()> {
+        let n = d.usize()?;
+        if n > MOST_PATTERNS {
+            bail!("too many regular expressions");
+        }
+        for _ in 0..n {
+            self.exclude_regexes.push(d.str()?.to_string());
+        }
+        self.time = match d.u8()? {
+            0 => FileTime::Either,
+            1 => FileTime::Modified,
+            2 => FileTime::Created,
+            v => bail!("unknown time {v}"),
+        };
+        for time in [&mut self.since, &mut self.before] {
+            if d.u8()? != 0 {
+                *time = Some(ns_to_system_time(d.i64()?));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -281,6 +362,9 @@ impl Hello {
         if self.server_role == Role::Watch {
             f.var(self.watch);
         }
+        if self.features & F_FILTERS != 0 {
+            self.options.encode_filters(&mut f);
+        }
         f
     }
 
@@ -302,12 +386,15 @@ impl Hello {
             v => bail!("unknown role {v}"),
         };
         let path = d.str()?.to_string();
-        let options = Options::decode(&mut d)?;
+        let mut options = Options::decode(&mut d)?;
         let features = decode_features(&mut d)?;
         let watch = match server_role {
             Role::Watch => d.var()?,
             _ => 0,
         };
+        if features & F_FILTERS != 0 {
+            options.decode_filters(&mut d)?;
+        }
         Ok(Self {
             token,
             server_role,
@@ -343,6 +430,9 @@ pub struct Totals {
     /// Bytes sent for file contents after compression.
     pub payload_bytes: u64,
     pub errors: u64,
+    /// Files that were not copied because of their name or time. What is in a
+    /// directory that is left alone is not counted.
+    pub files_ignored: u64,
 }
 
 impl Totals {
@@ -375,6 +465,7 @@ impl Totals {
             matched_bytes: d.var()?,
             payload_bytes: d.var()?,
             errors: d.var()?,
+            files_ignored: 0,
         })
     }
 }

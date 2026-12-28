@@ -1,9 +1,10 @@
 //! `dsync probe`: how fast the ways to a place are.
 
 use crate::error::Result;
+use crate::filter::Filter;
 use crate::lanes::Lanes;
 use crate::proto::{Role, T_PROBE};
-use crate::scan::{Excludes, scan_source};
+use crate::scan::scan_source;
 use crate::session::{Config, Location, Session, TransportMode};
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
@@ -298,7 +299,7 @@ pub async fn serve(lanes: Arc<Lanes>, mut cr: quinn::RecvStream) {
 
 /// Compresses parts of the source as a transfer would.
 fn compression(path: &str, cfg: &Config) -> Result<Option<Compression>> {
-    let tree = scan_source(path, &Excludes::new(&cfg.options.excludes))?;
+    let tree = scan_source(path, &Filter::new(&cfg.options)?)?;
     let files: Vec<_> = tree.entries.iter().filter(|e| e.size > 0).collect();
     let step = files.len().div_ceil(SAMPLES).max(1);
     let files: Vec<_> = files.into_iter().step_by(step).collect();

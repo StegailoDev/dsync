@@ -53,6 +53,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 pub async fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let src = Location::parse_inner(src)?;
     let dst = Location::parse_inner(dst)?;
+    no_times(cfg)?;
     if cfg.options.dry_run {
         bail!("watching cannot be tried without changing anything; see --two-way");
     }
@@ -63,8 +64,17 @@ pub async fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     }
 }
 
+/// A file that is changed would seem to be deleted, or the other way round.
+pub fn no_times(cfg: &Config) -> Result<()> {
+    if cfg.options.has_times() {
+        bail!("--since and --before only work for copying in one direction, once");
+    }
+    Ok(())
+}
+
 /// Makes both sides the same, and keeps them so unless `once`.
 pub async fn run(src: &Location, dst: &Location, cfg: &Config, once: bool) -> Result<Report> {
+    no_times(cfg)?;
     let mut engine = Engine::new(src, dst, cfg, once)?;
     let mut failures = 0;
     let mut connected = false;
@@ -245,7 +255,7 @@ impl<'a> Engine<'a> {
                 return self.stop(format!("cannot create {}: {e}", self.names[LOCAL]));
             }
         }
-        let mut live = Live::start(session, self, &cfg);
+        let mut live = Live::start(session, self, &cfg).map_err(Stop::Final)?;
         let result = self.converse(&mut live).await;
         if self.unsaved {
             self.save();
@@ -748,7 +758,7 @@ impl<'a> Engine<'a> {
         sigs.fold((0, 0, 0), |(files, dirs, bytes), sig| match sig.kind {
             Kind::File => (files + 1, dirs, bytes + sig.size),
             Kind::Dir => (files, dirs + 1, bytes),
-            Kind::Symlink => (files, dirs, bytes),
+            Kind::Symlink | Kind::Ignored => (files, dirs, bytes),
         })
     }
 
@@ -843,9 +853,9 @@ struct Plan {
 }
 
 impl Live {
-    fn start(mut session: Session, engine: &Engine, cfg: &Config) -> Self {
+    fn start(mut session: Session, engine: &Engine, cfg: &Config) -> Result<Self> {
         let events = cfg.events.clone();
-        let (index, local) = Index::new(&engine.root, &cfg.options, events.clone());
+        let (index, local) = Index::new(&engine.root, &cfg.options, events.clone())?;
         let mut tasks = tokio::task::JoinSet::new();
         {
             let (index, once) = (index.clone(), engine.once);
@@ -901,7 +911,7 @@ impl Live {
                 event => events.emit(event),
             })
         };
-        Self {
+        Ok(Self {
             conn: session.lanes.connections().swap_remove(0),
             streams: Arc::new(tokio::sync::Mutex::new(DataStreams::new(&session.lanes))),
             session,
@@ -913,7 +923,7 @@ impl Live {
             again: [events(LOCAL, true), events(REMOTE, true)],
             rounds: AtomicU64::new(1),
             _tasks: tasks,
-        }
+        })
     }
 
     /// Whether both sides can have symbolic links.

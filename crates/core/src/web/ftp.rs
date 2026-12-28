@@ -377,7 +377,7 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
         rel,
         size,
         meta: meta(mtime),
-        precision: 1_000_000_000,
+        precision: mtime.map_or(0, |_| 1_000_000_000),
         url: at(path),
         validator: None,
         digest: None,
@@ -398,6 +398,7 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
         let mut only = cfg.clone();
         only.options.delete = false;
         only.options.excludes.clear();
+        only.options.exclude_regexes.clear();
         let mut tree = Tree::new(&target, &only, stats.clone(), pool.clone())?;
         let mut file = remote(name, path, size, mtime);
         file.digest = cfg.digest.clone();

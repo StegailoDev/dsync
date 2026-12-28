@@ -23,9 +23,9 @@ pub use upload::upload;
 
 use crate::error::Result;
 use crate::meta::Meta;
-use crate::scan::Excludes;
 use crate::{bail, err};
 use hyper::HeaderMap;
+use tokio::task::JoinSet;
 
 /// Files that are larger than two of these are sent in parts.
 const PART: u64 = 8 << 20;
@@ -178,13 +178,28 @@ fn parse_seconds(s: &str) -> Option<i64> {
     Some(if negative { -ns } else { ns })
 }
 
-/// Whether excluded: an object, or a directory that it is in.
-fn is_unwanted(excludes: &Excludes, rel: &str) -> bool {
-    let path = rel.trim_end_matches('/');
-    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-    let mut dirs = path.match_indices('/').map(|(at, _)| &path[..at]);
-    dirs.any(|d| excludes.matches(d, &name(d), true))
-        || excludes.matches(path, &name(path), rel.ends_with('/'))
+/// Does something with all items, a limited number of them at a time.
+pub async fn for_all<T, R, F>(
+    items: impl IntoIterator<Item = T>,
+    limit: usize,
+    work: impl Fn(T) -> F,
+) -> Result<Vec<R>>
+where
+    R: Send + 'static,
+    F: Future<Output = R> + Send + 'static,
+{
+    let mut tasks = JoinSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        while tasks.len() >= limit {
+            out.extend(tasks.join_next().await.transpose()?);
+        }
+        tasks.spawn(work(item));
+    }
+    while let Some(result) = tasks.join_next().await {
+        out.push(result?);
+    }
+    Ok(out)
 }
 
 /// Tells an expected answer apart from a failure.

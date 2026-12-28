@@ -3,11 +3,12 @@
 use crate::chunk::{self, Chunk, ChunkHash};
 use crate::error::{Context, Error, Result};
 use crate::event::{Event, Events};
+use crate::filter::Filter;
 use crate::lanes::{Lanes, first};
 use crate::meta::Meta;
 use crate::partial::{self, SEGMENT};
 use crate::proto::*;
-use crate::scan::{Excludes, SourceTree, join_safe, scan_source};
+use crate::scan::{SourceTree, join_safe, scan_source};
 use crate::stats::Stats;
 use crate::wire::{self, Dec, Frame, read_frame};
 use crate::{bail, err};
@@ -121,8 +122,8 @@ pub async fn run_sender(
 ) -> Result<SenderOutcome> {
     let (tree, first_index, alone) = match source {
         Source::Path(path) => {
-            let excludes = Excludes::new(&opts.excludes);
-            let tree = tokio::task::spawn_blocking(move || scan_source(&path, &excludes)).await??;
+            let filter = Filter::new(&opts)?;
+            let tree = tokio::task::spawn_blocking(move || scan_source(&path, &filter)).await??;
             (tree, 0, true)
         }
         Source::Round { tree, first } => (tree, first, false),
@@ -134,9 +135,10 @@ pub async fn run_sender(
                 Stats::add(&stats.bytes, e.size);
             }
             Kind::Dir => Stats::add(&stats.dirs, 1),
-            Kind::Symlink => {}
+            Kind::Symlink | Kind::Ignored => {}
         }
     }
+    Stats::add(&stats.files_ignored, tree.ignored);
     Stats::add(&stats.errors, tree.read_errors);
     for warning in &tree.warnings {
         events.warn(warning);
@@ -268,7 +270,10 @@ pub async fn run_sender(
     path_choice.abort();
     let mut cs = list_task.await??;
     let mut bye = Frame::new(T_BYE);
-    stats.totals().encode(&mut bye);
+    let totals = stats.totals();
+    totals.encode(&mut bye);
+    // Version 0.3 does not read this.
+    bye.var(totals.files_ignored);
     wire::write(&mut cs, bye.finish()).await?;
     cs.finish()?;
     let outcome = SenderOutcome {

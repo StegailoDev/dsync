@@ -24,7 +24,7 @@ pub async fn watch(src: &Location, dst: &Location, cfg: &Config) -> Result<Repor
         if !Path::new(path).is_dir() {
             bail!("{path} is not a directory");
         }
-        let (index, rx) = Index::new(Path::new(path), &cfg.options, Events::default());
+        let (index, rx) = Index::new(Path::new(path), &cfg.options, Events::default())?;
         let events = cfg.events.clone();
         watching.spawn(async move {
             let started = {

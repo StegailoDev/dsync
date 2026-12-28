@@ -4,15 +4,16 @@ use super::super::hash::{Hashes, hash_file, hash_of_part};
 use super::blocks::{self, Match};
 use super::client::{Call, DELETE_AT_ONCE, S3};
 use super::known::{Cache, Started};
-use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, is_unwanted, part_size};
+use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
 use crate::chunk::read_at;
 use crate::err;
 use crate::error::{Error, Result};
 use crate::event::Event;
+use crate::filter::Filter;
 use crate::meta::Meta;
 use crate::partial::segment;
 use crate::proto::{Entry, Kind};
-use crate::scan::{Excludes, scan_source};
+use crate::scan::scan_source;
 use crate::session::Config;
 use crate::stats::Stats;
 use bytes::Bytes;
@@ -36,15 +37,19 @@ pub fn scope_of_one(s3: &S3, key: &str) -> String {
 /// Returns the number of requests that ran at the same time.
 pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) -> Result<usize> {
     let s3 = Arc::new(S3::new(place.clone(), cfg)?);
-    let excludes = Excludes::new(&cfg.options.excludes);
+    let filter = Filter::new(&cfg.options)?;
     let tree = {
-        let (src, excludes) = (src.to_string(), excludes.clone());
-        tokio::task::spawn_blocking(move || scan_source(&src, &excludes)).await??
+        let (src, filter) = (src.to_string(), filter.clone());
+        tokio::task::spawn_blocking(move || scan_source(&src, &filter)).await??
     };
     for warning in &tree.warnings {
         cfg.events.warn(warning);
     }
     Stats::add(&stats.errors, tree.read_errors);
+    Stats::add(&stats.files_ignored, tree.ignored);
+    if tree.single_file && tree.entries.is_empty() {
+        return Ok(1);
+    }
 
     let key = place.key.trim_end_matches('/');
     let below = |rel: &str| match key {
@@ -112,6 +117,9 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
                     files.push_back((key, entry.clone()));
                 }
             }
+            Kind::Ignored => {
+                keep.insert(key);
+            }
             Kind::Symlink => cfg
                 .events
                 .warn(format!("skipping symlink {}: S3 has none", entry.path)),
@@ -157,7 +165,7 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
             cfg.events
                 .warn("the source could not be read completely, nothing was deleted");
         } else {
-            sender.delete(&keep, &prefix, &excludes).await?;
+            sender.delete(&keep, &prefix, &filter).await?;
         }
     }
     let mut cache = sender.cache.lock().expect("cache");
@@ -580,17 +588,12 @@ impl Sender {
     }
 
     /// Deletes the objects that are not in the source.
-    async fn delete(
-        &self,
-        keep: &HashSet<String>,
-        prefix: &str,
-        excludes: &Excludes,
-    ) -> Result<()> {
+    async fn delete(&self, keep: &HashSet<String>, prefix: &str, filter: &Filter) -> Result<()> {
         let rel = |key: &str| key.strip_prefix(prefix).unwrap_or(key).to_string();
         let unwanted = |key: &str| {
             let rel = rel(key);
             // The directory that everything is copied to.
-            rel.trim_end_matches('/').is_empty() || is_unwanted(excludes, &rel)
+            rel.trim_end_matches('/').is_empty() || filter.excludes_below(&rel)
         };
         let mut extra: Vec<_> = self
             .remote
@@ -599,6 +602,14 @@ impl Sender {
             .cloned()
             .collect();
         extra.sort();
+        if filter.has_times() {
+            let objects = extra.iter().filter_map(|key| self.remote.get(key));
+            let wanted = self
+                .s3
+                .with_time(objects.cloned().collect(), filter)
+                .await?;
+            extra.retain(|key| wanted.contains(key));
+        }
         for batch in extra.chunks(DELETE_AT_ONCE) {
             let failed = match self.cfg.options.dry_run {
                 true => Vec::new(),

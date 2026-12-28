@@ -58,7 +58,7 @@ pub fn encode_sig(sig: &Sig, f: &mut Frame) {
     f.u8(sig.kind as u8).var(u64::from(sig.mode));
     match sig.kind {
         Kind::File => f.var(sig.size).i64(sig.mtime),
-        Kind::Dir => f,
+        Kind::Dir | Kind::Ignored => f,
         Kind::Symlink => f.str(&sig.link),
     };
 }
@@ -73,7 +73,7 @@ pub fn decode_sig(d: &mut Dec<'_>) -> Result<Sig> {
     };
     match sig.kind {
         Kind::File => (sig.size, sig.mtime) = (d.var()?, d.i64()?),
-        Kind::Dir => {}
+        Kind::Dir | Kind::Ignored => {}
         Kind::Symlink => sig.link = d.str()?.to_string(),
     }
     Ok(sig)

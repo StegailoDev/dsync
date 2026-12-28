@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -266,12 +267,13 @@ fn the_client_goes_away() {
 fn watches_until_interrupted() {
     let t = TempDir::new("watch");
     let remote = format!("me@test:{}", t.arg("remote"));
-    let client = t
+    let mut client = t
         .command(&["watch", "--json", &t.arg("src"), &remote])
         .env("DSYNC_CACHE_DIR", t.arg("cache"))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
     let there = |path: &str, contents: &str| {
         let end = Instant::now() + Duration::from_secs(20);
         while fs::read(t.0.join(path)).ok().as_deref() != Some(contents.as_bytes()) {
@@ -289,15 +291,11 @@ fn watches_until_interrupted() {
     fs::write(t.0.join("remote/b"), "b").unwrap();
     there("remote/a", "changed");
     there("src/b", "b");
+    // It tells so once that is done.
+    assert!(lines.any(|l| l.unwrap().contains("\"to_src\":1")));
     let id = client.id().to_string();
     check(&Command::new("kill").args(["-INT", &id]).output().unwrap());
-    let output = client.wait_with_output().unwrap();
-    check(&output);
-    assert!(
-        stdout(&output).contains("\"to_src\":1"),
-        "{}",
-        stdout(&output)
-    );
+    assert!(client.wait().unwrap().success());
 }
 
 /// Measures all ways to a server, and nothing is left there.

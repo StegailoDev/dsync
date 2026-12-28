@@ -4,6 +4,7 @@ use dsync::{Config, Event, Events, ServeConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime};
 
 struct TempDir(PathBuf);
 
@@ -266,6 +267,121 @@ fn deletes_only_when_asked_and_not_in_a_dry_run() {
 
 /// Unreadable files fail on their own; everything else arrives, and nothing
 /// is deleted on the word of an incomplete listing.
+/// Files below `dir`, sorted.
+fn files(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for item in fs::read_dir(d).unwrap().flatten() {
+            match item.file_type().unwrap().is_dir() {
+                true => dirs.push(item.path()),
+                false => {
+                    let path = item.path();
+                    let rel = path.strip_prefix(dir).unwrap().to_str().unwrap();
+                    out.push(rel.replace('\\', "/"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Creates a file that was modified so many days ago.
+fn aged(path: PathBuf, days: u64) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, path.to_str().unwrap()).unwrap();
+    let time = SystemTime::now() - Duration::from_secs(days * 86_400);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+#[test]
+fn copies_only_files_with_the_right_time() {
+    let t = TempDir::new("times");
+    for (name, days) in [
+        ("new", 0),
+        ("week", 7),
+        ("deep/year", 365),
+        ("deep/er/day", 1),
+    ] {
+        aged(t.path(&format!("src/{name}")), days);
+    }
+    let run = |dst: &str, options: &[(&str, &str)]| {
+        let mut cfg = Config::default();
+        let log = recorder(&mut cfg);
+        for (name, value) in options {
+            cfg.set(name, value).unwrap();
+        }
+        let r = dsync::sync(&t.arg("src/"), &t.arg(dst), &cfg).unwrap();
+        assert_eq!(r.errors(), 0, "{:?}", log.lock().unwrap());
+        (files(&t.path(dst)), r.sender.files_ignored)
+    };
+    // They were all created just now.
+    assert_eq!(run("a", &[("before", "1h")]), (vec![], 4));
+    assert_eq!(run("a", &[("since", "1h")]).0.len(), 4);
+    let old = run("b", &[("before", "3d"), ("time", "modified")]);
+    assert_eq!(old, (vec!["deep/year".into(), "week".into()], 2));
+    // Directories are there in any case.
+    assert!(t.path("b/deep/er").is_dir());
+    let both = [("since", "30d"), ("before", "3d"), ("time", "modified")];
+    assert_eq!(run("c", &both), (vec!["week".into()], 3));
+
+    // What is not copied is not deleted, and neither is what has another time.
+    aged(t.path("d/new"), 30);
+    aged(t.path("d/gone/old"), 30);
+    aged(t.path("d/gone/new"), 0);
+    aged(t.path("d/gone/all/new"), 0);
+    let since = [("since", "3d"), ("time", "modified"), ("delete", "true")];
+    let mut dry = since.to_vec();
+    dry.push(("dry-run", "true"));
+    let before = files(&t.path("d"));
+    assert_eq!(run("d", &dry).0, before);
+    assert_eq!(run("d", &since).0, ["deep/er/day", "gone/old", "new"]);
+    assert!(!t.path("d/gone/all").exists());
+    assert!(same(&t.path("src/new"), &t.path("d/new")));
+    aged(t.path("d/week"), 1);
+    assert_eq!(run("d", &since).0.len(), 4);
+
+    // A single file, and one direction only.
+    let mut cfg = Config::default();
+    cfg.set("before", "1h").unwrap();
+    let r = dsync::sync(&t.arg("src/new"), &t.arg("one"), &cfg).unwrap();
+    assert_eq!((r.receiver.files, r.sender.files_ignored), (0, 1));
+    assert!(!t.path("one").exists());
+    cfg.set("two-way", "true").unwrap();
+    assert!(dsync::sync(&t.arg("src/"), &t.arg("d"), &cfg).is_err());
+}
+
+#[test]
+fn ignores_paths_and_regular_expressions() {
+    let t = TempDir::new("ignore");
+    for name in [
+        "a.log",
+        "keep.txt",
+        "build/x",
+        "deep/build/x",
+        "deep/er/2026-01.csv",
+        "deep/er/x.csv",
+    ] {
+        fs::create_dir_all(t.path("src").join(name).parent().unwrap()).unwrap();
+        fs::write(t.path("src").join(name), name).unwrap();
+    }
+    let mut cfg = Config::default();
+    cfg.set("exclude", "*.log").unwrap();
+    cfg.set("exclude-regex", "^build/").unwrap();
+    cfg.set("exclude-regex", r"/\d{4}-\d\d\.csv$").unwrap();
+    cfg.set("delete", "true").unwrap();
+    assert!(cfg.set("exclude-regex", "(").is_err());
+    fs::create_dir_all(t.path("dst/old")).unwrap();
+    fs::write(t.path("dst/old/mine.log"), "").unwrap();
+    fs::write(t.path("dst/old/other"), "").unwrap();
+    let r = dsync::sync(&t.arg("src/"), &t.arg("dst"), &cfg).unwrap();
+    assert_eq!((r.errors(), r.sender.files_ignored), (0, 2));
+    let left = ["deep/build/x", "deep/er/x.csv", "keep.txt", "old/mine.log"];
+    assert_eq!(files(&t.path("dst")), left);
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_sources_are_reported_and_not_deleted() {

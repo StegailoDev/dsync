@@ -5,11 +5,12 @@
 use crate::chunk::{self, Chunk, read_at, write_at};
 use crate::error::{Context, Result};
 use crate::event::{Event, Events};
+use crate::filter::Filter;
 use crate::lanes::{Lanes, first};
 use crate::meta::{self, Meta};
 use crate::partial::{self, SEGMENT, Temp};
 use crate::proto::*;
-use crate::scan::{Excludes, entry_from_meta, has_trailing_separator, join_safe};
+use crate::scan::{entry_from_meta, has_trailing_separator, join_safe};
 use crate::sender::{MEANTIME, WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, hash_reader};
 use crate::stats::Stats;
 use crate::watch::Sig;
@@ -339,7 +340,7 @@ pub async fn run_receiver(
         guard,
     });
     let _large = CloseOnDrop(shared.large.clone());
-    let excludes = Excludes::new(&opts.excludes);
+    let filter = Filter::new(&opts)?;
 
     // Control-stream writer, fed by the planner and the main loop.
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Bytes>(64);
@@ -461,6 +462,10 @@ pub async fn run_receiver(
                         let entry = Entry::decode(&mut d, features)?;
                         let i = index;
                         index += 1;
+                        if entry.kind == Kind::Ignored {
+                            keep.insert(entry.path);
+                            continue;
+                        }
                         if let Some(guard) = &shared.guard {
                             let mut listed = guard.listed.lock().expect("list lock");
                             listed.push((entry.clone(), None));
@@ -518,6 +523,7 @@ pub async fn run_receiver(
                                     }
                                 }
                             }
+                            Kind::Ignored => {}
                             Kind::File => {
                                 Stats::add(&stats.files, 1);
                                 Stats::add(&stats.bytes, entry.size);
@@ -583,7 +589,7 @@ pub async fn run_receiver(
                 delete_extraneous(
                     &dest_map.root,
                     &keep,
-                    &excludes,
+                    &filter,
                     opts.dry_run,
                     &stats,
                     &events,
@@ -625,7 +631,14 @@ pub async fn run_receiver(
             bail!("sender closed the session without a summary");
         };
         match ty {
-            T_BYE => break Totals::decode(&mut Dec::new(&buf))?,
+            T_BYE => {
+                let mut d = Dec::new(&buf);
+                let mut totals = Totals::decode(&mut d)?;
+                if !d.is_empty() {
+                    totals.files_ignored = d.var()?;
+                }
+                break totals;
+            }
             T_WARN => shared.events.warn(Dec::new(&buf).str()?),
             T_ERROR => bail!("sender error: {}", Dec::new(&buf).str()?),
             other => bail!("unexpected frame {other} from sender"),
@@ -1619,10 +1632,36 @@ pub fn ensure_no_symlink_parents(
     Ok(())
 }
 
+/// Whether the time of a file at the destination is one that is copied. When it
+/// was created there does not matter.
+fn is_time_right(item: &fs::DirEntry, filter: &Filter) -> bool {
+    if !filter.has_times() {
+        return true;
+    }
+    let modified = item.metadata().and_then(|m| m.modified());
+    modified.is_ok_and(|time| filter.wants_time(meta::system_time_ns(time)))
+}
+
+/// Whether there is something in a directory that must not be deleted.
+fn has_ignored(dir: &Path, rel: &str, filter: &Filter) -> bool {
+    let Ok(read) = fs::read_dir(dir) else {
+        return true;
+    };
+    read.flatten().any(|item| {
+        let rel = format!("{rel}/{}", item.file_name().to_string_lossy());
+        let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
+        filter.excludes(&rel, is_dir)
+            || match is_dir {
+                true => has_ignored(&item.path(), &rel, filter),
+                false => !is_time_right(&item, filter),
+            }
+    })
+}
+
 pub fn delete_extraneous(
     root: &Path,
     keep: &HashSet<String>,
-    excludes: &Excludes,
+    filter: &Filter,
     dry_run: bool,
     stats: &Stats,
     events: &Events,
@@ -1641,7 +1680,7 @@ pub fn delete_extraneous(
             let rel = below(&name);
             let Ok(ft) = item.file_type() else { continue };
             let is_dir = ft.is_dir() && !ft.is_symlink();
-            if excludes.matches(&rel, &name, is_dir) {
+            if filter.excludes(&rel, is_dir) {
                 continue;
             }
             // What is left of an interrupted transfer that will be continued.
@@ -1651,6 +1690,16 @@ pub fn delete_extraneous(
                     stack.push((item.path(), rel));
                 }
                 continue;
+            }
+            if !filter.is_empty() {
+                // A directory has to stay if something in it does.
+                if is_dir && has_ignored(&item.path(), &rel, filter) {
+                    stack.push((item.path(), rel));
+                    continue;
+                }
+                if !is_dir && !is_time_right(&item, filter) {
+                    continue;
+                }
             }
             let result = if dry_run {
                 Ok(())
