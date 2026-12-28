@@ -39,31 +39,31 @@ Windows 11 PC and a small Linux server over the internet.
 
 ## S3
 
-Measured on 27 December 2026 with dsync 0.3.0, the same data and the bucket of an
+Measured on 28 December 2026 with dsync 0.4.1, the same data and the bucket of an
 S3-compatible storage, over a line of 1 Gbit/s. 1 GiB takes at least 9 seconds there.
-All 207 runs passed the comparison with the source.
+All 231 runs passed the comparison with the source.
 
 Upload:
 
 | | video, new | video, changed | CSV, new | CSV, changed |
 |---|---|---|---|---|
-| dsync | 11.1 s | **2.8 s** | **10.3 s** | 3.4 s |
-| aws s3 sync | 12.5 s | 11.9 s | 38.6 s | 6.2 s |
-| aws s3 sync, CRT | **10.9 s** | 11.3 s | 15.1 s | 3.6 s |
-| aws s3 cp | 11.9 s | 11.5 s | 37.4 s | 37.2 s |
-| s5cmd | 11.3 s | 13.1 s | **10.3 s** | **2.8 s** |
-| rclone | 34.7 s | 35.3 s | 119.8 s | 15.3 s |
+| dsync | **10.5 s** | **4.4 s** | **10.3 s** | **2.8 s** |
+| aws s3 sync | 12.9 s | 12.7 s | 38.7 s | 6.3 s |
+| aws s3 sync, CRT | 11.3 s | 11.3 s | 14.7 s | 3.6 s |
+| aws s3 cp | 12.3 s | 11.7 s | 36.9 s | 56.8 s |
+| s5cmd | 14.1 s | 12.3 s | **10.3 s** | **2.8 s** |
+| rclone | 36.8 s | 38.0 s | 117.7 s | 22.1 s |
 
 Download:
 
 | | video, new | video, changed | CSV, new | CSV, changed |
 |---|---|---|---|---|
-| dsync | **10.1 s** | **2.0 s** | 11.7 s | **2.6 s** |
-| aws s3 sync | 11.9 s | 11.1 s | 32.5 s | 4.2 s |
-| aws s3 sync, CRT | 10.9 s | 10.7 s | 14.5 s | 2.8 s |
-| aws s3 cp | 11.5 s | 11.5 s | 32.9 s | 25.3 s |
-| s5cmd | 10.7 s | 10.4 s | **11.1 s** | 3.2 s |
-| rclone | 16.1 s | 11.9 s | 78.9 s | 12.1 s |
+| dsync | **10.1 s** | **2.3 s** | **11.4 s** | **2.8 s** |
+| aws s3 sync | 12.5 s | 11.3 s | 32.9 s | 4.4 s |
+| aws s3 sync, CRT | 11.1 s | 10.7 s | 14.9 s | **2.8 s** |
+| aws s3 cp | 12.7 s | 11.3 s | 31.7 s | 25.3 s |
+| s5cmd | 11.5 s | 10.7 s | 11.7 s | 3.2 s |
+| rclone | 15.9 s | 11.9 s | 100.4 s | 14.1 s |
 
 A stress test: 1 GiB of pure noise, and another version that has nothing in
 common with it. Nothing can be compressed or reused, so what dsync does to save time
@@ -71,21 +71,23 @@ is in vain:
 
 | | upload, new | upload, another version | download, new | download, another version |
 |---|---|---|---|---|
-| dsync | **11.1 s** | **10.9 s** | **9.9 s** | **10.3 s** |
-| aws s3 sync | 16.7 s | 16.5 s | 12.1 s | 11.7 s |
-| aws s3 sync, CRT | 11.5 s | 11.5 s | 11.9 s | 11.7 s |
-| aws s3 cp | 17.3 s | 17.3 s | 15.1 s | 11.9 s |
+| dsync | **10.4 s** | **10.7 s** | **9.9 s** | **10.3 s** |
+| aws s3 sync | 11.8 s | 12.1 s | 11.7 s | 11.5 s |
+| aws s3 sync, CRT | 10.8 s | 10.8 s | 10.9 s | 10.8 s |
+| aws s3 cp | 12.7 s | 11.5 s | 11.9 s | 11.4 s |
+| s5cmd | 14.3 s | 14.9 s | 10.9 s | 10.4 s |
+| rclone | 33.5 s | 35.1 s | 16.7 s | 12.9 s |
 
 Memory at the peak, for new data:
 
 | | video, upload | CSV, upload | video, download | CSV, download |
 |---|---|---|---|---|
-| dsync | 268 MB | 358 MB | 121 MB | 271 MB |
-| aws s3 sync | 220 MB | 258 MB | 171 MB | 215 MB |
-| aws s3 sync, CRT | 495 MB | 323 MB | 293 MB | 179 MB |
-| aws s3 cp | 219 MB | 264 MB | 171 MB | 232 MB |
-| s5cmd | 25 MB | 98 MB | 25 MB | 133 MB |
-| rclone | 82 MB | 101 MB | 76 MB | 98 MB |
+| dsync | 94 MB | 122 MB | 175 MB | 264 MB |
+| aws s3 sync | 220 MB | 248 MB | 171 MB | 216 MB |
+| aws s3 sync, CRT | 495 MB | 322 MB | 293 MB | 173 MB |
+| aws s3 cp | 219 MB | 256 MB | 171 MB | 231 MB |
+| s5cmd | 25 MB | 110 MB | 25 MB | 115 MB |
+| rclone | 85 MB | 99 MB | 76 MB | 97 MB |
 
 ## Downloads from the web
 
@@ -93,7 +95,7 @@ The video through an HTTPS link of the same storage:
 
 | dsync | aria2 `-x10` | aria2 | wget | curl |
 |---|---|---|---|---|
-| 10.3 s | 10.1 s | 15.1 s | 17.1 s | 20.7 s |
+| 10.1 s | 10.1 s | 15.1 s | 15.5 s | 17.9 s |
 
 ## What to make of it
 
@@ -111,12 +113,13 @@ The video through an HTTPS link of the same storage:
   connections. dsync notices that and moves to TCP, which costs it a few
   seconds: when downloading the video, `--transport ssh` was faster because it
   does not try UDP first.
-* **For S3, dsync is the fastest or within a second of it.** Of a changed large
-  file it moves only the changed parts, and is four to six times as fast as the AWS CLI
-  and s5cmd. New small files take it about a third of the time of `aws s3 sync`. s5cmd
-  is as fast for new data and needs much less memory, but always sends whole files.
+* **For S3, dsync is the fastest or as fast as the fastest.** Of a changed large
+  file it moves only the changed parts, and is two and a half to five times as fast as
+  the AWS CLI and s5cmd. New CSV files take it a quarter to a third of the time of
+  `aws s3 sync`. s5cmd is as fast for the CSV files and needs less memory, but always
+  sends whole files.
 * **Several connections matter for downloads, too.** curl and wget use one, and took
-  1.7 to 2 times as long. aria2 with ten connections is as fast as dsync.
+  1.5 to 1.8 times as long. aria2 with ten connections is as fast as dsync.
 * **Noise costs dsync nothing.** It notices that compression does not help.
 
 ## Memory
@@ -165,11 +168,11 @@ The round trip to the server took about 100 ms. The server used CUBIC for TCP, a
 with its `sftp` backend, mutagen 0.18.1. All had their default settings apart from
 what the table says.
 
-For S3, the client was the same PC with WSL 2 (Debian). Versions: dsync 0.3.0, AWS CLI
+For S3, the client was the same PC with WSL 2 (Debian). Versions: dsync 0.4.1, AWS CLI
 2.44.8, s5cmd 2.3.0, rclone 1.76.1. *CRT* is the AWS CLI with
 `preferred_transfer_client = crt`. The PC was also used for other things during these
-runs, so single runs vary more than usual; the medians are from three rounds in which
-the tools took turns.
+runs, and was restarted during the second round, so single runs vary more than usual;
+the medians are from three rounds in which the tools took turns.
 
 This is one network: expect other numbers on yours. The runs of dsync were made
 right after those of the other tools. How time,

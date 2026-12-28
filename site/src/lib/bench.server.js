@@ -1,9 +1,15 @@
 // All numbers on the site come straight from the benchmarks' results.
 import server from '../../../bench/results/2026-12-21-1gib.jsonl?raw';
-import s3 from '../../../bench/results/2026-12-27-s3-1gib.jsonl?raw';
+import s3 from '../../../bench/results/2026-12-28-s3-1gib.jsonl?raw';
 
 /** The published files, also served as they are. */
-export const files = { '2026-12-21-1gib.jsonl': server, '2026-12-27-s3-1gib.jsonl': s3 };
+export const files = { '2026-12-21-1gib.jsonl': server, '2026-12-28-s3-1gib.jsonl': s3 };
+
+/** What was measured, and when. */
+export const measured = {
+	server: 'dsync 0.2.0, 21 December 2026',
+	s3: 'dsync 0.4.1, 28 December 2026'
+};
 
 const parse = (text) =>
 	text

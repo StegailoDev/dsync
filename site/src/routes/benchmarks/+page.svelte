@@ -86,7 +86,7 @@
 	{#each PLACES as [place, title, note] (place)}
 		<section aria-labelledby={place}>
 			<h2 id={place}>{title}</h2>
-			<p class="note">{note}</p>
+			<p class="note">{note} Measured with {data.measured[place]}.</p>
 			{#each DIRECTIONS as [direction, name] (direction)}
 				<h3>{name}</h3>
 				<div class="charts">
@@ -112,7 +112,8 @@
 
 	<section aria-labelledby="link">
 		<h2 id="link">Downloads</h2>
-		<p class="note">One file of 1 GiB from an HTTPS link, over the same line of 1 Gbit/s.</p>
+		<p class="note">One file of 1 GiB from an HTTPS link, over the same line of 1 Gbit/s. Measured with
+			{data.measured.s3}.</p>
 		<div class="charts">
 			{@render chart(data.bench.link, 'Video', 'One file that does not compress')}
 		</div>

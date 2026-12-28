@@ -1,4 +1,4 @@
-import { bench } from '#lib/bench.server.js';
+import { bench, measured } from '#lib/bench.server.js';
 import { highlight } from '#lib/highlight.server.js';
 
 const SAMPLES = [
@@ -109,6 +109,7 @@ dsync s3://bucket-a/x/ s3://bucket-b/x/`,
 
 export const load = () => ({
 	bench: { server: bench.server, s3: bench.s3 },
+	measured,
 	uses: USES.map(({ code, ...rest }) => ({ ...rest, html: highlight(code, 'sh') })),
 	samples: SAMPLES.map(({ code, lang, ...rest }) => ({ ...rest, html: highlight(code, lang) }))
 });
