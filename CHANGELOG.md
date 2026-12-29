@@ -3,6 +3,17 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
+## 0.4.3
+
+Works together with 0.2.0 and later on the other side. `list` and `remove` need 0.4.3
+there.
+
+* Rust: **`list`** tells which files there are at a place, with size and modification
+  time, and **`remove`** deletes some of them and leaves all others alone. Both work
+  with local directories, over SSH, with a daemon and with S3. So backups can be
+  thinned out at each place in its own way, which `delete` cannot do: it makes the
+  destination the same as the source.
+
 ## 0.4.2
 
 Works together with 0.2.0 and later on the other side.
