@@ -5,7 +5,8 @@
 //!   - client -> server: `HELLO`; server -> client: `HELLO_OK` or `ERROR`;
 //!   - sender -> receiver: `LIST_BEGIN`, `ENTRIES`*, `WARN`*, `LIST_END`, `BYE`;
 //!   - receiver -> sender: `WANT`*, `SIG`*, `WARN`*, `NOTE`*, `DONE`.
-//!   - a server that watches: see `watch::peer`.
+//!   - a server that watches: see `watch::peer`;
+//!   - one that lists or removes files: see `files`.
 //! * one unidirectional stream per transferred file, opened by the sender:
 //!   `FILE`, then `DATA` / `DATA_Z` / `COPY` frames, then `END` or `FAIL`.
 //!   Large files are split into segments with a stream each. Such a stream may
@@ -65,6 +66,12 @@ pub const T_CHANGES: u8 = 15;
 
 /// The client of a `Probe` wants to get data for so many milliseconds.
 pub const T_PROBE: u8 = 16;
+
+/// Client -> server: paths of files to remove. Starts with whether they are the
+/// last ones, as does the answer.
+pub const T_REMOVE: u8 = 17;
+/// Server -> client: what became of each of them.
+pub const T_REMOVED: u8 = 18;
 
 pub const T_FILE: u8 = 20;
 pub const T_DATA: u8 = 21;
@@ -174,6 +181,21 @@ pub enum Role {
     Watch = 2,
     /// Measures the speed. Version 0.2 does not know it either.
     Probe = 3,
+    /// Lists its files. New in version 0.4.3, like the next one.
+    List = 4,
+    /// Removes files that the client names.
+    Remove = 5,
+}
+
+impl Role {
+    /// The first version that knows it.
+    pub fn since(self) -> &'static str {
+        match self {
+            Role::Sender | Role::Receiver => "0.2",
+            Role::Watch | Role::Probe => "0.3",
+            Role::List | Role::Remove => "0.4.3",
+        }
+    }
 }
 
 /// What a client that watches says after its features.
@@ -386,6 +408,8 @@ impl Hello {
             1 => Role::Receiver,
             2 => Role::Watch,
             3 => Role::Probe,
+            4 => Role::List,
+            5 => Role::Remove,
             v => bail!("unknown role {v}"),
         };
         let path = d.str()?.to_string();

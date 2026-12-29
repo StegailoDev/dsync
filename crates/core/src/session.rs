@@ -945,7 +945,7 @@ impl Session {
                 let why = error_from(&buf);
                 session.end().await;
                 if why.message().starts_with("unknown role") {
-                    return Err(too_old(remote, "0.3"));
+                    return Err(too_old(remote, role.since()));
                 }
                 return Err(at(remote, why));
             }
@@ -1364,8 +1364,8 @@ pub async fn serve_connection(
         return Ok(true);
     }
     let writes = match hello.server_role {
-        Role::Sender | Role::Probe => false,
-        Role::Receiver => true,
+        Role::Sender | Role::Probe | Role::List => false,
+        Role::Receiver | Role::Remove => true,
         Role::Watch => hello.watch & W_WRITES != 0,
     };
     if read_only && writes {
@@ -1383,6 +1383,13 @@ pub async fn serve_connection(
         let e = err!("there is no file or directory {}", hello.path);
         return refuse(&conn, &mut cs, e.of(ErrorKind::NotFound)).await;
     }
+    let files = match hello.server_role {
+        Role::List | Role::Remove => match crate::files::directory(&path, &hello.path) {
+            Ok(root) => Some((root, hello.path.clone())),
+            Err(e) => return refuse(&conn, &mut cs, e).await,
+        },
+        _ => None,
+    };
     if hello.server_role == Role::Watch {
         if let Err(e) = prepare_to_watch(&hello, Path::new(&path)) {
             return refuse(&conn, &mut cs, e).await;
@@ -1401,6 +1408,11 @@ pub async fn serve_connection(
     let mut options = hello.options;
     options.jobs = options.jobs.clamp(1, 64);
     let features = hello.features;
+    if let Some(root) = files {
+        let role = hello.server_role;
+        crate::files::serve(&conn, (cs, cr), role, root, options, features, &events).await?;
+        return Ok(true);
+    }
     if hello.server_role == Role::Watch {
         let watch = hello.watch;
         crate::watch::serve(conn, lanes, cs, path, options, features, watch, events).await?;
@@ -1454,7 +1466,7 @@ fn prepare_to_watch(hello: &Hello, path: &Path) -> Result<()> {
 }
 
 /// What went wrong on the other side.
-fn at(remote: &Location, e: Error) -> Error {
+pub(crate) fn at(remote: &Location, e: Error) -> Error {
     match remote {
         Location::Local(_) => e,
         remote => e.context(remote.host()),
@@ -1918,7 +1930,7 @@ pub struct ServeConfig {
     pub listen: SocketAddr,
     /// Shared secret that clients must present.
     pub token: String,
-    /// Refuse uploads.
+    /// Refuse uploads and deletions.
     pub read_only: bool,
     /// Where the server keeps its certificate; created on first use.
     pub cert_dir: PathBuf,

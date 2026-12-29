@@ -42,8 +42,37 @@ fn main() -> Result<(), dsync::Error> {
 * `watch` and `watch_async` keep two directories [the same](cli.md#both-directions),
   in both directions with `cfg.two_way = true`. They return only if something
   fails for good; to stop earlier, drop the future of `watch_async`.
+* `list` and `remove` (and `list_async`, `remove_async`) look after the files at
+  [one place](#files-at-one-place).
 * `probe` and `probe_async` measure [which way is the fastest](cli.md#which-way-is-the-fastest).
 * `serve` and `serve_async` run the [daemon](cli.md#daemon) in your process.
+
+## Files at one place
+
+`options.delete` makes the destination the same as the source. To keep more there
+than here, copy without it, and remove what is too old yourself:
+
+```rust
+let place = "s3://bucket/backups";
+let mut backups = dsync::list(place, &cfg)?;
+backups.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));
+let old: Vec<_> = backups.into_iter().skip(30).map(|entry| entry.path).collect();
+let report = dsync::remove(place, &old, &cfg)?;
+```
+
+* The place is a local directory, `[user@]host:path`, `dsync://host/path` or
+  `s3://bucket/path`. On the other side, dsync 0.4.3 or later is needed.
+* `list` returns all files, also those in directories below, with `path`, `size` and
+  `mtime`. The time is that of the original file, also in S3. Filters such as
+  `exclude` and `since` apply.
+* `remove` takes paths as `list` returns them. A file that is not there is no error,
+  and with `dry-run`, nothing is removed. If some files cannot be removed, the
+  others are: check `Report::errors()`.
+* Directories stay, even if they are empty.
+* If the directory does not exist, that is an error of the kind `NotFound`. S3 has no
+  directories, so the list is empty there.
+
+## Locations
 
 Locations may also be in [S3](cli.md#s3) or on a [web or FTP server](cli.md#downloads).
 

@@ -288,7 +288,7 @@ DSYNC_TOKEN=secret dsync dsync://server/reports/ ./reports/
 | `--root DIR` | the directory; clients see nothing outside it |
 | `--listen ADDR` | UDP address, default `0.0.0.0:7444` |
 | `--token TOKEN` | secret that clients must present; prefer `DSYNC_TOKEN` |
-| `--read-only` | refuse uploads |
+| `--read-only` | refuse uploads and deletions |
 | `--cert-dir DIR` | where the server certificate is kept |
 
 The client trusts a server's certificate the first time it connects and

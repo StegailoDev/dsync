@@ -3,7 +3,8 @@
 //! This is the library behind the `dsync` command. It copies a file or a
 //! directory tree between this computer and another one, S3, or a web or FTP
 //! server, and transfers only what changed. [`watch`] keeps two directories the
-//! same, and [`probe`] tells which way to a place is the fastest.
+//! same, [`list`] and [`remove`] look after the files at a place, and [`probe`]
+//! tells which way to it is the fastest.
 //!
 //! ```no_run
 //! use dsync::{Config, Event, Events};
@@ -29,6 +30,7 @@
 mod chunk;
 mod error;
 mod event;
+mod files;
 mod filter;
 mod lanes;
 mod meta;
@@ -51,6 +53,7 @@ pub(crate) use error::{bail, err, gone, misuse};
 
 pub use error::ErrorKind;
 pub use event::{Event, Events, Progress, Synced};
+pub use files::Entry;
 pub use probe::{Compression, Probe, Route};
 pub use proto::{FileTime, Options, Totals};
 pub use session::{Config, DEFAULT_PORT, Location, Prefer, Report, ServeConfig, TransportMode};
@@ -146,6 +149,56 @@ pub fn probe(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> {
 /// Like [`probe`], on the caller's Tokio runtime.
 pub async fn probe_async(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> {
     Ok(probe::probe(src, dst, cfg).await?)
+}
+
+/// Lists all files in the directory `dst` and those below it, sorted by path.
+///
+/// `dst` is a local path, `[user@]host:path`, `dsync://host[:port]/path` or
+/// `s3://bucket/path`. The filters in [`Config::options`] apply, those by time to
+/// [`Entry::mtime`]. Directories and symbolic links are not listed. What cannot be
+/// read is missing in the list, and there is an [`Event::Warning`] about it.
+///
+/// It is an error if there is no such directory. S3 has none, so there the list is
+/// empty.
+///
+/// The other side needs dsync 0.4.3 or later.
+pub fn list(dst: &str, cfg: &Config) -> Result<Vec<Entry>> {
+    session::block_on(&session::runtime()?, || list_async(dst, cfg))?
+}
+
+/// Like [`list`], on the caller's Tokio runtime.
+pub async fn list_async(dst: &str, cfg: &Config) -> Result<Vec<Entry>> {
+    Ok(files::list(dst, cfg).await?)
+}
+
+/// Removes files from the directory `dst` and leaves all others alone.
+///
+/// `paths` are relative to `dst`, as in [`Entry::path`]. The filters do not apply,
+/// but [`Options::dry_run`] does. Directories are not removed, even if they are
+/// empty then.
+///
+/// `files_deleted` in [`Report::receiver`] tells how many files were removed. One
+/// that is not there is no error, and only S3 counts it. If others cannot be
+/// removed, this still returns `Ok`: check [`Report::errors`].
+///
+/// ```no_run
+/// # let cfg = dsync::Config::default();
+/// // Keep the 30 newest backups.
+/// let mut backups = dsync::list("s3://bucket/backups", &cfg)?;
+/// backups.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));
+/// let old: Vec<_> = backups.into_iter().skip(30).map(|entry| entry.path).collect();
+/// let report = dsync::remove("s3://bucket/backups", &old, &cfg)?;
+/// println!("{} removed", report.receiver.files_deleted);
+/// # Ok::<(), dsync::Error>(())
+/// ```
+pub fn remove<P: AsRef<str> + Sync>(dst: &str, paths: &[P], cfg: &Config) -> Result<Report> {
+    session::block_on(&session::runtime()?, || remove_async(dst, paths, cfg))?
+}
+
+/// Like [`remove`], on the caller's Tokio runtime.
+pub async fn remove_async<P: AsRef<str>>(dst: &str, paths: &[P], cfg: &Config) -> Result<Report> {
+    let paths = paths.iter().map(|path| path.as_ref().to_string()).collect();
+    Ok(files::remove(dst, paths, cfg).await?)
 }
 
 /// Runs a daemon for `dsync://` clients. Returns only on failure.

@@ -818,6 +818,63 @@ fn keeps_track_of_many_objects() {
     }
 }
 
+/// With the times of the files, whether or not they are known already.
+#[test]
+#[ignore = "needs a storage in DSYNC_TEST_S3"]
+fn lists_and_removes_files_in_s3() {
+    let t = TempDir::new("s3-files");
+    let place = std::env::var("DSYNC_TEST_S3").unwrap();
+    let place = format!("{place}/dsync-files-{}", std::process::id());
+    fs::create_dir_all(t.arg("src/sub/empty")).unwrap();
+    let time = |i: u64| std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + i);
+    let names = ["a &%41+b.tar", "b.tar", "sub/я.tar", "x.log"];
+    for (i, name) in (0..).zip(names) {
+        fs::write(t.arg("src/") + name, "x".repeat(i)).unwrap();
+        let file = fs::File::options().append(true).open(t.arg("src/") + name);
+        file.unwrap().set_modified(time(i as u64)).unwrap();
+    }
+    let (cfg, log) = config();
+    // Not known from the upload, which is about another directory.
+    dsync::sync(&t.arg("src"), &place, &cfg).unwrap();
+    dsync::sync(&t.arg("src/"), &format!("{place}-other"), &cfg).unwrap();
+    let copy = format!("{place}/src");
+    for _ in 0..2 {
+        let entries = dsync::list(&copy, &cfg).unwrap();
+        assert_eq!(entries.len(), names.len());
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!((&entry.path[..], entry.size), (names[i], i as u64));
+            assert_eq!(entry.mtime, time(i as u64));
+        }
+    }
+    let (mut some, _) = config();
+    some.set("exclude", "sub/").unwrap();
+    some.set("before", "2020-09-13T12:26:43Z").unwrap();
+    let paths = |place: &str, cfg: &Config| -> Vec<String> {
+        let entries = dsync::list(place, cfg).unwrap();
+        entries.into_iter().map(|e| e.path).collect()
+    };
+    assert_eq!(paths(&copy, &some), names[..2]);
+
+    some.set("dry-run", "true").unwrap();
+    let r = dsync::remove(&copy, &names, &some).unwrap();
+    assert_eq!((r.receiver.files_deleted, r.errors()), (4, 0));
+    let r = dsync::remove(&copy, &[names[0], names[2], "../x", ""], &cfg).unwrap();
+    assert_eq!((r.receiver.files_deleted, r.errors()), (2, 2));
+    assert_eq!(log.lock().unwrap().len(), 2);
+    assert_eq!(paths(&copy, &cfg), [names[1], names[3]]);
+    // Names that begin the same are another place.
+    assert_eq!(paths(&format!("{place}-other"), &cfg), names);
+    assert!(paths(&format!("{place}/none"), &cfg).is_empty());
+    fs::remove_dir_all(t.arg("src")).unwrap();
+    fs::create_dir_all(t.arg("src")).unwrap();
+    let (mut delete, _) = config();
+    delete.set("delete", "true").unwrap();
+    for place in [&place, &format!("{place}-other")] {
+        dsync::sync(&t.arg("src/"), place, &delete).unwrap();
+        assert!(paths(place, &cfg).is_empty());
+    }
+}
+
 /// Like `copies_to_and_from_s3`. If `DSYNC_TEST_S3_SOURCE` is the name of a
 /// profile, the first place is in the bucket `DSYNC_TEST_S3_SOURCE_PLACE` there.
 /// By the time of the files, not that of the objects.

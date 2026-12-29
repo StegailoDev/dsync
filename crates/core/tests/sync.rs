@@ -419,16 +419,11 @@ fn unreadable_sources_are_reported_and_not_deleted() {
     assert!(!t.path("dst/big.bin").exists());
 }
 
-#[test]
-fn daemon_serves_both_directions_below_its_root() {
-    let t = TempDir::new("daemon");
-    fs::create_dir_all(t.path("root")).unwrap();
-    let big = noise(40 << 20, 11);
-    fs::write(t.path("src/big.bin"), &big).unwrap();
-    fs::write(t.path("src/deep/er/x"), "x").unwrap();
-
+/// Serves `root` with the token "secret". Returns the URL, and what a client needs.
+fn daemon(t: &TempDir, read_only: bool) -> (String, Config) {
     let (tx, rx) = mpsc::channel();
     let mut serve = ServeConfig::new(t.path("root"), "secret");
+    serve.read_only = read_only;
     serve.listen = "127.0.0.1:0".parse().unwrap();
     serve.cert_dir = t.path("cert");
     serve.events = Events::new(move |event| {
@@ -441,9 +436,21 @@ fn daemon_serves_both_directions_below_its_root() {
     let line = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     let (head, fingerprint) = line.rsplit_once(", fingerprint ").unwrap();
     let url = format!("dsync://{}", head.rsplit_once(" on ").unwrap().1);
-
     let mut cfg = Config::default();
     cfg.set("fingerprint", fingerprint).unwrap();
+    cfg.set("token", "secret").unwrap();
+    (url, cfg)
+}
+
+#[test]
+fn daemon_serves_both_directions_below_its_root() {
+    let t = TempDir::new("daemon");
+    fs::create_dir_all(t.path("root")).unwrap();
+    let big = noise(40 << 20, 11);
+    fs::write(t.path("src/big.bin"), &big).unwrap();
+    fs::write(t.path("src/deep/er/x"), "x").unwrap();
+
+    let (url, mut cfg) = daemon(&t, false);
     cfg.set("token", "wrong").unwrap();
     let e = dsync::sync(&t.arg("src/"), &format!("{url}/up"), &cfg).unwrap_err();
     assert!(e.to_string().contains("authentication failed"), "{e}");
@@ -526,4 +533,126 @@ fn options_by_name() {
     ] {
         assert!(cfg.set(name, value).is_err(), "{name}={value}");
     }
+}
+
+/// Lists and removes files in the copy of a directory at `place`, which is the
+/// directory `local`.
+fn look_after(place: &str, local: &Path, cfg: &Config) {
+    let year = Duration::from_secs(365 * 86400);
+    fs::create_dir_all(local.join("sub/empty")).unwrap();
+    for (name, age) in [("a.tar", 3), ("b.tar", 2), ("sub/c я.tar", 1), ("x.log", 0)] {
+        fs::write(local.join(name), name).unwrap();
+        let file = fs::File::options().append(true).open(local.join(name));
+        let time = SystemTime::UNIX_EPOCH + (50 - age) * year;
+        file.unwrap().set_modified(time).unwrap();
+    }
+    let paths = |cfg: &Config| -> Vec<String> {
+        let entries = dsync::list(place, cfg).unwrap();
+        entries.into_iter().map(|e| e.path).collect()
+    };
+    let entries = dsync::list(place, cfg).unwrap();
+    let found: Vec<_> = entries.iter().map(|e| (&e.path[..], e.size)).collect();
+    let all = [
+        ("a.tar", 5),
+        ("b.tar", 5),
+        ("sub/c я.tar", 12),
+        ("x.log", 5),
+    ];
+    assert_eq!(found, all);
+    assert_eq!(entries[1].mtime, SystemTime::UNIX_EPOCH + 48 * year);
+    let mut some = cfg.clone();
+    some.set("exclude", "*.log").unwrap();
+    some.set("since", "2017-06-01").unwrap();
+    assert_eq!(paths(&some), ["b.tar", "sub/c я.tar"]);
+
+    let mut cfg = cfg.clone();
+    let log = recorder(&mut cfg);
+    cfg.options.dry_run = true;
+    let r = dsync::remove(place, &["a.tar", "none"], &cfg).unwrap();
+    assert_eq!((r.receiver.files_deleted, r.errors()), (1, 0));
+    assert_eq!(paths(&cfg).len(), 4);
+    cfg.options.dry_run = false;
+    // The mirror of an empty directory would have nothing left.
+    cfg.options.delete = true;
+    let r = dsync::remove(place, &["a.tar", "none", "sub/c я.tar", "a.tar"], &cfg).unwrap();
+    assert_eq!((r.receiver.files_deleted, r.errors()), (2, 0));
+    let deleted = ["deleted a.tar", "deleted a.tar", "deleted sub/c я.tar"];
+    assert_eq!(*log.lock().unwrap(), deleted);
+    assert_eq!(paths(&cfg), ["b.tar", "x.log"]);
+    assert!(local.join("sub").is_dir());
+
+    // One that cannot be removed does not stop the others.
+    let outside = local.parent().unwrap().join("outside");
+    fs::write(&outside, "x").unwrap();
+    log.lock().unwrap().clear();
+    let r = dsync::remove(place, &["../outside", "sub", "", "x.log"], &cfg).unwrap();
+    assert_eq!((r.receiver.files_deleted, r.errors()), (1, 3));
+    assert!(log.lock().unwrap()[0].contains("cannot delete ../outside: "));
+    assert!(outside.exists());
+    assert_eq!(paths(&cfg), ["b.tar"]);
+    let none: [&str; 0] = [];
+    assert_eq!(dsync::remove(place, &none, &cfg).unwrap().errors(), 0);
+
+    let missing = format!("{place}/none");
+    let e = dsync::list(&missing, &cfg).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+    let e = dsync::remove(&missing, &["x"], &cfg).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+    let e = dsync::list(&format!("{place}/b.tar"), &cfg).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "{e}");
+}
+
+#[test]
+fn lists_and_removes_files() {
+    let t = TempDir::new("files");
+    look_after(&t.arg("local"), &t.path("local"), &Config::default());
+    let e = dsync::list("https://example.org/", &Config::default()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Usage);
+
+    let (url, cfg) = daemon(&t, false);
+    look_after(&format!("{url}/up"), &t.path("root/up"), &cfg);
+    assert!(dsync::list(&format!("{url}/../src"), &cfg).is_err());
+    // More than fits into one message.
+    let name = |i: usize| format!("{i:05}{}", "x".repeat(150));
+    fs::create_dir_all(t.path("root/many")).unwrap();
+    let names: Vec<_> = (0..4000).map(name).collect();
+    for name in &names {
+        fs::write(t.path("root/many").join(name), "").unwrap();
+    }
+    let many = format!("{url}/many");
+    let found = dsync::list(&many, &cfg).unwrap();
+    assert!(found.iter().map(|e| &e.path).eq(&names));
+    let r = dsync::remove(&many, &names[1..], &cfg).unwrap();
+    assert_eq!((r.receiver.files_deleted, r.errors()), (3999, 0));
+    assert_eq!(files(&t.path("root/many")), names[..1]);
+}
+
+#[test]
+fn a_daemon_that_is_read_only_removes_nothing() {
+    let t = TempDir::new("files-ro");
+    fs::create_dir_all(t.path("root")).unwrap();
+    fs::write(t.path("root/a"), "a").unwrap();
+    let (url, cfg) = daemon(&t, true);
+    assert_eq!(dsync::list(&url, &cfg).unwrap().len(), 1);
+    let e = dsync::remove(&url, &["a"], &cfg).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+    assert!(t.path("root/a").exists());
+}
+
+/// Nothing outside of the directory is listed or removed through a link.
+#[cfg(unix)]
+#[test]
+fn does_not_follow_links() {
+    let t = TempDir::new("files-links");
+    fs::write(t.path("src/deep/x"), "x").unwrap();
+    fs::create_dir_all(t.path("dst")).unwrap();
+    std::os::unix::fs::symlink(t.path("src"), t.path("dst/link")).unwrap();
+    let cfg = Config::default();
+    assert!(dsync::list(&t.arg("dst"), &cfg).unwrap().is_empty());
+    let r = dsync::remove(&t.arg("dst"), &["link/deep/x"], &cfg).unwrap();
+    assert_eq!((r.receiver.files_deleted, r.errors()), (0, 1));
+    assert!(t.path("src/deep/x").exists());
+    let r = dsync::remove(&t.arg("dst"), &["link"], &cfg).unwrap();
+    assert_eq!(r.receiver.files_deleted, 1);
+    assert!(t.path("src/deep/x").exists());
 }

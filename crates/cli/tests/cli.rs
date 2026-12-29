@@ -429,6 +429,43 @@ fn filters_over_ssh() {
     }
 }
 
+/// The configuration of the library for the same.
+fn library(t: &TempDir, server: &str, transport: &str) -> dsync::Config {
+    let mut cfg = dsync::Config::default();
+    let ssh = format!("sh {}", t.arg("ssh.sh"));
+    for (name, value) in [
+        ("ssh", &ssh[..]),
+        ("remote-dsync", server),
+        ("transport", transport),
+    ] {
+        cfg.set(name, value).unwrap();
+    }
+    cfg
+}
+
+#[test]
+fn lists_and_removes_over_ssh() {
+    let t = TempDir::new("files");
+    let remote = format!("me@test:{}", t.arg("src"));
+    for transport in ["ssh", "direct", "tcp", "auto"] {
+        let cfg = library(&t, DSYNC, transport);
+        for name in ["a", "sub/b", "sub/c"] {
+            fs::write(t.0.join("src").join(name), name).unwrap();
+        }
+        let paths = || -> Vec<String> {
+            let entries = dsync::list(&remote, &cfg).unwrap();
+            entries.into_iter().map(|e| e.path).collect()
+        };
+        assert_eq!(paths(), ["a", "sub/b", "sub/c"]);
+        let r = dsync::remove(&remote, &["a", "sub/c", "none", "sub"], &cfg).unwrap();
+        assert_eq!((r.receiver.files_deleted, r.errors()), (2, 1));
+        assert_eq!(paths(), ["sub/b"]);
+        let e = dsync::list(&format!("{remote}/none"), &cfg).unwrap_err();
+        assert_eq!(e.kind(), dsync::ErrorKind::NotFound, "{e}");
+    }
+    assert!(!server_runs(&t));
+}
+
 /// Both sides of a transfer need not have the same version. `DSYNC_OLD` is an
 /// older `dsync`, see checks.yml.
 #[test]
@@ -469,6 +506,21 @@ fn older_versions() {
         );
     } else {
         check(&o);
+    }
+    if ["0.2.", "0.3.", "0.4.0", "0.4.1", "0.4.2"]
+        .iter()
+        .any(|v| is(&format!("dsync {v}")))
+    {
+        let cfg = library(&t, &old, "auto");
+        fs::write(t.0.join("src/keep"), "").unwrap();
+        let src = format!("me@test:{}", t.arg("src"));
+        let listed = dsync::list(&src, &cfg).map(drop);
+        let removed = dsync::remove(&src, &["keep"], &cfg).map(drop);
+        for e in [listed.unwrap_err(), removed.unwrap_err()] {
+            assert_eq!(e.kind(), dsync::ErrorKind::Incompatible, "{e}");
+            assert!(e.to_string().contains("0.4.3 or later"), "{e}");
+        }
+        fs::remove_file(t.0.join("src/keep")).unwrap();
     }
     // What it says about an error is passed on.
     let o = t
