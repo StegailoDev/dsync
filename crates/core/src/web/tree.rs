@@ -9,6 +9,7 @@ use crate::event::Event;
 use crate::filter::Filter;
 use crate::meta::{self, Meta};
 use crate::receiver::{delete_extraneous, ensure_no_symlink_parents, make_dir};
+use crate::removal::Removal;
 use crate::scan::join_safe;
 use crate::session::Config;
 use crate::stats::Stats;
@@ -50,6 +51,7 @@ pub struct Tree<'a> {
 
 impl<'a> Tree<'a> {
     pub fn new(root: &Path, cfg: &'a Config, stats: Arc<Stats>, pool: Arc<Pool>) -> Result<Self> {
+        pool.replace_with(Removal::new(root, &cfg.options)?);
         if !cfg.options.dry_run {
             fs::create_dir_all(root).with_ctx(|| format!("cannot create {}", root.display()))?;
         }
@@ -120,7 +122,7 @@ impl<'a> Tree<'a> {
             return;
         }
         let made = self.target(rel).and_then(|target| {
-            make_dir(&target, self.cfg.options.delete)?;
+            make_dir(&target, self.cfg.options.delete, self.pool.removal())?;
             self.dirs.extend(meta.map(|meta| (target, meta)));
             Ok(())
         });
@@ -160,11 +162,13 @@ impl<'a> Tree<'a> {
                         .of(ErrorKind::Conflict)
                         .hint("--delete allows it"));
                 }
-                if !dry_run {
-                    fs::remove_dir_all(&target)?;
+                let removal = self.pool.removal();
+                match dry_run {
+                    true => removal.allow(removal.files_in(&target, true))?,
+                    false => removal.clear(&target, true)?,
                 }
             } else if !dry_run {
-                fs::remove_file(&target)?;
+                self.pool.removal().remove_file(&target)?;
             }
         }
         if dry_run {
@@ -217,7 +221,8 @@ impl<'a> Tree<'a> {
         if options.delete && listed {
             let (stats, events) = (&self.stats, &self.cfg.events);
             let (keep, filter) = (&self.keep, &self.filter);
-            delete_extraneous(&self.root, keep, filter, options.dry_run, stats, events);
+            let removal = self.pool.removal();
+            delete_extraneous(removal, keep, filter, options.dry_run, stats, events);
         } else if options.delete {
             self.cfg
                 .events

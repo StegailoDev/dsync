@@ -10,6 +10,7 @@ use crate::lanes::{Lanes, first};
 use crate::meta::{self, Meta};
 use crate::partial::{self, SEGMENT, Temp};
 use crate::proto::*;
+use crate::removal::{self, Removal};
 use crate::scan::{entry_from_meta, has_trailing_separator, join_safe};
 use crate::sender::{MEANTIME, WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, hash_reader};
 use crate::session::error_from;
@@ -26,7 +27,7 @@ use std::sync::atomic::{
     AtomicBool,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 /// Files smaller than this are always sent whole.
@@ -93,6 +94,8 @@ struct Shared {
     large: Arc<Semaphore>,
     events: Events,
     guard: Option<Guard>,
+    /// Set before the first file.
+    removal: OnceLock<Removal>,
 }
 
 /// What a round may replace, see [`Round`].
@@ -123,6 +126,10 @@ pub struct Round {
 }
 
 impl Shared {
+    fn removal(&self) -> &Removal {
+        self.removal.get().expect("the destination is known")
+    }
+
     /// Whether the entry may replace what is there.
     fn may_replace(&self, index: u64, target: &Path) -> bool {
         let Some(guard) = &self.guard else {
@@ -339,6 +346,7 @@ pub async fn run_receiver(
         large: Arc::new(Semaphore::new(LARGE_AT_ONCE)),
         events: events.clone(),
         guard,
+        removal: OnceLock::new(),
     });
     let _large = CloseOnDrop(shared.large.clone());
     let filter = Filter::new(&opts)?;
@@ -435,6 +443,9 @@ pub async fn run_receiver(
             }
         };
 
+        let removal = Removal::new(&dest_map.root, &opts)?;
+        let removal = shared.removal.get_or_init(|| removal);
+
         // Planners: hash / sign local basis files in parallel, then send WANTs.
         let (plan_tx, plan_rx) = mpsc::channel::<PlanItem>(256);
         let plan_rx = Arc::new(Mutex::new(plan_rx));
@@ -505,7 +516,7 @@ pub async fn run_receiver(
                             Kind::Dir => {
                                 Stats::add(&stats.dirs, 1);
                                 if !opts.dry_run {
-                                    match make_dir(&target, opts.delete) {
+                                    match make_dir(&target, opts.delete, removal) {
                                         Err(e) if !alone => {
                                             events.warn(e.to_string());
                                             continue;
@@ -518,7 +529,7 @@ pub async fn run_receiver(
                             }
                             Kind::Symlink => {
                                 if !opts.dry_run {
-                                    if let Err(e) = make_symlink(&target, &entry.link) {
+                                    if let Err(e) = make_symlink(&target, &entry.link, removal) {
                                         Stats::add(&stats.errors, 1);
                                         events.warn(format!("{}: {e}", entry.path));
                                     } else {
@@ -602,14 +613,8 @@ pub async fn run_receiver(
                 // What could not be read at the source is not gone from it.
                 events.warn("the source could not be read completely, nothing was deleted");
             } else {
-                delete_extraneous(
-                    &dest_map.root,
-                    &keep,
-                    &filter,
-                    opts.dry_run,
-                    &stats,
-                    &events,
-                );
+                let dry_run = opts.dry_run;
+                delete_extraneous(removal, &keep, &filter, dry_run, &stats, &events);
             }
         }
         Result::<()>::Ok(())
@@ -740,7 +745,11 @@ fn plan_file(
                 !opts.whole_file && entry.size >= DELTA_MIN_SIZE && local.len() >= DELTA_MIN_SIZE;
         }
         Some(local) => {
+            let removal = shared.removal();
             if opts.dry_run {
+                if local.is_dir() && opts.delete {
+                    removal.allow(removal.files_in(&target, true))?;
+                }
                 return Ok(Some(dummy(index, entry, target)));
             }
             if local.is_dir() {
@@ -748,9 +757,9 @@ fn plan_file(
                     let e = err!("a directory is in the way");
                     return Err(e.of(ErrorKind::Conflict).hint("--delete allows it"));
                 }
-                fs::remove_dir_all(&target)?;
+                removal.clear(&target, true)?;
             } else {
-                fs::remove_file(&target)?;
+                removal.remove_file(&target)?;
             }
         }
     }
@@ -1553,7 +1562,7 @@ fn install(tmp: Temp, target: &Path, meta: Meta, shared: &Shared, index: u64) ->
         bail!("replaced or changed {MEANTIME}");
     }
     shared.file_in_place(index, tmp.path())?;
-    if let Err(e) = tmp.install(target) {
+    if let Err(e) = shared.removal().install(tmp, target) {
         shared.not_in_place(index);
         return Err(e);
     }
@@ -1569,7 +1578,7 @@ pub fn remove_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub fn make_dir(target: &Path, delete: bool) -> Result<()> {
+pub fn make_dir(target: &Path, delete: bool, removal: &Removal) -> Result<()> {
     match fs::symlink_metadata(target) {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => {
@@ -1577,7 +1586,7 @@ pub fn make_dir(target: &Path, delete: bool) -> Result<()> {
                 let e = err!("cannot replace file {} with a directory", target.display());
                 return Err(e.of(ErrorKind::Conflict).hint("--delete allows it"));
             }
-            remove_file(target)?;
+            removal.clear(target, false)?;
             fs::create_dir_all(target)?;
             Ok(())
         }
@@ -1590,17 +1599,17 @@ pub fn make_dir(target: &Path, delete: bool) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn make_symlink(target: &Path, link: &str) -> Result<()> {
+fn make_symlink(target: &Path, link: &str, removal: &Removal) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(target) {
         if meta.file_type().is_symlink() {
             if fs::read_link(target).ok().as_deref() == Some(Path::new(link)) {
                 return Ok(());
             }
-            fs::remove_file(target)?;
+            removal.remove_file(target)?;
         } else if meta.is_dir() {
             bail!("a directory is in the way of symlink {}", target.display());
         } else {
-            fs::remove_file(target)?;
+            removal.remove_file(target)?;
         }
     }
     std::os::unix::fs::symlink(link, target)?;
@@ -1608,7 +1617,7 @@ fn make_symlink(target: &Path, link: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn make_symlink(target: &Path, _link: &str) -> Result<()> {
+fn make_symlink(target: &Path, _link: &str, _removal: &Removal) -> Result<()> {
     bail!(
         "symlinks are not supported on this platform, skipped {}",
         target.display()
@@ -1671,15 +1680,17 @@ fn has_ignored(dir: &Path, rel: &str, filter: &Filter) -> bool {
     })
 }
 
+/// Deletes what is not in the source, unless that is more than allowed.
 pub fn delete_extraneous(
-    root: &Path,
+    removal: &Removal,
     keep: &HashSet<String>,
     filter: &Filter,
     dry_run: bool,
     stats: &Stats,
     events: &Events,
 ) {
-    let mut stack = vec![(root.to_path_buf(), String::new())];
+    let mut extra = Vec::new();
+    let mut stack = vec![(removal.root().to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let Ok(read) = fs::read_dir(&dir) else {
             continue;
@@ -1714,22 +1725,33 @@ pub fn delete_extraneous(
                     continue;
                 }
             }
-            let result = if dry_run {
-                Ok(())
-            } else if is_dir {
-                fs::remove_dir_all(item.path())
-            } else {
-                remove_file(&item.path())
-            };
-            match result {
-                Ok(()) => {
-                    Stats::add(&stats.files_deleted, 1);
-                    events.emit(Event::Deleted(&rel));
-                }
-                Err(e) => {
-                    Stats::add(&stats.errors, 1);
-                    events.warn(format!("cannot delete {rel}: {e}"));
-                }
+            if is_dir && removal.is_around_backup(&item.path()) {
+                stack.push((item.path(), rel));
+                continue;
+            }
+            extra.push((item.path(), rel, is_dir));
+        }
+    }
+    let files = extra
+        .iter()
+        .map(|(path, _, is_dir)| removal.files_in(path, *is_dir));
+    if let Err(e) = removal.allow(files.sum()) {
+        return removal::skip(&e, stats, events);
+    }
+    for (path, rel, is_dir) in extra {
+        let result = match is_dir {
+            _ if dry_run => Ok(()),
+            true => removal.remove_dir(&path),
+            false => removal.remove_file(&path),
+        };
+        match result {
+            Ok(()) => {
+                Stats::add(&stats.files_deleted, 1);
+                events.emit(Event::Deleted(&rel));
+            }
+            Err(e) => {
+                Stats::add(&stats.errors, 1);
+                events.warn(format!("cannot delete {rel}: {e}"));
             }
         }
     }

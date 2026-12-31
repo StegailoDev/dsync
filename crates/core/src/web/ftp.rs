@@ -399,7 +399,7 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
         late: false,
         known: None,
     };
-    let count = cfg.web_connections.unwrap_or(super::CONNECTIONS);
+    let count = cfg.requests(super::CONNECTIONS);
     let single = match trailing {
         true => None,
         false => ftp.stat(&path).await?,

@@ -2,6 +2,7 @@
 
 use super::super::hash::{Hasher, Hashes, hash_file};
 use super::super::payload::{Contents, Range};
+use super::backup::{Backup, directory_of};
 use super::blocks::{self, Match};
 use super::client::{Call, DELETE_AT_ONCE, S3};
 use super::known::{Cache, Started};
@@ -15,6 +16,7 @@ use crate::filter::Filter;
 use crate::meta::Meta;
 use crate::partial::segment;
 use crate::proto::{Entry, Kind};
+use crate::removal;
 use crate::scan::scan_source;
 use crate::session::Config;
 use crate::stats::Stats;
@@ -69,13 +71,14 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     let connect = |s3: &Arc<S3>, cache: &Cache| {
         // Without a cache, everything is probably new.
         if cache.is_empty() && !cfg.options.dry_run {
-            let most = cfg.web_connections.unwrap_or(REQUESTS);
+            let most = cfg.requests(REQUESTS);
             s3.connect_early(needed.min(most));
         }
     };
     // The key of a file is `prefix` and its path.
-    let mut remote = HashMap::new();
+    let mut remote: HashMap<String, Object> = HashMap::new();
     let mut single = None;
+    let backup;
     let prefix;
     let scope;
     let cache;
@@ -85,6 +88,7 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
             key.is_empty() || place.key.ends_with('/') || s3.has_any(&format!("{key}/")).await?;
         let target = if is_dir { below(name) } else { key.to_string() };
         prefix = String::new();
+        backup = Backup::new(&s3, directory_of(&target), cfg, stats)?;
         scope = scope_of_one(&s3, &target);
         cache = Cache::load(&scope);
         connect(&s3, &cache);
@@ -94,6 +98,7 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
         single = Some(target);
     } else {
         prefix = below("");
+        backup = Backup::new(&s3, &prefix, cfg, stats)?;
         // Only what is below the copied directory may be deleted.
         let listed = match &tree.top {
             Some(dir) => below(&format!("{dir}/")),
@@ -150,17 +155,18 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     files.make_contiguous().sort_by_key(by_size);
     let requests = |(key, e): &(String, Entry)| requests(e, remote.contains_key(key));
     let useful: usize = files.iter().map(requests).sum();
-    let most = cfg.web_connections.unwrap_or(REQUESTS_FOR_SMALL);
+    let most = cfg.requests(REQUESTS_FOR_SMALL);
     let count = useful.clamp(1, most);
     let sender = Arc::new(Sender {
         cache: Mutex::new(cache),
         base: tree.base.clone(),
         remote,
+        backup,
         queue: Mutex::new(Queue {
             files,
-            most_sending: cfg.web_connections.unwrap_or(REQUESTS),
-            most_parts: cfg.web_connections.unwrap_or(PARTS),
-            most_copies: cfg.web_connections.unwrap_or(COPIES),
+            most_sending: cfg.requests(REQUESTS),
+            most_parts: cfg.requests(PARTS),
+            most_copies: cfg.requests(COPIES),
             ..Queue::default()
         }),
         changed: Notify::new(),
@@ -214,6 +220,7 @@ struct Sender {
     stats: Arc<Stats>,
     base: PathBuf,
     remote: HashMap<String, Object>,
+    backup: Option<Backup>,
     cache: Mutex<Cache>,
     queue: Mutex<Queue>,
     changed: Notify,
@@ -463,6 +470,7 @@ impl Sender {
             ..Known::default()
         };
         let data = data.counted(&self.stats);
+        self.keep_old(&key).await?;
         self.put(&key, entry, data, known).await?;
         self.sent(&entry.path);
         Ok(())
@@ -671,7 +679,8 @@ impl Sender {
         let typical = *self.typical.lock().expect("typical");
         let time = start.elapsed().as_secs_f64();
         let rest = (len - taken.min(len)) as f64 * time / taken.max(1) as f64;
-        is_last && typical > 0.0 && time > typical && rest > SLOW.max(1.2 * typical)
+        let is_limited = self.cfg.options.bwlimit.is_some();
+        is_last && !is_limited && typical > 0.0 && time > typical && rest > SLOW.max(1.2 * typical)
     }
 
     /// Takes the answer of the faster one of two requests for the same part.
@@ -765,7 +774,16 @@ impl Sender {
         self.s3.call(call).await?.etag_of_copy()
     }
 
+    /// Whatever is at a place now is about to be replaced.
+    async fn keep_old(&self, key: &str) -> Result<()> {
+        match (&self.backup, self.remote.get(key)) {
+            (Some(backup), Some(old)) => backup.keep(old).await,
+            _ => Ok(()),
+        }
+    }
+
     async fn complete(&self, large: &Large) -> Result<()> {
+        self.keep_old(&large.key).await?;
         let etags: Vec<_> = {
             let etags = large.etags.lock().expect("etags");
             etags.iter().flatten().cloned().collect()
@@ -813,18 +831,33 @@ impl Sender {
                 .await?;
             extra.retain(|key| wanted.contains(key));
         }
+        if let Some(most) = self.cfg.options.max_delete {
+            let files = extra.iter().filter(|key| !key.ends_with('/')).count() as u64;
+            if files > most {
+                let e = removal::too_many(files, most);
+                removal::skip(&e, &self.stats, &self.cfg.events);
+                return Ok(());
+            }
+        }
         for batch in extra.chunks(DELETE_AT_ONCE) {
-            let failed = match self.cfg.options.dry_run {
-                true => Vec::new(),
-                false => self.s3.delete(batch).await?,
-            };
-            for (key, message) in &failed {
+            let mut failed = HashMap::new();
+            if !self.cfg.options.dry_run {
+                if let Some(backup) = &self.backup {
+                    let objects = batch.iter().filter_map(|key| self.remote.get(key));
+                    failed = backup.keep_all(objects.cloned().collect()).await?;
+                }
+                let kept = batch.iter().filter(|key| !failed.contains_key(*key));
+                let kept: Vec<_> = kept.cloned().collect();
+                for (key, message) in self.s3.delete(&kept).await? {
+                    failed.insert(key, err!("{message}"));
+                }
+            }
+            for (key, e) in &failed {
                 Stats::add(&self.stats.errors, 1);
                 let events = &self.cfg.events;
-                events.warn(format!("cannot delete {}: {message}", rel(key)));
+                events.warn(format!("cannot delete {}: {e}", rel(key)));
             }
-            let failed: HashSet<_> = failed.iter().map(|(key, _)| key).collect();
-            for key in batch.iter().filter(|key| !failed.contains(key)) {
+            for key in batch.iter().filter(|key| !failed.contains_key(*key)) {
                 Stats::add(&self.stats.files_deleted, 1);
                 self.cfg.events.emit(Event::Deleted(&rel(key)));
             }

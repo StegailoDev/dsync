@@ -147,10 +147,10 @@ pub async fn run_sender(
     let tree = Arc::new(tree);
     let list_task = tokio::spawn(send_list(cs, tree.clone(), features));
     let path_choice = {
-        let lanes = lanes.clone();
+        let (lanes, limit) = (lanes.clone(), opts.bwlimit);
         tokio::spawn(async move {
             if alone {
-                lanes.choose_path().await;
+                lanes.choose_path(limit).await;
             }
         })
     };
@@ -406,11 +406,16 @@ async fn send_file(
             tokio::task::spawn_blocking(move || produce(&job, &sent, &tx))
         };
         let copy = async {
-            while let Some(frame) = rx.recv().await {
-                match stream.write_chunk(frame).await {
-                    Ok(()) => {}
-                    Err(quinn::WriteError::Stopped(_)) => return Ok(Attempt::Refused),
-                    Err(e) => return Err(Error::from(e)),
+            let limit = &job.stats.up;
+            while let Some(mut frame) = rx.recv().await {
+                while !frame.is_empty() {
+                    let piece = frame.split_to(frame.len().min(limit.piece()));
+                    limit.wait(piece.len()).await;
+                    match stream.write_chunk(piece).await {
+                        Ok(()) => {}
+                        Err(quinn::WriteError::Stopped(_)) => return Ok(Attempt::Refused),
+                        Err(e) => return Err(Error::from(e)),
+                    }
                 }
             }
             Ok(Attempt::Sent)

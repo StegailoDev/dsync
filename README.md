@@ -48,6 +48,8 @@ downloads.
   one, in a single step.
 * **Continues** after an interruption, and connects again if the connection breaks.
 * **Small changes stay small,** even when they shift the rest of a file.
+* **Nothing lost by mistake**: `--backup-dir` keeps what is replaced or deleted, and
+  `--max-delete` stops a mirror from deleting too much.
 * **Native on Windows and Linux,** as one binary of about 6 MB.
 * **For scripts and agents**: [JSON events, stable error codes, hints](docs/automation.md).
 * **Embeddable**, as a [Rust crate](docs/rust.md) or a [C library](docs/c.md).

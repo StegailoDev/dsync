@@ -14,6 +14,7 @@ use crate::filter::Filter;
 use crate::meta::{self, Meta};
 use crate::partial::Temp;
 use crate::proto::Totals;
+use crate::removal::Removal;
 use crate::scan::{has_trailing_separator, join_safe};
 use crate::session::{Config, Location, Report};
 use crate::stats::{Stats, report_progress};
@@ -58,7 +59,7 @@ async fn with_report(
     work: impl AsyncFnOnce(Arc<Stats>) -> Result<usize>,
 ) -> Result<Report> {
     let started = Instant::now();
-    let stats = Arc::new(Stats::default());
+    let stats = Arc::new(Stats::new(&cfg.options));
     let progress = cfg
         .progress
         .then(|| tokio::spawn(report_progress(stats.clone(), cfg.events.clone())));
@@ -121,6 +122,7 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
     };
     let name = file_name(url, &at, &response);
     let target = target(dst, &name)?;
+    let removal = Removal::new(target.parent().unwrap_or(Path::new("")), &cfg.options)?;
     let modified = header(&response, "last-modified").and_then(http::parse_date);
     let etag = header(&response, "etag").filter(|e| !e.starts_with("W/"));
     let validator = etag.or_else(|| header(&response, "last-modified"));
@@ -165,7 +167,10 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
                 meta,
                 digest: cfg.digest.clone(),
             };
-            return whole.save((conn, response), stats, cfg).await.map(|()| 1);
+            return whole
+                .save((conn, response), removal, stats, cfg)
+                .await
+                .map(|()| 1);
         }
     };
     let item = Item {
@@ -181,17 +186,15 @@ async fn download_http(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) -
         late: false,
         known: None,
     };
-    let connections = cfg
-        .web_connections
-        .unwrap_or(super::CONNECTIONS)
-        .min(Pool::useful(size));
+    let connections = cfg.requests(super::CONNECTIONS).min(Pool::useful(size));
     let source = Source::http(client, cfg.http.unwrap_or(protocol), url, headers);
     let pool = Pool::new(source, stats.clone(), cfg, false);
+    pool.replace_with(removal);
     let http3 = route::offers_http3(&response);
     let routes = {
         let (pool, url) = (pool.clone(), item.url.clone());
         async move {
-            if cfg.http.is_none() {
+            if cfg.http.is_none() && cfg.options.bwlimit.is_none() {
                 route::choose(&pool, &url, size, http3, &cfg.events).await;
             }
             std::future::pending().await
@@ -246,6 +249,7 @@ impl Whole {
     async fn save(
         self,
         (_conn, response): (Conn, Answer),
+        removal: Removal,
         stats: &Stats,
         cfg: &Config,
     ) -> Result<()> {
@@ -257,6 +261,7 @@ impl Whole {
         let mut len = 0u64;
         while let Some(data) = http::next_chunk(&mut body).await? {
             len += data.len() as u64;
+            stats.down.wait(data.len()).await;
             Stats::add(&stats.literal_bytes, data.len() as u64);
             Stats::add(&stats.payload_bytes, data.len() as u64);
             tokio::task::block_in_place(|| temp.file().write_all(&data))?;
@@ -276,7 +281,7 @@ impl Whole {
             if fsync {
                 temp.file().sync_all()?;
             }
-            temp.install(&self.target).map(|()| self.name)
+            removal.install(temp, &self.target).map(|()| self.name)
         };
         let name = tokio::task::spawn_blocking(install).await??;
         Stats::add(&stats.files_transferred, 1);

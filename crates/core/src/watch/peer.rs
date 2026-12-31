@@ -17,9 +17,8 @@ use crate::error::Result;
 use crate::event::Events;
 use crate::lanes::Lanes;
 use crate::proto::*;
-use crate::receiver::{
-    DataStreams, Listed, Round, ensure_no_symlink_parents, remove_file, run_receiver,
-};
+use crate::receiver::{DataStreams, Listed, Round, ensure_no_symlink_parents, run_receiver};
+use crate::removal::Removal;
 use crate::scan::{SourceTree, join_safe};
 use crate::sender::{Source, hash_reader, run_sender};
 use crate::stats::Stats;
@@ -191,7 +190,7 @@ pub fn decode_done(payload: &[u8]) -> Result<Done> {
 }
 
 /// Moves and deletes. What cannot be done is left as it is.
-pub fn apply(index: &Index, work: &Work, events: &Events) -> Done {
+pub fn apply(index: &Index, work: &Work, removal: &Removal, events: &Events) -> Done {
     let mut done = Done::default();
     let mut safe = HashSet::new();
     let mut place = |path: &str| -> Result<PathBuf> {
@@ -225,7 +224,7 @@ pub fn apply(index: &Index, work: &Work, events: &Events) -> Done {
             }
             match expected.kind {
                 Kind::Dir => fs::remove_dir(&abs)?,
-                _ => remove_file(&abs)?,
+                _ => removal.remove_file(&abs)?,
             }
             Ok(true)
         };
@@ -378,6 +377,9 @@ struct Server {
     features: u64,
     /// Whether the client may change something here.
     writes: bool,
+    removal: Arc<Removal>,
+    /// The limits for all rounds together.
+    stats: Stats,
     events: Events,
 }
 
@@ -395,7 +397,13 @@ pub async fn serve(
 ) -> Result<()> {
     // The client asks for every single deletion.
     options.delete = false;
+    options.max_delete = None;
     let root = Path::new(&root).to_path_buf();
+    let writes = watch & W_WRITES != 0;
+    let removal = match writes {
+        true => Removal::new(&root, &options)?,
+        false => Removal::new(&root, &Options::default())?,
+    };
     let (index, mut changes) = Index::new(&root, &options, events.clone())?;
     let watching = {
         let (index, events) = (index.clone(), events.clone());
@@ -410,9 +418,11 @@ pub async fn serve(
         streams: Arc::new(tokio::sync::Mutex::new(DataStreams::new(&lanes))),
         lanes: lanes.clone(),
         index: index.clone(),
+        stats: Stats::new(&options),
         opts: Arc::new(options),
         features,
-        writes: watch & W_WRITES != 0,
+        writes,
+        removal: Arc::new(removal),
         events: events.clone(),
     });
     // Everything ends with this function.
@@ -420,7 +430,8 @@ pub async fn serve(
     if let Some(watch) = watching {
         tasks.spawn(watch.run(index));
     }
-    tasks.spawn(async move { lanes.choose_path().await });
+    let limit = server.opts.bwlimit;
+    tasks.spawn(async move { lanes.choose_path(limit).await });
     tasks.spawn(async move {
         while let Some(c) = changes.recv().await {
             if send_changes(&mut cs, c, features).await.is_err() {
@@ -452,7 +463,7 @@ impl Server {
             bail!("unexpected request to change something");
         }
         // Only the client reports.
-        let (stats, events) = (Arc::new(Stats::default()), self.events.clone());
+        let (stats, events) = (Arc::new(self.stats.apart()), self.events.clone());
         let index = self.index.clone();
         let reply = match kind {
             PUSH => {
@@ -500,7 +511,8 @@ impl Server {
             APPLY => {
                 let work = decode_work(&mut d)?;
                 let quiet = Events::default();
-                let run = move || encode_done(&apply(&index, &work, &quiet));
+                let removal = self.removal.clone();
+                let run = move || encode_done(&apply(&index, &work, &removal, &quiet));
                 tokio::task::spawn_blocking(run).await?
             }
             HASH => {

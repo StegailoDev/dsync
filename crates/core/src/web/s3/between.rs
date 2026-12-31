@@ -6,6 +6,8 @@
 
 use super::super::hash::{hash_of_part, whole_of};
 use super::super::http::{both, parse_date};
+use super::super::payload::Contents;
+use super::backup::{Backup, directory_of};
 use super::client::{Call, DELETE_AT_ONCE, Passed, S3};
 use super::known::Started;
 use super::pair::{Action, Pair, Rules, Tags};
@@ -15,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::event::Event;
 use crate::filter::Filter;
 use crate::partial::segment;
+use crate::removal;
 use crate::session::Config;
 use crate::stats::Stats;
 use crate::wire::unhex;
@@ -62,7 +65,7 @@ impl Side {
 
 type Listing = BTreeMap<String, Object>;
 
-struct Copier {
+pub struct Copier {
     sides: [Side; 2],
     cfg: Config,
     stats: Arc<Stats>,
@@ -77,6 +80,8 @@ struct Copier {
     peak: AtomicUsize,
     /// The new `ETag`s of what was copied, by path.
     copied: Mutex<Vec<(String, Tags)>>,
+    /// For what is replaced or deleted on each side.
+    backups: [Option<Backup>; 2],
 }
 
 /// Returns the number of requests that ran at the same time.
@@ -109,30 +114,26 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
             misuse!("one of the places is inside the other one");
         }
     }
-    let [a, b] = stores;
-    let [prefix_a, prefix_b] = prefixes;
-    let copier = Arc::new(Copier {
-        sides: [
-            Side {
-                s3: Arc::new(a),
-                prefix: prefix_a,
-            },
-            Side {
-                s3: Arc::new(b),
-                prefix: prefix_b,
-            },
-        ],
-        cfg: cfg.clone(),
-        stats: stats.clone(),
+    let stores = stores.map(Arc::new);
+    // The directory that the user has named, even if one in it is copied.
+    let base = match dst.key.trim_end_matches('/') {
+        _ if single.is_some() => directory_of(&prefixes[1]).to_string(),
+        "" => String::new(),
+        key => format!("{key}/"),
+    };
+    let backups = [
+        match rules.two_way {
+            true => Backup::new(&stores[0], &prefixes[0], cfg, stats)?,
+            false => None,
+        },
+        Backup::new(&stores[1], &base, cfg, stats)?,
+    ];
+    let copier = Copier {
         two_way: rules.two_way,
-        direct: AtomicBool::new(same_storage),
-        requests: Semaphore::new(cfg.web_connections.unwrap_or(REQUESTS_FOR_SMALL)),
-        memory: Semaphore::new(MEMORY),
-        bulk: Semaphore::new(REQUESTS),
-        running: AtomicUsize::new(0),
-        peak: AtomicUsize::new(1),
-        copied: Mutex::default(),
-    });
+        backups,
+        ..Copier::new(stores, prefixes, same_storage, cfg, stats.clone())
+    };
+    let copier = Arc::new(copier);
     let is_single = single.is_some();
     let listings = match single {
         Some(objects) => objects.map(|o| o.into_iter().map(|o| (String::new(), o)).collect()),
@@ -223,6 +224,51 @@ struct Large {
 }
 
 impl Copier {
+    fn new(
+        stores: [Arc<S3>; 2],
+        prefixes: [String; 2],
+        direct: bool,
+        cfg: &Config,
+        stats: Arc<Stats>,
+    ) -> Self {
+        let ([a, b], [prefix_a, prefix_b]) = (stores, prefixes);
+        let side = |s3, prefix| Side { s3, prefix };
+        Self {
+            sides: [side(a, prefix_a), side(b, prefix_b)],
+            cfg: cfg.clone(),
+            stats,
+            two_way: false,
+            direct: AtomicBool::new(direct),
+            requests: Semaphore::new(cfg.requests(REQUESTS_FOR_SMALL)),
+            memory: Semaphore::new(MEMORY),
+            bulk: Semaphore::new(REQUESTS),
+            running: AtomicUsize::new(0),
+            peak: AtomicUsize::new(1),
+            copied: Mutex::default(),
+            backups: [None, None],
+        }
+    }
+
+    /// Copies from one place in a bucket to another one there, which is not
+    /// counted.
+    pub fn within(s3: &Arc<S3>, prefixes: [String; 2], cfg: &Config, stats: &Stats) -> Self {
+        let stores = [s3.clone(), s3.clone()];
+        Self::new(stores, prefixes, true, cfg, Arc::new(stats.apart()))
+    }
+
+    /// Copies an object to the second place.
+    pub async fn keep(self: &Arc<Self>, path: &str, object: &Object) -> Result<()> {
+        let task = Task {
+            from: 0,
+            path: path.to_string(),
+            object: object.clone(),
+        };
+        Box::pin(self.copy(task)).await?;
+        // Nobody asks for it.
+        self.copied.lock().expect("copied").clear();
+        Ok(())
+    }
+
     async fn list(&self, side: usize) -> Result<Listing> {
         let Side { s3, prefix } = &self.sides[side];
         let mut out = Listing::new();
@@ -364,6 +410,20 @@ impl Copier {
                 }
             }
         }
+        if let Some(most) = self.cfg.options.max_delete {
+            for paths in &mut deletes {
+                let files = paths.iter().filter(|path| !path.ends_with('/')).count() as u64;
+                if files <= most {
+                    continue;
+                }
+                let e = removal::too_many(files, most);
+                if rules.two_way {
+                    return Err(e);
+                }
+                paths.clear();
+                removal::skip(&e, &self.stats, &self.cfg.events);
+            }
+        }
         for task in &tasks {
             Stats::add(&self.stats.files_planned, 1);
             Stats::add(&self.stats.bytes_planned, task.object.size);
@@ -392,10 +452,18 @@ impl Copier {
             tasks.into_iter().partition(|t| is_large(t.object.size));
         let work = |task: Task| {
             let copier = self.clone();
+            let to = 1 - task.from;
+            let old = listings[to].get(&task.path).cloned();
             async move {
                 let name = copier.name(task.from, &task.path);
                 let to_src = task.from as u64;
-                match Box::pin(copier.copy(task)).await {
+                let copy = async {
+                    if let (Some(backup), Some(old)) = (&copier.backups[to], old) {
+                        backup.keep(&old).await?;
+                    }
+                    copier.copy(task).await
+                };
+                match Box::pin(copy).await {
                     Ok(()) => {
                         Stats::add(&copier.stats.files_transferred, 1);
                         Stats::add(&copier.stats.files_to_src, to_src);
@@ -415,7 +483,8 @@ impl Copier {
 
         let mut deleted = HashSet::new();
         for (side, paths) in deletes.iter().enumerate() {
-            self.delete(side, paths, &mut deleted).await?;
+            self.delete(side, paths, &listings[side], &mut deleted)
+                .await?;
         }
 
         // What failed or is in conflict stays as it was after the last sync.
@@ -578,7 +647,8 @@ impl Copier {
     /// Loads some bytes of an object. They stay in memory with the permit.
     async fn load(&self, from: usize, source: &Object, offset: u64, len: u64) -> Result<Bytes> {
         let call = Self::get(source, offset, len);
-        Ok(self.sides[from].s3.load(call, len).await?)
+        let limit = &self.stats.down;
+        Ok(self.sides[from].s3.load(call, len, limit).await?)
     }
 
     async fn memory(&self, size: u64) -> Result<SemaphorePermit<'_>> {
@@ -638,7 +708,7 @@ impl Copier {
         }
         let mut call = Call::new("PUT", &key);
         call.headers = headers;
-        call.body = data.into();
+        call.body = Contents::from(data).limited(&self.stats);
         let etag = to.call(call).await?.etag()?;
         self.moved(source.size);
         self.no_longer_direct(direct);
@@ -748,7 +818,7 @@ impl Copier {
         });
         let failed = Arc::new(AtomicBool::new(false));
         let most = if direct { REQUESTS } else { PARTS };
-        let at_once = self.cfg.web_connections.unwrap_or(most);
+        let at_once = self.cfg.requests(most);
         let results = for_all(missing, at_once, |index| {
             let (copier, large, failed) = (self.clone(), large.clone(), failed.clone());
             async move {
@@ -822,7 +892,7 @@ impl Copier {
             let data = self.load(from, &large.source, offset, len).await?;
             let hash = hash_of_part(&data, offset);
             large.hashes.lock().expect("hashes")[index] = Some(hash);
-            call.body = data.into();
+            call.body = Contents::from(data).limited(&self.stats);
             let etag = to.call(call).await?.etag()?;
             self.moved(len);
             etag
@@ -835,16 +905,27 @@ impl Copier {
         &self,
         side: usize,
         paths: &[String],
+        listing: &Listing,
         deleted: &mut HashSet<String>,
     ) -> Result<()> {
         let s3 = &self.sides[side].s3;
         for batch in paths.chunks(DELETE_AT_ONCE) {
-            let keys: Vec<_> = batch.iter().map(|p| self.sides[side].key(p)).collect();
-            let failed: HashMap<_, _> = s3.delete(&keys).await?.into_iter().collect();
+            let mut failed = HashMap::new();
+            if let Some(backup) = &self.backups[side] {
+                let objects = batch.iter().filter_map(|path| listing.get(path).cloned());
+                failed = backup.keep_all(objects.collect()).await?;
+            }
+            let key = |path: &String| self.sides[side].key(path);
+            let keys: Vec<_> = batch.iter().map(key).collect();
+            let kept = keys.iter().filter(|key| !failed.contains_key(*key));
+            let kept: Vec<_> = kept.cloned().collect();
+            for (key, message) in s3.delete(&kept).await? {
+                failed.insert(key, err!("{message}"));
+            }
             for (path, key) in batch.iter().zip(&keys) {
                 let name = self.name(1 - side, path);
-                match failed.get(key) {
-                    Some(message) => self.report(&name, &err!("cannot delete it: {message}")),
+                match failed.remove(key) {
+                    Some(e) => self.report(&name, &e.context("cannot delete it")),
                     None => {
                         Stats::add(&self.stats.files_deleted, 1);
                         self.cfg.events.emit(Event::Deleted(&name));

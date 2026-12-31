@@ -656,3 +656,217 @@ fn does_not_follow_links() {
     assert_eq!(r.receiver.files_deleted, 1);
     assert!(t.path("src/deep/x").exists());
 }
+
+/// Runs with some options, given as name and value.
+fn run(from: &str, to: &str, cfg: &Config, options: &[(&str, &str)]) -> dsync::Report {
+    let mut cfg = cfg.clone();
+    for (name, value) in options {
+        cfg.set(name, value).unwrap();
+    }
+    dsync::sync(from, to, &cfg).unwrap()
+}
+
+/// Every transfer may replace or delete something in its own way: files that arrive
+/// at once or in parts, a file for a directory, and the other way round.
+fn keeps_old_versions(t: &TempDir, to: &str, dst: &str, dir: &str, kept: &str, cfg: &Config) {
+    let _ = fs::remove_dir_all(t.path("src"));
+    fs::create_dir_all(t.path("src/deep/er")).unwrap();
+    let write = |path: &str, data: &[u8]| fs::write(t.path("src").join(path), data).unwrap();
+    let mut big = noise(20 << 20, 3);
+    write("big", &big);
+    write("small", b"one");
+    write("deep/er/x", b"x");
+    write("deep/file", b"file");
+    let options = [("delete", "true"), ("backup-dir", dir)];
+    let r = run(&t.arg("src/"), to, cfg, &options);
+    assert_eq!((r.receiver.files_transferred, r.errors()), (4, 0));
+    assert!(!t.path(kept).exists());
+
+    let old = big.clone();
+    big[9 << 20] ^= 1;
+    write("big", &big);
+    write("small", b"two, longer");
+    fs::remove_dir_all(t.path("src/deep/er")).unwrap();
+    write("deep/er", b"now a file");
+    fs::remove_file(t.path("src/deep/file")).unwrap();
+    fs::create_dir(t.path("src/deep/file")).unwrap();
+    let r = run(&t.arg("src/"), to, cfg, &options);
+    assert_eq!((r.receiver.files_transferred, r.errors()), (3, 0));
+    let read = |path: &str| fs::read(t.path(path)).unwrap();
+    assert!(read(&format!("{kept}/big")) == old);
+    assert_eq!(read(&format!("{kept}/small")), b"one");
+    assert_eq!(read(&format!("{kept}/deep/er/x")), b"x");
+    assert_eq!(read(&format!("{kept}/deep/file")), b"file");
+    assert!(read(&format!("{dst}/big")) == big);
+    assert_eq!(read(&format!("{dst}/deep/er")), b"now a file");
+
+    // What is deleted joins them, and they stay.
+    fs::remove_dir_all(t.path("src/deep")).unwrap();
+    write("small", b"three");
+    // There is something else with the same name.
+    let r = run(&t.arg("src/"), to, cfg, &options);
+    assert_eq!(r.errors(), 1);
+    assert_eq!(read(&format!("{dst}/deep/er")), b"now a file");
+    assert_eq!(read(&format!("{kept}/deep/er/x")), b"x");
+    fs::remove_dir_all(t.path(&format!("{kept}/deep/er"))).unwrap();
+    for _ in 0..2 {
+        let r = run(&t.arg("src/"), to, cfg, &options);
+        assert_eq!(r.errors(), 0);
+    }
+    assert!(!t.path(&format!("{dst}/deep")).exists());
+    assert_eq!(
+        files(&t.path(kept)),
+        ["big", "deep/er", "deep/file", "small"]
+    );
+    assert_eq!(read(&format!("{kept}/small")), b"two, longer");
+}
+
+#[test]
+fn keeps_what_is_replaced_and_deleted() {
+    let t = TempDir::new("backup");
+    let cfg = Config::default();
+    let dst = t.arg("dst");
+    keeps_old_versions(&t, &dst, "dst", ".old", "dst/.old", &cfg);
+    let outside = t.arg("kept/1");
+    keeps_old_versions(&t, &t.arg("dst2"), "dst2", &outside, "kept/1", &cfg);
+    keeps_old_versions(&t, &t.arg("dst3"), "dst3", "../next", "next", &cfg);
+
+    let mut cfg = Config::default();
+    for bad in [dst.clone(), t.arg("dst/sub"), t.arg(""), "..".into()] {
+        cfg.set("backup-dir", &bad).unwrap();
+        let e = dsync::sync(&t.arg("src/"), &dst, &cfg).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Usage, "{bad}: {e}");
+    }
+    // One for each day.
+    for (day, before) in [("1", "three"), ("2", "day 1"), ("3", "day 2")] {
+        fs::write(t.path("src/small"), format!("day {day}")).unwrap();
+        let dir = format!(".days/{day}");
+        let options = [("backup-dir", &dir[..]), ("delete", "true")];
+        let r = run(&t.arg("src/"), &t.arg("dst2"), &Config::default(), &options);
+        assert_eq!((r.receiver.files_deleted, r.errors()), (0, 0));
+        let kept = fs::read_to_string(t.path("dst2").join(dir).join("small"));
+        assert_eq!(kept.unwrap(), before);
+    }
+    assert_eq!(
+        files(&t.path("dst2/.days")),
+        ["1/big", "1/small", "2/small", "3/small"]
+    );
+
+    // A single file.
+    fs::write(t.path("src/small"), "four").unwrap();
+    let options = [("backup-dir", ".old")];
+    let one = |to: &str| {
+        run(
+            &t.arg("src/small"),
+            &t.arg(to),
+            &Config::default(),
+            &options,
+        )
+    };
+    assert_eq!(one("dst/small").receiver.files_transferred, 1);
+    assert_eq!(fs::read(t.path("dst/.old/small")).unwrap(), b"three");
+
+    // A directory for backups that would be deleted, if it were not there for that.
+    fs::create_dir_all(t.path("dst/x")).unwrap();
+    fs::write(t.path("dst/x/y"), "y").unwrap();
+    let options = [("backup-dir", "x/old"), ("delete", "true")];
+    let r = run(&t.arg("src/"), &dst, &Config::default(), &options);
+    assert_eq!(r.errors(), 0);
+    assert_eq!(fs::read(t.path("dst/x/old/x/y")).unwrap(), b"y");
+    assert!(t.path("dst/x/old/.old/small").exists());
+}
+
+#[test]
+fn a_daemon_keeps_old_versions_below_its_root() {
+    let t = TempDir::new("backup-daemon");
+    fs::create_dir_all(t.path("root")).unwrap();
+    let (url, mut cfg) = daemon(&t, false);
+    let to = |dir: &str| format!("{url}/{dir}");
+    keeps_old_versions(&t, &to("a"), "root/a", ".old", "root/a/.old", &cfg);
+    keeps_old_versions(&t, &to("b"), "root/b", "/old/b", "root/old/b", &cfg);
+    for bad in ["../old", "/../old", "/b/old", "C:/old", "a/../../old"] {
+        cfg.set("backup-dir", bad).unwrap();
+        let result = dsync::sync(&t.arg("src/"), &to("b"), &cfg);
+        assert!(result.is_err(), "{bad}");
+    }
+    // This one is on this side.
+    fs::write(t.path("root/b/small"), "from there").unwrap();
+    let options = [("backup-dir", "../here")];
+    let r = run(&to("b/"), &t.arg("src"), &cfg, &options);
+    assert_eq!(r.errors(), 0);
+    assert_eq!(fs::read(t.path("here/small")).unwrap(), b"three");
+}
+
+#[test]
+fn does_not_delete_more_than_allowed() {
+    let t = TempDir::new("max");
+    let mut cfg = Config::default();
+    let log = recorder(&mut cfg);
+    let make = || {
+        let _ = fs::remove_dir_all(t.path("dst"));
+        fs::create_dir_all(t.path("dst/dir/sub")).unwrap();
+        for path in ["1", "dir/2", "dir/sub/3"] {
+            fs::write(t.path("dst").join(path), "old").unwrap();
+        }
+    };
+    fs::write(t.path("src/new"), "new").unwrap();
+    let sync = |most: &str, dry_run: &str| {
+        let options = [
+            ("delete", "true"),
+            ("max-delete", most),
+            ("dry-run", dry_run),
+        ];
+        let r = run(&t.arg("src/"), &t.arg("dst"), &cfg, &options).receiver;
+        (r.files_transferred, r.files_deleted, r.errors)
+    };
+    for most in ["0", "2"] {
+        for dry_run in ["true", "false"] {
+            make();
+            log.lock().unwrap().clear();
+            assert_eq!(sync(most, dry_run), (1, 0, 1));
+            assert_eq!(files(&t.path("dst/dir")), ["2", "sub/3"]);
+            assert_eq!(t.path("dst/new").exists(), dry_run == "false");
+            let log = log.lock().unwrap();
+            let expected = format!(
+                "warning nothing was deleted: 3 files would be deleted, but --max-delete \
+                 allows only {most} (dsync -n without --max-delete lists them)"
+            );
+            assert_eq!(*log, ["file new", &expected]);
+        }
+    }
+    make();
+    assert_eq!(sync("3", "true"), (1, 2, 0));
+    assert_eq!(sync("3", "false"), (1, 2, 0));
+    assert_eq!(files(&t.path("dst")), ["new"]);
+
+    // What is in the way of something else counts, too.
+    make();
+    fs::write(t.path("src/dir"), "a file").unwrap();
+    assert_eq!(sync("1", "false"), (1, 0, 2));
+    assert_eq!(files(&t.path("dst/dir")), ["2", "sub/3"]);
+    assert_eq!(sync("2", "false"), (1, 0, 1));
+    assert_eq!(files(&t.path("dst")), ["1", "dir", "new"]);
+}
+
+/// In both directions, and with all connections together.
+#[test]
+fn is_not_faster_than_allowed() {
+    let t = TempDir::new("limit");
+    fs::create_dir_all(t.path("root")).unwrap();
+    let (url, cfg) = daemon(&t, false);
+    for i in 0..3 {
+        fs::write(t.path(&format!("src/{i}")), noise(1 << 20, i + 1)).unwrap();
+    }
+    fs::write(t.path("src/big"), noise(17 << 20, 9)).unwrap();
+    for (from, to) in [
+        (t.arg("src/"), format!("{url}/up")),
+        (format!("{url}/up/"), t.arg("down")),
+        (t.arg("src/"), t.arg("local")),
+    ] {
+        let r = run(&from, &to, &cfg, &[("bwlimit", "10M")]);
+        assert_eq!((r.receiver.files_transferred, r.errors()), (4, 0));
+        let time = r.elapsed.as_secs_f64();
+        assert!((1.8..6.0).contains(&time), "{to}: {time}");
+    }
+    assert!(same(&t.path("src/big"), &t.path("down/big")));
+}

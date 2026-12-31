@@ -7,6 +7,7 @@ use crate::lanes::{self, Lanes, SessionId, first};
 use crate::proto::*;
 use crate::receiver::run_receiver;
 use crate::relay::{self, PIPE_CLIENT, PIPE_SERVER, PipeSocket};
+use crate::removal;
 use crate::scan::join_safe;
 use crate::sender::{Source, run_sender};
 use crate::stats::{Stats, report_progress};
@@ -241,6 +242,13 @@ impl Default for Config {
 }
 
 impl Config {
+    /// How many requests to servers without dsync to have at the same time, if
+    /// the user does not say.
+    pub(crate) fn requests(&self, default: usize) -> usize {
+        let count = self.web_connections.unwrap_or(default);
+        crate::limit::connections(count, self.options.bwlimit)
+    }
+
     pub(crate) fn set_inner(&mut self, name: &str, value: &str) -> Result<()> {
         let flag = || match value {
             "true" | "1" | "yes" | "on" => Ok(true),
@@ -279,6 +287,9 @@ impl Config {
                     crate::filter::regex(value)?;
                     o.exclude_regexes.push(value.to_string());
                 }
+                "backup-dir" => o.backup_dir = Some(value.to_string()),
+                "max-delete" => o.max_delete = Some(count()? as u64),
+                "bwlimit" => o.bwlimit = crate::limit::parse(value)?,
                 "since" => o.since = Some(crate::when::parse(value, SystemTime::now())?),
                 "before" => o.before = Some(crate::when::parse(value, SystemTime::now())?),
                 "time" => {
@@ -548,6 +559,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let src = Location::parse_inner(src)?;
     let dst = Location::parse_inner(dst)?;
     check_login(&src, Some(&dst), cfg)?;
+    let cfg = &removal::prepare(cfg)?;
     match (&src, &dst) {
         (Location::Web(url), Location::Local(path)) => {
             return crate::web::download(url, path, cfg).await;
@@ -627,7 +639,7 @@ async fn run_session(
         }
     };
     let opts = Arc::new(cfg.options.clone());
-    let stats = Arc::new(Stats::default());
+    let stats = Arc::new(Stats::new(&opts));
     let mut session = Session::start(remote, server_role, 0, cfg, stats.clone()).await?;
     let (cs, cr) = session.control.take().expect("not used yet");
     let (lanes, features) = (session.lanes.clone(), session.features);
@@ -936,6 +948,10 @@ impl Session {
                     session.end().await;
                     return Err(too_old(remote, "0.4"));
                 }
+                if session.features & F_LIMITS == 0 && cfg.options.needs_limits(role) {
+                    session.end().await;
+                    return Err(too_old(remote, "0.5"));
+                }
                 if role == Role::Watch {
                     session.watch = d.var()?;
                 }
@@ -1100,7 +1116,7 @@ async fn open_lanes(
         };
         if over_udp {
             let long = if tcp.is_some() { LONG } else { LONG_FOR_SSH };
-            wait_until_left(&stats, long).await;
+            wait_until_left(&stats, long, cfg.options.bwlimit).await;
         }
         // The session's own connection is one of them, unless it uses UDP.
         let count = cfg.connections * 2 - usize::from(!over_udp);
@@ -1130,8 +1146,8 @@ async fn tcp_connect(addr: SocketAddr) -> Result<TcpStream> {
 }
 
 /// Returns once a transfer has run for a moment and is expected to take at least
-/// `seconds` more.
-async fn wait_until_left(stats: &Stats, seconds: f64) {
+/// `seconds` more. Never if it is as fast as the user allows.
+async fn wait_until_left(stats: &Stats, seconds: f64, limit: Option<u64>) {
     const TICK: Duration = Duration::from_millis(100);
     let done = || {
         stats.literal_bytes.load(Ordering::Relaxed) + stats.matched_bytes.load(Ordering::Relaxed)
@@ -1150,6 +1166,9 @@ async fn wait_until_left(stats: &Stats, seconds: f64) {
             let (since, before) = samples.pop_front().expect("samples");
             let speed = now.saturating_sub(before) as f64 / since.elapsed().as_secs_f64();
             let planned = stats.bytes_planned.load(Ordering::Relaxed);
+            if limit.is_some_and(|limit| speed >= 0.9 * limit as f64) {
+                continue;
+            }
             if speed > 0.0 && planned.saturating_sub(now) as f64 / speed >= seconds {
                 return;
             }
@@ -1344,7 +1363,7 @@ pub async fn serve_connection(
         }
         _ => bail!("{ABANDONED}"),
     }
-    let hello = match Hello::decode(&buf) {
+    let mut hello = match Hello::decode(&buf) {
         Ok(h) => h,
         Err(e) => return refuse(&conn, &mut cs, e).await,
     };
@@ -1372,6 +1391,12 @@ pub async fn serve_connection(
         let e = err!("the server is read-only").of(ErrorKind::PermissionDenied);
         return refuse(&conn, &mut cs, e).await;
     }
+    if let (true, Some(root), Some(dir)) = (writes, root, &hello.options.backup_dir) {
+        match confine_backup(root, dir) {
+            Ok(dir) => hello.options.backup_dir = Some(dir),
+            Err(e) => return refuse(&conn, &mut cs, e).await,
+        }
+    }
     let path = match root {
         None => hello.path.clone(),
         Some(root) => match confine(root, &hello.path) {
@@ -1391,7 +1416,12 @@ pub async fn serve_connection(
         _ => None,
     };
     if hello.server_role == Role::Watch {
-        if let Err(e) = prepare_to_watch(&hello, Path::new(&path)) {
+        let usable = match writes {
+            true => removal::Removal::new(Path::new(&path), &hello.options).map(drop),
+            false => Ok(()),
+        };
+        let usable = usable.and_then(|()| prepare_to_watch(&hello, Path::new(&path)));
+        if let Err(e) = usable {
             return refuse(&conn, &mut cs, e).await;
         }
     }
@@ -1419,7 +1449,7 @@ pub async fn serve_connection(
         return Ok(true);
     }
     let opts = Arc::new(options);
-    let stats = Arc::new(Stats::default());
+    let stats = Arc::new(Stats::new(&opts));
     let result = match hello.server_role {
         Role::Sender => {
             let source = Source::Path(path);
@@ -1553,6 +1583,22 @@ fn confine(root: &Path, path: &str) -> Result<String> {
         s.push(std::path::MAIN_SEPARATOR);
     }
     Ok(s)
+}
+
+/// The same for a backup directory. One that is not below the destination has to be
+/// below `root`, too.
+fn confine_backup(root: &Path, dir: &str) -> Result<String> {
+    if removal::is_inside(dir) {
+        // Not all that systems understand in a path is allowed.
+        return join_safe(root, dir).map(|_| dir.to_string());
+    }
+    if !dir.starts_with('/') {
+        let e = err!("the server does not allow the backup directory {dir}");
+        let hint = "give a name like .old, or a path from its root on, like /old";
+        return Err(e.of(ErrorKind::PermissionDenied).hint(hint));
+    }
+    let root = std::path::absolute(root)?;
+    confine(&root, dir)
 }
 
 struct Bootstrap {

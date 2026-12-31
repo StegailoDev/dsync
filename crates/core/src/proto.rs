@@ -31,7 +31,9 @@ pub const F_RESUME: u64 = 2;
 /// `HELLO` ends with [`Options::encode_filters`], `BYE` with the number of files
 /// that were ignored, and the list may have entries that are.
 pub const F_FILTERS: u64 = 4;
-pub const FEATURES: u64 = F_ATTRIBUTES | F_RESUME | F_FILTERS;
+/// `HELLO` ends with [`Options::encode_limits`].
+pub const F_LIMITS: u64 = 8;
+pub const FEATURES: u64 = F_ATTRIBUTES | F_RESUME | F_FILTERS | F_LIMITS;
 pub const MAGIC: &[u8; 4] = b"DSYN";
 pub const ALPN: &[u8] = b"dsync/1";
 
@@ -242,6 +244,15 @@ pub struct Options {
     pub before: Option<SystemTime>,
     /// Which time counts for these two.
     pub time: FileTime,
+    /// Files that are replaced or deleted at the destination are moved to this
+    /// directory. The path starts at the destination, unless it is absolute.
+    /// The directory itself is not copied, and nothing in it is deleted; if its path
+    /// begins with a dot, like `.old/monday`, that is true for all of `.old`.
+    pub backup_dir: Option<String>,
+    /// If more files than this would be deleted, none are.
+    pub max_delete: Option<u64>,
+    /// The most bytes of file contents to send per second, in each direction.
+    pub bwlimit: Option<u64>,
 }
 
 /// Which time of a file counts. One that does not tell when it was created was
@@ -271,6 +282,9 @@ impl Default for Options {
             since: None,
             before: None,
             time: FileTime::default(),
+            backup_dir: None,
+            max_delete: None,
+            bwlimit: None,
         }
     }
 }
@@ -325,6 +339,31 @@ impl Options {
     /// What version 0.3 does not know.
     pub fn needs_filters(&self) -> bool {
         self.has_times() || !self.exclude_regexes.is_empty()
+    }
+
+    /// Whether the server has to know what version 0.4 does not.
+    pub fn needs_limits(&self, server: Role) -> bool {
+        match server {
+            Role::Sender => self.bwlimit.is_some(),
+            // Without `delete`, it does not matter how much may be deleted.
+            Role::Receiver => self.backup_dir.is_some() || self.delete && self.max_delete.is_some(),
+            // It does both, but the client decides what is deleted.
+            Role::Watch => self.backup_dir.is_some() || self.bwlimit.is_some(),
+            Role::Probe | Role::List | Role::Remove => false,
+        }
+    }
+
+    pub fn encode_limits(&self, f: &mut Frame) {
+        f.str(self.backup_dir.as_deref().unwrap_or_default());
+        f.var(self.max_delete.map_or(0, |most| most.saturating_add(1)));
+        f.var(self.bwlimit.unwrap_or(0));
+    }
+
+    pub fn decode_limits(&mut self, d: &mut Dec<'_>) -> Result<()> {
+        self.backup_dir = Some(d.str()?.to_string()).filter(|dir| !dir.is_empty());
+        self.max_delete = d.var()?.checked_sub(1);
+        self.bwlimit = Some(d.var()?).filter(|rate| *rate > 0);
+        Ok(())
     }
 
     pub fn encode_filters(&self, f: &mut Frame) {
@@ -390,6 +429,9 @@ impl Hello {
         if self.features & F_FILTERS != 0 {
             self.options.encode_filters(&mut f);
         }
+        if self.features & F_LIMITS != 0 {
+            self.options.encode_limits(&mut f);
+        }
         f
     }
 
@@ -421,6 +463,9 @@ impl Hello {
         };
         if features & F_FILTERS != 0 {
             options.decode_filters(&mut d)?;
+        }
+        if features & F_LIMITS != 0 {
+            options.decode_limits(&mut d)?;
         }
         Ok(Self {
             token,

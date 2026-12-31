@@ -83,7 +83,14 @@ dsync --json --delete ./site/ user@server:/var/www/
 ```
 
 `-n` compares both sides as usual. Look at the `deleted` events before you run the
-command without it.
+command without it. If nobody looks, let [two options](cli.md#not-losing-anything) do it:
+
+```sh
+dsync --json --delete --max-delete 50 --backup-dir ../www-old ./site/ user@server:/var/www/
+```
+
+If more than 50 files would be deleted, none are, and the exit status is `23`. What was
+replaced or deleted is in `/var/www-old`.
 
 ## Recipes
 
@@ -93,6 +100,9 @@ dsync --json --since 24h --ignore node_modules/ --ignore target/ ./work/ s3://bu
 
 # An archive of what was not touched this year
 dsync --json --before 2026-01-01 ./projects/ user@nas:archive/
+
+# At most 5 MiB per second, so that others can work, too
+dsync --json --bwlimit 5M ./videos/ s3://bucket/videos/
 
 # A file that has to be the right one
 dsync --json --digest sha256:9f86d0… https://example.com/image.iso ./image.iso

@@ -1,7 +1,8 @@
 //! Live counters shared between transfer tasks and progress events.
 
 use crate::event::{Event, Events, Progress};
-use crate::proto::Totals;
+use crate::limit::Limiter;
+use crate::proto::{Options, Totals};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -24,9 +25,30 @@ pub struct Stats {
     pub errors: AtomicU64,
     pub files_ignored: AtomicU64,
     pub list_done: AtomicBool,
+    /// For what leaves this computer, and for what comes from servers without dsync.
+    pub up: Arc<Limiter>,
+    pub down: Arc<Limiter>,
 }
 
 impl Stats {
+    /// With the limits that the user wants.
+    pub fn new(options: &Options) -> Self {
+        Self {
+            up: Arc::new(Limiter::new(options.bwlimit)),
+            down: Arc::new(Limiter::new(options.bwlimit)),
+            ..Self::default()
+        }
+    }
+
+    /// For something that is counted by itself, within the same limits.
+    pub fn apart(&self) -> Self {
+        Self {
+            up: self.up.clone(),
+            down: self.down.clone(),
+            ..Self::default()
+        }
+    }
+
     pub fn add(counter: &AtomicU64, v: u64) {
         counter.fetch_add(v, Relaxed);
     }

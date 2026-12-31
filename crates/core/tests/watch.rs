@@ -335,3 +335,72 @@ fn watches_one_direction() {
     t.wait("last", || t.a("last").exists());
     assert!(t.a("new").exists() && t.a("1").exists() && !t.b("1").exists());
 }
+
+#[test]
+fn keeps_old_versions_on_both_sides() {
+    let mut t = Pair::new("backup");
+    t.cfg.set("backup-dir", ".old").unwrap();
+    for name in ["1", "2", "3", "4"] {
+        fs::write(t.a(name), name).unwrap();
+    }
+    fs::create_dir_all(t.b("dir")).unwrap();
+    fs::write(t.b("dir/5"), "5").unwrap();
+    assert_eq!(t.sync().unwrap().errors(), 0);
+    fs::write(t.a("1"), "changed in a").unwrap();
+    fs::write(t.b("2"), "changed in b").unwrap();
+    fs::remove_file(t.a("3")).unwrap();
+    fs::remove_dir_all(t.b("dir")).unwrap();
+
+    // Nothing is done if it is too much on one side.
+    t.cfg.set("max-delete", "0").unwrap();
+    for dry_run in [true, false] {
+        t.cfg.options.dry_run = dry_run;
+        let e = t.sync().unwrap_err();
+        assert_eq!(e.kind(), dsync::ErrorKind::Conflict, "{e}");
+        assert!(e.to_string().starts_with("1 files would"), "{e}");
+    }
+    assert_eq!(fs::read(t.b("1")).unwrap(), b"1");
+    t.cfg.set("max-delete", "1").unwrap();
+    assert_eq!(t.sync().unwrap().errors(), 0);
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+    assert_eq!(read(t.b(".old/1")), "1");
+    assert_eq!(read(t.b(".old/3")), "3");
+    assert_eq!(read(t.a(".old/2")), "2");
+    assert_eq!(read(t.a(".old/dir/5")), "5");
+    assert_eq!(read(t.a("2")), "changed in b");
+    assert!(!t.a("dir").exists() && !t.b("3").exists());
+    // Each side has its own.
+    assert_eq!(t.sync().unwrap().receiver.files_transferred, 0);
+    assert!(!t.a(".old/1").exists() && !t.b(".old/2").exists());
+
+    t.cfg.set("backup-dir", "/old").unwrap();
+    assert_eq!(t.sync().unwrap_err().kind(), dsync::ErrorKind::Usage);
+}
+
+#[test]
+fn stops_watching_before_too_much_is_deleted() {
+    let mut t = Pair::new("max");
+    t.cfg.set("max-delete", "2").unwrap();
+    for name in ["1", "2", "3", "4"] {
+        fs::write(t.a(name), name).unwrap();
+    }
+    t.sync().unwrap();
+    fs::remove_file(t.a("1")).unwrap();
+    fs::remove_file(t.a("2")).unwrap();
+    let (src, url, cfg) = (t.a(""), t.url.clone(), t.cfg.clone());
+    let watching = std::thread::spawn(move || dsync::watch(src.to_str().unwrap(), &url, &cfg));
+    t.wait("two", || !t.b("1").exists() && !t.b("2").exists());
+    fs::write(t.a("5"), "5").unwrap();
+    t.wait("5", || t.b("5").exists());
+    // All at once.
+    fs::create_dir(t.dir.join("out")).unwrap();
+    fs::create_dir(t.a("dir")).unwrap();
+    for name in ["6", "7", "8"] {
+        fs::write(t.a("dir").join(name), name).unwrap();
+    }
+    t.wait("dir", || t.b("dir/8").exists() && t.b("dir/7").exists());
+    fs::rename(t.a("dir"), t.dir.join("out/dir")).unwrap();
+    let e = watching.join().unwrap().unwrap_err();
+    assert!(e.to_string().starts_with("3 files would"), "{e}");
+    assert!(t.b("dir/6").exists());
+}

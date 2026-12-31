@@ -20,13 +20,14 @@ use crate::error::{Error, Result};
 use crate::event::{Event, Events};
 use crate::meta::Meta;
 use crate::partial::{self, Temp};
+use crate::removal::Removal;
 use crate::session::Config;
 use crate::stats::Stats;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -96,6 +97,7 @@ pub struct Pool {
     connections: AtomicUsize,
     /// The most connections in use at the same time.
     peak: AtomicUsize,
+    removal: OnceLock<Removal>,
 }
 
 #[derive(Default)]
@@ -123,6 +125,8 @@ struct Queue {
     refusals: u32,
     /// How long a segment usually takes.
     typical: f64,
+    /// The user wants it to be slow, so loading something twice does not help.
+    is_limited: bool,
 }
 
 /// Consecutive segments, `to` is the first that does not belong to them.
@@ -248,6 +252,9 @@ impl Queue {
             let count = rest(most).div_ceil(2);
             return take(most, count);
         }
+        if self.is_limited {
+            return None;
+        }
         let limit = SLOW.max(1.5 * self.typical);
         let slow = self.active.values_mut().find(|a| {
             let time = a.since.elapsed().as_secs_f64();
@@ -350,7 +357,10 @@ impl Pool {
     pub fn new(source: Source, stats: Arc<Stats>, cfg: &Config, permissions: bool) -> Arc<Self> {
         Arc::new(Self {
             source,
-            queue: Mutex::default(),
+            queue: Mutex::new(Queue {
+                is_limited: cfg.options.bwlimit.is_some(),
+                ..Queue::default()
+            }),
             changed: Notify::new(),
             grow: Notify::new(),
             stats,
@@ -361,7 +371,17 @@ impl Pool {
             loaded: Mutex::default(),
             connections: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            removal: OnceLock::new(),
         })
+    }
+
+    /// Tells what becomes of the files that are there, before any is added.
+    pub fn replace_with(&self, removal: Removal) {
+        let _ = self.removal.set(removal);
+    }
+
+    pub fn removal(&self) -> &Removal {
+        self.removal.get().expect("the destination is known")
     }
 
     pub fn add(&self, item: Item) {
@@ -661,7 +681,7 @@ impl Pool {
                 if fsync {
                     temp.file().sync_all()?;
                 }
-                temp.install(&file.item.target)
+                pool.removal().install(temp, &file.item.target)
             };
             tokio::task::spawn_blocking(install).await
         };
@@ -1035,6 +1055,7 @@ impl Link {
                 )));
             };
             received += data.len() as u64;
+            pool.stats.down.wait(data.len()).await;
             self.reused = false;
             if !self.delivers {
                 self.delivers = true;

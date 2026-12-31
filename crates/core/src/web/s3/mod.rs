@@ -5,6 +5,7 @@
 //! known about the objects is remembered locally, by their `ETag`.
 
 mod auth;
+mod backup;
 mod between;
 mod blocks;
 mod client;

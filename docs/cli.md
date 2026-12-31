@@ -29,6 +29,8 @@ One of the two must be local, except from S3 to S3.
 | `-n`, `--dry-run` | list what would be transferred and deleted, change nothing |
 | `-c`, `--checksum` | compare contents instead of size and modification time |
 | `--delete` | delete destination entries that are missing from the source |
+| `--max-delete N` | if more files than `N` [would be deleted](#not-losing-anything), delete none |
+| `--backup-dir DIR` | keep [what is replaced or deleted](#not-losing-anything) in `DIR` |
 | `--ignore PATTERN` | leave [matching paths](#which-files) alone; repeatable |
 | `--ignore-regex REGEX` | the same with a regular expression; repeatable |
 | `--since TIME` | only files created or modified [since then](#by-time) |
@@ -43,6 +45,39 @@ that dsync cannot list is not a directory that is gone.
 
 `-n` together with `-c` lists every file whose contents would have to be
 compared, because the comparison itself is skipped.
+
+## Not losing anything
+
+```sh
+# Old versions go to .old in the destination, by day
+dsync --delete --backup-dir .old/$(date +%F) ./work/ user@server:work/
+
+# An empty or wrong source does no harm
+dsync --delete --max-delete 100 ./work/ user@server:work/
+```
+
+`--backup-dir DIR` moves files that are replaced or deleted to `DIR`, where they have
+the same path as before. If a file cannot be kept, it is not replaced or deleted
+either, and reported.
+
+* `DIR` is on the side of the destination. A name such as `.old` is inside of it, and
+  dsync leaves this directory alone: it is not copied from the source, and nothing in it
+  is deleted. With `.old/monday`, that is true for all of `.old`, because its name begins
+  with a dot. With `old/monday`, it is only true for `old/monday`.
+* A path such as `/srv/old` or `../old` is somewhere else and must not overlap with the
+  destination. With a [daemon](#daemon), `/old` starts at its root, and in S3 at the
+  bucket. On another disk, or without hard links, files are copied there.
+* An older version with the same path in `DIR` is overwritten, so use another name for
+  every run whose versions you want to keep. dsync never cleans up there.
+* With `--two-way` and `watch`, each side keeps its own old files. In both directions,
+  `DIR` has to be inside. Files that are only moved are not kept.
+
+`--max-delete N` counts files, also those in directories that would be deleted. If there
+are more than `N`, everything is copied, but nothing is deleted, and the exit status is
+`23`. That is also what `-n` reports; without `--max-delete`, it lists the files. With
+`--two-way` and `watch`, dsync stops before it changes anything if more than `N` files
+would be deleted on one side at once. Files that have to make way for a directory count as
+well, and so does what is in a directory that has to make way for a file.
 
 ## Which files
 
@@ -118,6 +153,7 @@ terminal, unless `NO_COLOR` is set.
 
 | option | effect |
 |---|---|
+| `--bwlimit RATE` | send at most this much [per second](#using-only-a-part-of-the-line) |
 | `--compress-level N` | zstd level, default 3; `0` or `--no-compress` disables |
 | `-j N`, `--jobs N` | files and segments in flight, default 8 |
 | `--connections N` | parallel connections, default 4; [twice as many](how-it-works.md#several-connections) over TCP |
@@ -130,6 +166,22 @@ rarely a reason to disable it.
 If a connection breaks, dsync connects again and goes on. If dsync itself is
 stopped, large files that are not complete stay next to their destination as
 `.dsync-part` files, and the same command continues them.
+
+### Using only a part of the line
+
+```sh
+dsync --bwlimit 5M ./videos/ s3://bucket/videos/
+```
+
+`--bwlimit` limits the contents of files to so many bytes per second, for all connections
+together. `K`, `M` and `G` are the KiB, MiB and GiB that dsync shows; `KB`, `MB` and `GB`
+are powers of 1000. `0` means no limit. Lines are often sold in Mbit/s: divide by 8, so
+that `--bwlimit 5M` is about 42 Mbit/s.
+
+It applies to everything that is copied, also between two directories on one computer.
+In both directions, it applies to each of them. File lists, hashes and the overhead of the
+connections come on top, and so does what the storage copies itself from S3 to S3.
+`dsync probe` ignores it.
 
 ## Both directions
 

@@ -88,6 +88,10 @@ What to copy:
   -n, --dry-run            show what would be done, change nothing
   -c, --checksum           compare file contents, not size and mtime
       --delete             delete destination files missing from the source
+      --max-delete N       if more files than N would be deleted, delete none
+      --backup-dir DIR     move files that are replaced or deleted to DIR at the
+                           destination. A relative DIR, such as .old/monday, is
+                           inside of it; all of .old is left alone then
       --ignore PATTERN     skip matching paths (repeatable; *, **, ?). A pattern
                            with a / starts at the top, others match at any
                            depth. Also --exclude and --ignore-path
@@ -114,6 +118,8 @@ Output:
                            or the error
 
 Transfer:
+      --bwlimit RATE       send at most this much per second, such as 500K, 20M or
+                           1.5G; 0 for no limit
       --compress-level N   zstd level (default 3, 0 disables)
       --no-compress        same as --compress-level 0
   -j, --jobs N             files transferred in parallel (default 8)
@@ -233,8 +239,10 @@ impl Args {
 /// Long options that take a value, with the name of the setting.
 const WITH_VALUE: &[(&str, &str)] = &[
     ("after", "since"),
+    ("backup-dir", "backup-dir"),
     ("bearer", "bearer"),
     ("before", "before"),
+    ("bwlimit", "bwlimit"),
     ("cc", "cc"),
     ("compress-level", "compress-level"),
     ("connections", "connections"),
@@ -248,6 +256,7 @@ const WITH_VALUE: &[(&str, &str)] = &[
     ("ignore-path", "exclude"),
     ("ignore-regex", "exclude-regex"),
     ("jobs", "jobs"),
+    ("max-delete", "max-delete"),
     ("port", "port"),
     ("prefer", "prefer"),
     ("remote-dsync", "remote-dsync"),

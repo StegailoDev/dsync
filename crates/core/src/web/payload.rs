@@ -7,6 +7,7 @@
 use super::hash::Hasher;
 use crate::chunk::read_at;
 use crate::error::Result;
+use crate::limit::Limiter;
 use crate::stats::Stats;
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::time::Sleep;
 
 /// Bytes handed over at once.
 const PIECE: u64 = 256 << 10;
@@ -29,6 +31,7 @@ pub struct Contents {
     stats: Option<Arc<Stats>>,
     /// Bytes that the current attempt has sent.
     taken: Arc<AtomicU64>,
+    limit: Arc<Limiter>,
 }
 
 #[derive(Clone)]
@@ -82,6 +85,14 @@ impl Contents {
     pub fn counted(self, stats: &Arc<Stats>) -> Self {
         Self {
             stats: Some(stats.clone()),
+            ..self.limited(stats)
+        }
+    }
+
+    /// Not faster than the user allows.
+    pub fn limited(self, stats: &Stats) -> Self {
+        Self {
+            limit: stats.up.clone(),
             ..self
         }
     }
@@ -120,7 +131,7 @@ impl Contents {
                 next: None,
             }),
         };
-        Payload { source, progress }
+        Payload::new(source, progress, self.limit.clone())
     }
 }
 
@@ -203,6 +214,13 @@ impl Drop for Attempt {
 pub struct Payload {
     source: Source,
     progress: Arc<Progress>,
+    limit: Arc<Limiter>,
+    /// Read, but not handed over yet.
+    held: Bytes,
+    /// Its next piece has got a turn.
+    has_turn: bool,
+    /// Until that comes.
+    pause: Option<Pin<Box<Sleep>>>,
 }
 
 enum Source {
@@ -237,6 +255,17 @@ impl Default for Payload {
 }
 
 impl Payload {
+    fn new(source: Source, progress: Arc<Progress>, limit: Arc<Limiter>) -> Self {
+        Self {
+            source,
+            progress,
+            limit,
+            held: Bytes::new(),
+            has_turn: false,
+            pause: None,
+        }
+    }
+
     /// Passes on `len` bytes. They may have an `expected` hash.
     pub fn passing(
         body: Incoming,
@@ -245,15 +274,14 @@ impl Payload {
         expected: Option<[u8; 32]>,
         stats: &Arc<Stats>,
     ) -> Self {
-        Self {
-            source: Source::Passing(Passing {
-                body,
-                left: len,
-                hasher,
-                expected,
-            }),
-            progress: Progress::new(Some(stats.clone()), Arc::default()),
-        }
+        let source = Source::Passing(Passing {
+            body,
+            left: len,
+            hasher,
+            expected,
+        });
+        let progress = Progress::new(Some(stats.clone()), Arc::default());
+        Self::new(source, progress, stats.up.clone())
     }
 
     pub fn progress(&self) -> Arc<Progress> {
@@ -269,11 +297,12 @@ impl Payload {
 
     /// Bytes that are still to be sent.
     pub fn left(&self) -> u64 {
-        match &self.source {
+        let source = match &self.source {
             Source::Memory(data) => data.len() as u64,
             Source::File(reading) => reading.range.len - reading.at,
             Source::Passing(passing) => passing.left,
-        }
+        };
+        source + self.held.len() as u64
     }
 }
 
@@ -363,25 +392,38 @@ impl Body for Payload {
         if this.progress.over.load(Relaxed) {
             return Poll::Ready(Some(Err(io::ErrorKind::Interrupted.into())));
         }
-        let piece = match &mut this.source {
-            Source::Memory(data) if data.is_empty() => None,
-            Source::Memory(data) => Some(Ok(data.split_to(data.len().min(PIECE as usize)))),
-            Source::File(reading) => ready!(reading.poll(cx)),
-            Source::Passing(passing) => ready!(passing.poll(cx, &this.progress)),
-        };
-        Poll::Ready(piece.map(|piece| match piece {
-            Ok(data) => {
-                this.progress.take(data.len() as u64);
-                Ok(Frame::data(data))
-            }
-            Err(e) => {
-                let gone = [io::ErrorKind::InvalidData, io::ErrorKind::UnexpectedEof];
-                if gone.contains(&e.kind()) {
-                    this.progress.changed.store(true, Relaxed);
+        while this.held.is_empty() {
+            let piece = match &mut this.source {
+                Source::Memory(data) if data.is_empty() => None,
+                Source::Memory(data) => Some(Ok(data.split_to(data.len().min(PIECE as usize)))),
+                Source::File(reading) => ready!(reading.poll(cx)),
+                Source::Passing(passing) => ready!(passing.poll(cx, &this.progress)),
+            };
+            match piece {
+                Some(Ok(data)) => this.held = data,
+                Some(Err(e)) => {
+                    let gone = [io::ErrorKind::InvalidData, io::ErrorKind::UnexpectedEof];
+                    if gone.contains(&e.kind()) {
+                        this.progress.changed.store(true, Relaxed);
+                    }
+                    return Poll::Ready(Some(Err(e)));
                 }
-                Err(e)
+                None => return Poll::Ready(None),
             }
-        }))
+        }
+        let len = this.held.len().min(this.limit.piece());
+        if !std::mem::replace(&mut this.has_turn, true) {
+            let turn = this.limit.turn(len);
+            let sleep = turn.map(|turn| tokio::time::sleep_until(turn.into()));
+            this.pause = sleep.map(Box::pin);
+        }
+        if let Some(pause) = &mut this.pause {
+            ready!(pause.as_mut().poll(cx));
+        }
+        this.pause = None;
+        this.has_turn = false;
+        this.progress.take(len as u64);
+        Poll::Ready(Some(Ok(Frame::data(this.held.split_to(len)))))
     }
 
     fn is_end_stream(&self) -> bool {

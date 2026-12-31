@@ -117,11 +117,17 @@ their hashes. After an interruption, dsync checks them and asks only for the res
 
 This also means that updating a file needs free space for a second copy of it.
 
+With `--backup-dir`, the old version gets a second name in that directory, a hard link,
+before the new one is renamed over it. So the file is there at every moment, and keeping
+it takes no time. Where hard links are not possible, it is copied. In S3, the storage
+copies the old object first.
+
 ## Versions
 
 Both sides say which version of the protocol and which features they know, and
-use what they have in common. dsync 0.3 works together with 0.2. What only one
-of them knows is left out, or refused with a message, such as `watch`.
+use what they have in common. Every version works together with 0.2 and later.
+What only one of them knows is left out, or refused with a message, such as
+`watch`.
 
 ## Security
 
@@ -131,4 +137,5 @@ of them knows is left out, or refused with a message, such as `watch`.
   line, where other users of the machine could see it.
 * Over SSH, the remote process has the permissions of the SSH user.
 * A daemon resolves client paths below its root and rejects `..`.
-* The destination does not write through symlinks inside the tree it receives.
+* The destination does not write through symlinks inside the tree it receives, or in
+  the backup directory.

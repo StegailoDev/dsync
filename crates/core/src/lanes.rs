@@ -209,8 +209,8 @@ impl Lanes {
     }
 
     /// On a session over UDP: waits for tunnels, tries them, and decides which
-    /// lanes to use from then on.
-    pub async fn choose_path(&self) {
+    /// lanes to use from then on. If UDP is as fast as the user allows, it stays.
+    pub async fn choose_path(&self, limit: Option<u64>) {
         if self.tunnels() > 0 {
             return;
         }
@@ -225,6 +225,9 @@ impl Lanes {
             if self.tunnels() != tunnels {
                 (tunnels, ticks) = (self.tunnels(), 0);
             }
+        }
+        if limit.is_some_and(|limit| over_udp.best as f64 >= 0.9 * limit as f64) {
+            return;
         }
         self.change_to(true).await;
         tokio::time::sleep(WARM_UP - FINISH).await;

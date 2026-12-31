@@ -587,6 +587,49 @@ impl FtpSite {
 }
 
 #[test]
+fn keeps_and_waits_when_loading_from_the_web() {
+    let t = TempDir::new("web-backup");
+    let data = noise(6 << 20);
+    let (mut cfg, _) = config();
+    cfg.set("backup-dir", "old").unwrap();
+    cfg.set("bwlimit", "4M").unwrap();
+    // In one piece and in several.
+    for ranges in [false, true] {
+        let mut site = Site::new(data.clone());
+        site.ranges = ranges;
+        let (_site, url) = site.start();
+        fs::create_dir_all(t.arg("in")).unwrap();
+        fs::write(t.arg("in/big file.bin"), "before").unwrap();
+        let r = dsync::sync(&url, &t.arg("in/"), &cfg).unwrap();
+        assert_eq!(r.errors(), 0);
+        let time = r.elapsed.as_secs_f64();
+        // What arrives last has arrived when its turn comes.
+        assert!((1.0..5.0).contains(&time), "{time}");
+        assert!(fs::read(t.arg("in/big file.bin")).unwrap() == data);
+        assert_eq!(fs::read(t.arg("in/old/big file.bin")).unwrap(), b"before");
+        fs::remove_dir_all(t.arg("in")).unwrap();
+    }
+    let url = FtpSite {
+        files: vec![("home/pub/a", b"new".to_vec())],
+        mlsd: true,
+        login: Duration::ZERO,
+        limit: 100,
+        open: AtomicUsize::new(0),
+    }
+    .start();
+    fs::create_dir_all(t.arg("dst")).unwrap();
+    fs::write(t.arg("dst/a"), "before").unwrap();
+    fs::write(t.arg("dst/b"), "gone").unwrap();
+    cfg.set("delete", "true").unwrap();
+    for _ in 0..2 {
+        let r = dsync::sync(&format!("{url}/pub/"), &t.arg("dst"), &cfg).unwrap();
+        assert_eq!(r.errors(), 0);
+    }
+    assert_eq!(fs::read(t.arg("dst/old/a")).unwrap(), b"before");
+    assert_eq!(fs::read(t.arg("dst/old/b")).unwrap(), b"gone");
+}
+
+#[test]
 fn copies_directories_from_ftp() {
     let big = noise(20 << 20);
     for (mlsd, limit) in [(true, 100), (false, 3)] {
@@ -872,6 +915,148 @@ fn lists_and_removes_files_in_s3() {
     for place in [&place, &format!("{place}-other")] {
         dsync::sync(&t.arg("src/"), place, &delete).unwrap();
         assert!(paths(place, &cfg).is_empty());
+    }
+}
+
+#[test]
+#[ignore = "needs a storage in DSYNC_TEST_S3"]
+fn protects_what_is_in_s3() {
+    let t = TempDir::new("s3-protect");
+    let place = std::env::var("DSYNC_TEST_S3").unwrap();
+    let test = format!("dsync-protect-{}", std::process::id());
+    let place = |name: &str| format!("{place}/{test}/{name}/");
+    let src = t.arg("src/");
+    let write = |path: &str, data: &[u8]| {
+        let path = src.clone() + path;
+        fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    };
+    let run = |from: &str, to: &str, options: &[(&str, &str)]| {
+        let (mut cfg, _) = config();
+        cfg.set("delete", "true").unwrap();
+        for (name, value) in options {
+            cfg.set(name, value).unwrap();
+        }
+        let r = dsync::sync(from, to, &cfg)?;
+        let r = (
+            r.receiver.files_transferred,
+            r.receiver.files_deleted,
+            r.errors(),
+        );
+        Ok::<_, dsync::Error>(r)
+    };
+    let mut big = noise(20 << 20);
+    let old = big.clone();
+    for (name, data) in [
+        ("big", &big[..]),
+        ("middle", &big[..3 << 20]),
+        ("a/x", b"x"),
+    ] {
+        write(name, data);
+    }
+    write("a/y &я", b"y");
+    let (up, copy) = (place("up"), place("copy"));
+    assert_eq!(run(&src, &up, &[]).unwrap(), (4, 0, 0));
+    assert_eq!(run(&up, &copy, &[]).unwrap(), (4, 0, 0));
+
+    big[0] ^= 1;
+    write("big", &big);
+    write("middle", &big[..3 << 20]);
+    fs::remove_dir_all(t.arg("src/a")).unwrap();
+    // Everything else is done if that is too much, except in both directions.
+    for dry_run in ["true", "false"] {
+        let options = [
+            ("max-delete", "1"),
+            ("backup-dir", ".old"),
+            ("dry-run", dry_run),
+        ];
+        assert_eq!(run(&src, &up, &options).unwrap(), (2, 0, 1));
+    }
+    let kept = [("backup-dir", ".old"), ("max-delete", "2")];
+    assert_eq!(run(&src, &up, &kept).unwrap(), (0, 2, 0));
+    let two_way = [
+        ("two-way", "true"),
+        ("max-delete", "1"),
+        ("delete", "false"),
+    ];
+    // Too much on one side already.
+    let both = |most| {
+        [
+            ("two-way", "true"),
+            ("backup-dir", ".old"),
+            ("max-delete", most),
+        ]
+    };
+    let e = run(&up, &copy, &both("1")).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "{e}");
+    assert_eq!(run(&up, &copy, &both("2")).unwrap(), (2, 2, 0));
+    let absolute = format!("/{test}/old/1");
+    fs::create_dir_all(t.arg("check")).unwrap();
+    let check = |kept: &str| {
+        let _ = fs::remove_dir_all(t.arg("check"));
+        assert_eq!(run(&place(kept), &t.arg("check"), &[]).unwrap().2, 0);
+        assert!(fs::read(t.arg("check/big")).unwrap() == old);
+        assert!(fs::read(t.arg("check/middle")).unwrap() == old[..3 << 20]);
+        assert_eq!(fs::read(t.arg("check/a/x")).unwrap(), b"x");
+        assert_eq!(fs::read(t.arg("check/a/y &я")).unwrap(), b"y");
+    };
+    check("up/.old");
+    check("copy/.old");
+
+    // From one place to the other.
+    let other = place("other");
+    assert_eq!(run(&t.arg("check/"), &other, &[]).unwrap(), (4, 0, 0));
+    let first = place("first");
+    assert_eq!(run(&src, &first, &[]).unwrap(), (2, 0, 0));
+    let options = [("max-delete", "1"), ("backup-dir", &absolute[..])];
+    assert_eq!(run(&first, &other, &options).unwrap(), (2, 0, 1));
+    let options = [("max-delete", "2"), ("backup-dir", &absolute[..])];
+    assert_eq!(run(&first, &other, &options).unwrap(), (0, 2, 0));
+    check("old/1");
+    let overlap = [("backup-dir", &format!("/{test}")[..])];
+    for from in [&src, &first] {
+        let e = run(from, &other, &overlap).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Usage, "{e}");
+    }
+
+    // Both directions: this deletes on the second side.
+    assert_eq!(run(&first, &other, &two_way).unwrap(), (0, 0, 0));
+    fs::remove_file(t.arg("src/middle")).unwrap();
+    assert_eq!(run(&src, &first, &[]).unwrap(), (0, 1, 0));
+    let none = [
+        ("two-way", "true"),
+        ("max-delete", "0"),
+        ("delete", "false"),
+    ];
+    assert_eq!(
+        run(&first, &other, &none).unwrap_err().kind(),
+        ErrorKind::Conflict
+    );
+    let kept = [
+        ("two-way", "true"),
+        ("delete", "false"),
+        ("backup-dir", ".old"),
+    ];
+    assert_eq!(run(&first, &other, &kept).unwrap(), (0, 1, 0));
+    assert_eq!(run(&first, &other, &kept).unwrap(), (0, 0, 0));
+
+    // Not too fast, whichever way it goes.
+    let started = |from: &str, to: &str| {
+        let start = Instant::now();
+        assert_eq!(run(from, to, &[("bwlimit", "10M")]).unwrap().2, 0);
+        start.elapsed().as_secs_f64()
+    };
+    let times = [
+        started(&src, &place("slow")),
+        started(&place("slow"), &t.arg("slow")),
+    ];
+    assert!(times.iter().all(|t| (1.7..8.0).contains(t)), "{times:?}");
+    assert!(fs::read(t.arg("slow/big")).unwrap() == big);
+
+    fs::remove_dir_all(&src).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    for name in ["up", "copy", "other", "first", "old", "slow"] {
+        run(&src, &place(name), &[]).unwrap();
     }
 }
 

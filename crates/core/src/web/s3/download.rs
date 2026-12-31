@@ -27,7 +27,7 @@ const EXACT: i64 = 1_000;
 pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>) -> Result<usize> {
     let s3 = Arc::new(S3::new(place.clone(), cfg)?);
     let root = PathBuf::from(if dst.is_empty() { "." } else { dst });
-    let count = cfg.web_connections.unwrap_or(REQUESTS);
+    let count = cfg.requests(REQUESTS);
     let key = place.key.trim_end_matches('/');
     let whole = key.is_empty() || place.key.ends_with('/');
     if is_new(&root) {
@@ -66,7 +66,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     );
     pool.start_with(REQUESTS);
     if cfg.web_connections.is_none() {
-        pool.allow_for_small(REQUESTS_FOR_SMALL);
+        pool.allow_for_small(cfg.requests(REQUESTS_FOR_SMALL));
     }
     let tree = Tree::new(&root, cfg, stats.clone(), pool.clone())?;
     let loading = {
@@ -82,7 +82,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         base,
         exists: HashSet::new(),
         checksum: cfg.options.checksum,
-        questions: cfg.web_connections.unwrap_or(REQUESTS_FOR_SMALL),
+        questions: cfg.requests(REQUESTS_FOR_SMALL),
     };
     let mut page = first;
     let listed = loop {
@@ -293,7 +293,7 @@ async fn one(
     tree.file(file);
     stats.list_done.store(true, Relaxed);
     pool.close();
-    let count = cfg.web_connections.unwrap_or(REQUESTS);
+    let count = cfg.requests(REQUESTS);
     pool.run(count.min(Pool::useful(object.size)), None).await?;
     tree.finish(true);
     // Its parts make later uploads of the file faster.

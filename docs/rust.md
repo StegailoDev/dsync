@@ -49,7 +49,8 @@ fn main() -> Result<(), dsync::Error> {
 
 ## Files at one place
 
-`options.delete` makes the destination the same as the source. To keep more there
+`options.delete` makes the destination the same as the source. `options.backup_dir` and
+`options.max_delete` [protect](cli.md#not-losing-anything) what is there. To keep more there
 than here, copy without it, and remove what is too old yourself:
 
 ```rust

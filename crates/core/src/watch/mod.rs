@@ -17,6 +17,7 @@ use crate::event::{self, Event, Events};
 use crate::lanes::first;
 use crate::proto::*;
 use crate::receiver::{DataStreams, Round, run_receiver};
+use crate::removal::{self, Removal};
 use crate::sender::{MEANTIME, Source, run_sender};
 use crate::session::{Config, Location, Report, Session};
 use crate::stats::{Stats, report_progress};
@@ -58,6 +59,7 @@ pub async fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
         misuse!("watching cannot be tried without changing anything; see --two-way");
     }
     crate::session::check_login(&src, Some(&dst), cfg)?;
+    let cfg = &removal::prepare(cfg)?;
     match (&src, &dst) {
         (Location::Web(_), _) | (_, Location::Web(_)) => misuse!("web servers cannot be watched"),
         (Location::S3(_), _) | (_, Location::S3(_)) => places::watch(&src, &dst, cfg).await,
@@ -110,6 +112,13 @@ enum Stop {
     Lost(Error, bool),
 }
 
+/// Once it has worked, whatever fails does so because of the connection.
+impl From<Error> for Stop {
+    fn from(e: Error) -> Self {
+        Self::Lost(e, true)
+    }
+}
+
 struct Engine<'a> {
     cfg: &'a Config,
     once: bool,
@@ -158,6 +167,7 @@ struct Live {
     /// The same for what has not worked before.
     again: [Events; 2],
     rounds: AtomicU64,
+    removal: Arc<Removal>,
     /// Ends with the session.
     _tasks: tokio::task::JoinSet<()>,
 }
@@ -209,7 +219,7 @@ impl<'a> Engine<'a> {
             under_way: HashMap::new(),
             unmovable: HashSet::new(),
             started: Instant::now(),
-            stats: Arc::new(Stats::default()),
+            stats: Arc::new(Stats::new(&cfg.options)),
             deleted: 0,
             net: [0; 3],
             rtt: Duration::ZERO,
@@ -247,6 +257,7 @@ impl<'a> Engine<'a> {
         // Times and sizes tell what has changed, and deletions are asked for.
         cfg.options.checksum = false;
         cfg.options.delete = false;
+        cfg.options.max_delete = None;
         let stats = self.stats.clone();
         let session = Session::start(&self.remote, Role::Watch, flags, &cfg, stats)
             .await
@@ -300,7 +311,7 @@ impl<'a> Engine<'a> {
     }
 
     async fn converse(&mut self, live: &mut Live) -> Result<(), Stop> {
-        let lost = |e| Stop::Lost(e, true);
+        let lost = Stop::from;
         self.now = Default::default();
         self.seen = [0; 2];
         for side in [LOCAL, REMOTE] {
@@ -329,7 +340,7 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                self.step(live, quiet).await.map_err(lost)?;
+                self.step(live, quiet).await?;
                 if self.cfg.options.dry_run {
                     return Ok(());
                 }
@@ -417,12 +428,17 @@ impl<'a> Engine<'a> {
     }
 
     /// Looks at the pending paths and does what is needed.
-    async fn step(&mut self, live: &mut Live, quiet: bool) -> Result<()> {
+    async fn step(&mut self, live: &mut Live, quiet: bool) -> Result<(), Stop> {
         let started = Instant::now();
         let before = self.stats.literal_bytes.load(Relaxed);
         let mut result = event::Synced::default();
         let mut plan = self.plan(live).await?;
         if self.cfg.options.dry_run {
+            if self.cfg.options.max_delete.is_some() {
+                // Files that only move are not deleted.
+                let work = self.work(&mut plan.clone(), live).await?;
+                self.check_deletes(&work)?;
+            }
             for from in [LOCAL, REMOTE] {
                 for path in &plan.copies[from] {
                     let name = self.name(from, path);
@@ -438,6 +454,7 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         let work = self.work(&mut plan, live).await?;
+        self.check_deletes(&work)?;
         self.apply(work, live, quiet, &mut result).await?;
 
         let events = match quiet {
@@ -492,6 +509,21 @@ impl<'a> Engine<'a> {
         result.elapsed = started.elapsed();
         if result.to_dst + result.to_src + result.deleted + result.moved > 0 {
             self.cfg.events.emit(Event::Synced(result));
+        }
+        Ok(())
+    }
+
+    /// Whether as many files may be deleted on each side.
+    fn check_deletes(&self, work: &[Work; 2]) -> Result<(), Stop> {
+        let Some(most) = self.cfg.options.max_delete else {
+            return Ok(());
+        };
+        for work in work {
+            let files = work.deletes.iter().filter(|(_, sig)| sig.kind != Kind::Dir);
+            let files = files.count() as u64;
+            if files > most {
+                return Err(Stop::Final(removal::too_many(files, most)));
+            }
         }
         Ok(())
     }
@@ -846,7 +878,7 @@ fn parts(mut work: Work) -> Vec<Work> {
     parts
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Plan {
     /// By the side they come from.
     copies: [BTreeSet<String>; 2],
@@ -859,6 +891,10 @@ struct Plan {
 impl Live {
     fn start(mut session: Session, engine: &Engine, cfg: &Config) -> Result<Self> {
         let events = cfg.events.clone();
+        let removal = match engine.writes(LOCAL) {
+            true => Removal::new(&engine.root, &cfg.options)?,
+            false => Removal::new(&engine.root, &Options::default())?,
+        };
         let (index, local) = Index::new(&engine.root, &cfg.options, events.clone())?;
         let mut tasks = tokio::task::JoinSet::new();
         {
@@ -896,7 +932,8 @@ impl Live {
             }
         });
         let lanes = session.lanes.clone();
-        tasks.spawn(async move { lanes.choose_path().await });
+        let limit = cfg.options.bwlimit;
+        tasks.spawn(async move { lanes.choose_path(limit).await });
         let told = Arc::new(Mutex::new(HashSet::new()));
         // Something else may be at work on the files. That only matters if it
         // does not go away.
@@ -926,6 +963,7 @@ impl Live {
             events: [events(LOCAL, false), events(REMOTE, false)],
             again: [events(LOCAL, true), events(REMOTE, true)],
             rounds: AtomicU64::new(1),
+            removal: Arc::new(removal),
             _tasks: tasks,
         })
     }
@@ -971,8 +1009,9 @@ impl Live {
     async fn apply(&self, side: usize, work: Work, events: &Events) -> Result<(Work, Done)> {
         if side == LOCAL {
             let (index, events) = (self.index.clone(), events.clone());
+            let removal = self.removal.clone();
             let run = move || {
-                let done = peer::apply(&index, &work, &events);
+                let done = peer::apply(&index, &work, &removal, &events);
                 (work, done)
             };
             return Ok(tokio::task::spawn_blocking(run).await?);

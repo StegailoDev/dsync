@@ -7,6 +7,7 @@ use super::auth::{Credentials, Settings, Signed, encode, sign};
 use super::{Known, Object, Place, REQUESTS_FOR_SMALL, for_all, missing, no_bucket, xml};
 use crate::error::{Error, Result};
 use crate::filter::Filter;
+use crate::limit::Limiter;
 use crate::partial::segment;
 use crate::session::Config;
 use crate::stats::Stats;
@@ -375,15 +376,15 @@ impl S3 {
     }
 
     /// Loads `len` bytes. Tries again if that may help.
-    pub async fn load(&self, call: Call<'_>, len: u64) -> Result<Bytes, Failure> {
-        let (_, body) = self.exchange(&call, Some(len)).await?;
+    pub async fn load(&self, call: Call<'_>, len: u64, limit: &Limiter) -> Result<Bytes, Failure> {
+        let (_, body) = self.exchange(&call, Some((len, limit))).await?;
         Ok(body.into())
     }
 
     async fn exchange(
         &self,
         call: &Call<'_>,
-        data: Option<u64>,
+        data: Option<(u64, &Limiter)>,
     ) -> Result<(HeaderMap, Vec<u8>), Failure> {
         let mut failures = 0;
         loop {
@@ -502,19 +503,27 @@ impl S3 {
         conn: &mut Conn,
         call: &Call<'_>,
         body: Payload,
-        data: Option<u64>,
+        data: Option<(u64, &Limiter)>,
     ) -> Result<Result<(HeaderMap, Vec<u8>), (Failure, bool)>> {
         let response = self.send_attempt(conn, call, body).await?;
         if !response.status().is_success() {
             return Ok(Err(self.failure(response).await));
         }
         let headers = response.headers().clone();
-        if let Some(len) = data {
-            let body = http::read_all(response.into_body(), len as usize).await?;
-            if body.len() as u64 != len {
-                return Err(err!("the answer is too short"));
+        if let Some((len, limit)) = data {
+            let mut body = response.into_body();
+            let mut data = Vec::with_capacity(len as usize);
+            while let Some(piece) = http::next_chunk(&mut body).await? {
+                limit.wait(piece.len()).await;
+                data.extend_from_slice(&piece);
+                if data.len() as u64 > len {
+                    break;
+                }
             }
-            return Ok(Ok((headers, body)));
+            if data.len() as u64 != len {
+                return Err(err!("the answer has the wrong size"));
+            }
+            return Ok(Ok((headers, data)));
         }
         let body = http::read_all(response.into_body(), ANSWER).await?;
         // Long operations answer before they know how they end.

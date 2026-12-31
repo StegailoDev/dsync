@@ -466,6 +466,32 @@ fn lists_and_removes_over_ssh() {
     assert!(!server_runs(&t));
 }
 
+#[test]
+fn protects_over_ssh() {
+    let t = TempDir::new("protect");
+    fs::create_dir_all(t.0.join("dst")).unwrap();
+    let remote = format!("me@test:{}", t.arg("dst"));
+    let sync = |version: &str, options: &[&str]| {
+        fs::write(t.0.join("src/a"), version).unwrap();
+        let mut command = t.command(options);
+        let place = [t.arg("src/"), remote.clone()];
+        command.arg("--delete").args(place).output().unwrap()
+    };
+    check(&sync("1", &[]));
+    fs::write(t.0.join("dst/extra"), "").unwrap();
+    let outside = t.arg("old");
+    let o = sync("2.", &["--backup-dir", &outside, "--max-delete=0"]);
+    assert_eq!(o.status.code(), Some(23));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nothing was deleted: 1 files"));
+    assert_eq!(fs::read(t.0.join("old/a")).unwrap(), b"1");
+    check(&sync("3..", &["--backup-dir=.old", "--max-delete", "1"]));
+    assert_eq!(fs::read(t.0.join("dst/.old/a")).unwrap(), b"2.");
+    assert!(t.0.join("dst/.old/extra").exists() && !t.0.join("dst/extra").exists());
+    let o = sync("4", &["--bwlimit", "1000"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("needs a unit"));
+}
+
 /// Both sides of a transfer need not have the same version. `DSYNC_OLD` is an
 /// older `dsync`, see checks.yml.
 #[test]
@@ -521,6 +547,37 @@ fn older_versions() {
             assert!(e.to_string().contains("0.4.3 or later"), "{e}");
         }
         fs::remove_file(t.0.join("src/keep")).unwrap();
+    }
+    if ["0.2.", "0.3.", "0.4."]
+        .iter()
+        .any(|v| is(&format!("dsync {v}")))
+    {
+        let src = format!("me@test:{}", t.arg("src"));
+        for (options, from, to) in [
+            (["--backup-dir", ".old"], &t.arg("src"), &remote),
+            (["--bwlimit", "10M"], &src, &t.arg("back")),
+        ] {
+            let mut command = t.command(&old_server);
+            let text = stdout(&command.args(options).args([from, to]).output().unwrap());
+            assert!(
+                text.contains("\"code\":\"incompatible\"") && text.contains("0.5 or later"),
+                "{text}"
+            );
+        }
+        // This side can do these by itself.
+        fs::create_dir_all(t.0.join("back/sub")).unwrap();
+        fs::write(t.0.join("back/sub/a.txt"), "before").unwrap();
+        for (options, from, to) in [
+            (["--backup-dir", ".old"], format!("{src}/"), t.arg("back")),
+            (["--bwlimit", "10M"], t.arg("src/"), remote.clone()),
+        ] {
+            let mut command = t.command(&old_server);
+            check(&command.args(options).args([from, to]).output().unwrap());
+        }
+        assert_eq!(
+            fs::read(t.0.join("back/.old/sub/a.txt")).unwrap(),
+            b"before"
+        );
     }
     // What it says about an error is passed on.
     let o = t
