@@ -3,6 +3,21 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
+## 0.5.1
+
+Works together with 0.2.0 and later on the other side. The gain is largest if both sides
+have 0.5.1.
+
+* **Less processor time** between two dsyncs, at the same speed or a higher one: about a
+  third less for data that does not compress, half for CSV files, and 60 % for many small
+  files, which also arrive sooner. See [the comparison](docs/benchmarks.md#051-and-050).
+* **Less memory**: large downloads from S3 take 50 MB instead of 130 MB, and a sender of
+  data that does not compress 50 MB instead of 70 MB.
+* The usual compression level tries whether level 1 is about as good as 3 for a kind of
+  file, and then uses that. For CSV files it is both faster and smaller. Any other
+  `--compress-level` is used as given.
+* The boundaries of chunks in large files are found faster, and are the same as before.
+
 ## 0.5.0
 
 Works together with 0.2.0 and later on the other side. An older dsync that would have to

@@ -17,7 +17,7 @@ name = "dsync"
 
 [dependencies]
 blake3 = "1"
-bytes = "1"
+bytes = "1.9"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http-body-util = "0.1"
@@ -25,7 +25,7 @@ hyper = { version = "1", default-features = false, features = ["client", "http1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 md-5 = "0.10"
 notify = "8"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 regex-lite = "0.1"
 ring = "0.17"

@@ -9,6 +9,7 @@ use crate::filter::Filter;
 use crate::lanes::{Lanes, first};
 use crate::meta::{self, Meta};
 use crate::partial::{self, SEGMENT, Temp};
+use crate::pool::{Buffer, Decompressor};
 use crate::proto::*;
 use crate::removal::{self, Removal};
 use crate::scan::{entry_from_meta, has_trailing_separator, join_safe};
@@ -16,7 +17,7 @@ use crate::sender::{MEANTIME, WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, h
 use crate::session::error_from;
 use crate::stats::Stats;
 use crate::watch::Sig;
-use crate::wire::{self, Dec, Frame, read_frame};
+use crate::wire::{self, Dec, Frame, read_block, read_frame};
 use crate::{ErrorKind, bail, err, gone};
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,9 @@ use std::sync::atomic::{
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+/// Files up to this size are received completely before they are written.
+const SMALL: u64 = 64 * 1024;
+const SMALL_FRAMES: usize = 4;
 /// Files smaller than this are always sent whole.
 const DELTA_MIN_SIZE: u64 = 64 * 1024;
 const MAX_DECOMPRESSED: usize = 8 * 1024 * 1024;
@@ -1008,7 +1012,7 @@ fn read_basis(file: &File, size: u64, bits: u8) -> Result<Basis> {
 }
 
 enum Msg {
-    Frame(u8, Vec<u8>),
+    Frame(u8, Buffer),
 }
 
 async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Result<Completion> {
@@ -1066,19 +1070,31 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
         .remove(&index)
         .ok_or_else(|| err!("sender sent an unrequested file: {rel}"))?;
 
-    let (tx, rx) = mpsc::channel::<Msg>(1);
+    // Of a small file, everything is there before a thread writes it.
+    let mut first = Vec::new();
+    let mut complete = false;
+    while size <= SMALL && first.len() < SMALL_FRAMES && !complete {
+        let Some((ty, frame)) = read_block(&mut stream).await.map_err(|e| e.context(&rel))? else {
+            break;
+        };
+        complete = ty == T_END || ty == T_FAIL;
+        first.push(Msg::Frame(ty, frame));
+    }
+    let (tx, rx) = mpsc::channel::<Msg>(first.len().max(1));
+    for msg in first {
+        let _ = tx.try_send(msg);
+    }
     let writer = {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
             write_file(rx, &mut planned, mode, meta, &shared, index).map(|c| (c, planned))
         })
     };
-    loop {
-        let mut frame = Vec::new();
-        match read_frame(&mut stream, &mut frame).await {
-            Ok(Some(ty)) => {
-                let last = ty == T_END || ty == T_FAIL;
-                if tx.send(Msg::Frame(ty, frame)).await.is_err() || last {
+    while !complete {
+        match read_block(&mut stream).await {
+            Ok(Some((ty, frame))) => {
+                complete = ty == T_END || ty == T_FAIL;
+                if tx.send(Msg::Frame(ty, frame)).await.is_err() {
                     break;
                 }
             }
@@ -1223,9 +1239,8 @@ async fn receive_segment(
             };
             let mut result = Ok(true);
             loop {
-                let mut frame = Vec::new();
-                match read_frame(&mut stream, &mut frame).await {
-                    Ok(Some(ty)) => {
+                match read_block(&mut stream).await {
+                    Ok(Some((ty, frame))) => {
                         let last = matches!(ty, T_END | T_FAIL | T_MOVED);
                         if tx.send(Msg::Frame(ty, frame)).await.is_err() || last {
                             break;
@@ -1317,7 +1332,7 @@ fn write_segment(
                 if pos + data.len() as u64 > len {
                     bail!("segment longer than announced");
                 }
-                write_at(tmp.file(), data, offset + pos)?;
+                tmp.write(data, offset + pos)?;
                 hasher.update(data);
                 pos += data.len() as u64;
                 payload_bytes += wire_len as u64;
@@ -1346,8 +1361,8 @@ fn write_segment(
 /// Turns DATA / DATA_Z payloads into raw bytes.
 #[derive(Default)]
 struct Inflater {
-    zstd: Option<zstd::bulk::Decompressor<'static>>,
-    out: Vec<u8>,
+    zstd: Decompressor,
+    out: Buffer,
 }
 
 impl Inflater {
@@ -1361,14 +1376,9 @@ impl Inflater {
         if raw_len > MAX_DECOMPRESSED {
             bail!("compressed block too large");
         }
-        let z = match self.zstd.as_mut() {
-            Some(z) => z,
-            None => self.zstd.insert(zstd::bulk::Decompressor::new()?),
-        };
-        self.out.clear();
-        self.out.reserve(raw_len);
+        self.out.resize(raw_len);
         let compressed = d.rest();
-        let n = z.decompress_to_buffer(compressed, &mut self.out)?;
+        let n = self.zstd.decompress(compressed, &mut self.out)?;
         if n != raw_len {
             bail!("corrupt compressed block");
         }
@@ -1442,7 +1452,7 @@ fn write_temp(
         match ty {
             T_DATA | T_DATA_Z => {
                 let (data, wire_len) = inflater.data(ty, &payload)?;
-                write_at(tmp.file(), data, pos)?;
+                tmp.write(data, pos)?;
                 pos += data.len() as u64;
                 if is_delta {
                     hasher.update(blake3::hash(data).as_bytes());
@@ -1511,16 +1521,26 @@ fn copy_chunks(
     stats: &Stats,
 ) -> Result<Vec<chunk::Hash>> {
     let copy = |chunks: &[Chunk], mut from: u64, mut pos: u64| -> Result<Vec<chunk::Hash>> {
-        let mut buf = Vec::new();
+        let mut buf = Buffer::default();
         let mut hashes = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let len = chunk.end - from;
-            buf.resize(len as usize, 0);
+        let mut rest = chunks;
+        while !rest.is_empty() {
+            // Many small ones at once.
+            let fit = rest.partition_point(|c| c.end - from <= chunk::READ as u64);
+            let (now, later) = rest.split_at(fit.max(1));
+            let len = now[now.len() - 1].end - from;
+            buf.resize(len as usize);
             read_at(old, &mut buf, from)?;
             write_at(new, &buf, pos)?;
-            hashes.push(*blake3::hash(&buf).as_bytes());
-            from = chunk.end;
+            let mut start = from;
+            for chunk in now {
+                let part = &buf[(start - from) as usize..(chunk.end - from) as usize];
+                hashes.push(*blake3::hash(part).as_bytes());
+                start = chunk.end;
+            }
+            from += len;
             pos += len;
+            rest = later;
             Stats::add(&stats.matched_bytes, len);
         }
         Ok(hashes)

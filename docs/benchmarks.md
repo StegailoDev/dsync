@@ -93,6 +93,23 @@ Memory at the peak, for new data:
 | s5cmd | 25 MB | 109 MB | 24 MB | 129 MB |
 | rclone | 85 MB | 99 MB | 77 MB | 97 MB |
 
+## 0.5.1 and 0.5.0
+
+Measured on 31 December 2026 on one Linux machine, between two network namespaces with a
+simulated line of 1 Gbit/s and a round trip of 20 ms, over UDP. The video and the CSV files
+had 256 MB here; *small* are 10,000 files of up to 9 KB. CPU time is that of both sides
+together.
+
+| | video, new | CSV, new | CSV, changed | small, new |
+|---|---|---|---|---|
+| time, 0.5.1 | 2.55 s | **0.95 s** | **0.33 s** | **0.69 s** |
+| time, 0.5.0 | 2.54 s | 0.99 s | 0.46 s | 0.98 s |
+| CPU time, 0.5.1 | **1.3 s** | **1.7 s** | **1.3 s** | **2.1 s** |
+| CPU time, 0.5.0 | 1.9 s | 3.3 s | 2.4 s | 5.6 s |
+
+Downloading the video from S3 took 2.5 s with both, with 50 MB of memory instead of 131 MB.
+The other tables on this page are from older versions.
+
 ## Downloads from the web
 
 The video through an HTTPS link of the same storage:

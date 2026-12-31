@@ -5,13 +5,15 @@ use crate::error::{Context, Error, Result};
 use crate::event::{Event, Events};
 use crate::filter::Filter;
 use crate::lanes::{Lanes, first};
+use crate::level::{Levels, kind};
 use crate::meta::Meta;
 use crate::partial::{self, SEGMENT};
+use crate::pool::{Buffer, Compressor};
 use crate::proto::*;
 use crate::scan::{SourceTree, join_safe, scan_source};
 use crate::session::error_from;
 use crate::stats::Stats;
-use crate::wire::{self, Dec, Frame, read_frame};
+use crate::wire::{self, Block, Dec, Frame, read_frame};
 use crate::{bail, err, gone};
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -26,6 +28,8 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 /// Raw bytes per data frame.
 pub const BLOCK: usize = 512 * 1024;
+/// Frames up to this size do not travel alone.
+const SMALL: usize = 16 << 10;
 /// Bytes that one reference stands for at most, roughly.
 const COPY: u64 = 32 << 20;
 const LIST_FRAME_BYTES: usize = 256 * 1024;
@@ -156,6 +160,7 @@ pub async fn run_sender(
     };
 
     lanes.allow(opts.jobs);
+    let levels = Arc::new(Levels::new(opts.compress_level));
     let mut tasks = tokio::task::JoinSet::new();
     let mut buf = Vec::new();
     let abs_path = |entry: &Entry| {
@@ -244,6 +249,7 @@ pub async fn run_sender(
                         abs: abs.clone(),
                         opts: opts.clone(),
                         stats: stats.clone(),
+                        levels: levels.clone(),
                     };
                     tasks.spawn(send_file(lanes.clone(), slot, job, events.clone()));
                 }
@@ -363,6 +369,7 @@ struct Job {
     abs: PathBuf,
     opts: Arc<Options>,
     stats: Arc<Stats>,
+    levels: Arc<Levels>,
 }
 
 /// What a stream added to the statistics.
@@ -473,20 +480,53 @@ struct Out<'a> {
     tx: &'a mpsc::Sender<Bytes>,
     stats: &'a Stats,
     sent: &'a Sent,
-    zstd: Option<zstd::bulk::Compressor<'static>>,
-    zbuf: Vec<u8>,
+    /// None if nothing is to be compressed.
+    level: Option<&'a Levels>,
+    kind: String,
+    zstd: Compressor,
+    /// Where compressed data goes first.
+    packed: [Buffer; 2],
     /// Blocks left to send uncompressed after an incompressible block.
     skip: u32,
+    /// What goes out with the next large frame or at the end.
+    small: Vec<u8>,
     /// The `FILE` header is out.
     started: bool,
 }
 
 impl Out<'_> {
+    /// Sends a small frame, together with what follows.
     fn send(&mut self, f: Frame) -> Result<()> {
         self.started = true;
+        self.small.extend_from_slice(&f.finish());
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self.small.is_empty() {
+            true => Ok(()),
+            false => {
+                let small = std::mem::take(&mut self.small);
+                self.send_now(small.into())
+            }
+        }
+    }
+
+    fn send_now(&mut self, bytes: Bytes) -> Result<()> {
         self.tx
-            .blocking_send(f.finish())
+            .blocking_send(bytes)
             .map_err(|_| gone!("connection closed"))
+    }
+
+    fn send_bytes(&mut self, frame: Bytes) -> Result<()> {
+        self.started = true;
+        // For a small file, one message has everything.
+        if frame.len() <= SMALL {
+            self.small.extend_from_slice(&frame);
+            return Ok(());
+        }
+        self.flush()?;
+        self.send_now(frame)
     }
 
     fn count(&self, total: &AtomicU64, sent: &AtomicU64, n: usize) {
@@ -494,32 +534,35 @@ impl Out<'_> {
         Stats::add(sent, n as u64);
     }
 
-    fn data(&mut self, data: &[u8]) -> Result<()> {
-        self.count(&self.stats.literal_bytes, &self.sent.literal, data.len());
-        if let Some(z) = self
-            .zstd
-            .as_mut()
-            .filter(|_| self.skip == 0 && data.len() >= 1024)
-        {
-            self.zbuf.clear();
-            self.zbuf
-                .reserve(zstd::zstd_safe::compress_bound(data.len()));
-            let n = z.compress_to_buffer(data, &mut self.zbuf)?;
-            if n < data.len() - data.len() / 32 {
-                let mut f = Frame::with_capacity(T_DATA_Z, n + 10);
-                f.var(data.len() as u64).raw(&self.zbuf[..n]);
+    /// Sends a block, compressed if that is of use. Returns it if it can be used
+    /// for the next one.
+    fn data(&mut self, mut block: Block) -> Result<Option<Block>> {
+        let data = block.payload();
+        let len = data.len();
+        self.count(&self.stats.literal_bytes, &self.sent.literal, len);
+        if let Some(levels) = self.level.filter(|_| self.skip == 0 && len >= 1024) {
+            let packed = levels.compress(&self.kind, data, &mut self.zstd, &mut self.packed)?;
+            if packed.len() < len - len / 32 {
+                let mut size = Frame::new(0);
+                size.var(len as u64);
+                let size = &size.finish()[5..];
+                let mut f = Block::new(T_DATA_Z, size.len() + packed.len());
+                let (head, body) = f.payload().split_at_mut(size.len());
+                head.copy_from_slice(size);
+                body.copy_from_slice(packed);
+                let n = packed.len();
                 self.count(&self.stats.payload_bytes, &self.sent.payload, n);
-                return self.send(f);
+                self.send_bytes(f.finish())?;
+                return Ok(Some(block));
             }
             // Incompressible (media, archives): stop trying for a while.
             self.skip = 16;
         } else if self.skip > 0 {
             self.skip -= 1;
         }
-        let mut f = Frame::with_capacity(T_DATA, data.len());
-        f.raw(data);
-        self.count(&self.stats.payload_bytes, &self.sent.payload, data.len());
-        self.send(f)
+        self.count(&self.stats.payload_bytes, &self.sent.payload, len);
+        self.send_bytes(block.finish())?;
+        Ok(None)
     }
 }
 
@@ -533,6 +576,7 @@ fn produce(job: &Job, sent: &Sent, tx: &mpsc::Sender<Bytes>) -> Result<bool> {
         abs,
         opts,
         stats,
+        levels,
         ..
     } = job;
     let part = *part;
@@ -540,20 +584,16 @@ fn produce(job: &Job, sent: &Sent, tx: &mpsc::Sender<Bytes>) -> Result<bool> {
         tx,
         stats,
         sent,
-        zstd: if opts.compress_level != 0 {
-            let mut z = zstd::bulk::Compressor::new(opts.compress_level)?;
-            // Blocks are compressed independently: a window larger than a
-            // block only costs memory.
-            z.set_parameter(zstd::zstd_safe::CParameter::WindowLog(19))?;
-            Some(z)
-        } else {
-            None
-        },
-        zbuf: Vec::new(),
+        level: (opts.compress_level != 0).then_some(levels),
+        kind: kind(rel),
+        zstd: Compressor::default(),
+        packed: Default::default(),
         skip: 0,
+        small: Vec::new(),
         started: false,
     };
     let result = produce_inner(want, part, rel, abs, &mut out);
+    let result = result.and_then(|sent| out.flush().map(|()| sent));
     match result {
         Ok(false) => {
             Stats::add(&stats.files_unchanged, 1);
@@ -576,6 +616,7 @@ fn produce(job: &Job, sent: &Sent, tx: &mpsc::Sender<Bytes>) -> Result<bool> {
             let mut f = Frame::new(T_FAIL);
             f.str(e.message());
             out.send(f)?;
+            out.flush()?;
             Ok(false)
         }
     }
@@ -634,7 +675,8 @@ fn produce_inner(
         None => {
             let mut hasher = blake3::Hasher::new();
             out.send(header(MODE_FULL))?;
-            let mut buf = vec![0u8; BLOCK];
+            let mut spare = None;
+            let mut sent = 0;
             let mut reader: Box<dyn std::io::Read> = if part.count > 1 {
                 file.seek(SeekFrom::Start(part.offset))?;
                 Box::new(std::io::Read::take(&mut file, part.len))
@@ -642,17 +684,29 @@ fn produce_inner(
                 Box::new(&mut file)
             };
             loop {
-                let n = chunk::read_full(&mut reader, &mut buf)?;
-                if n == 0 {
+                // One more to see that this is the end. The file may have grown.
+                let size = match part.len.checked_sub(sent) {
+                    Some(rest) => (rest + 1).min(BLOCK as u64) as usize,
+                    None => BLOCK,
+                };
+                let mut block = spare.take().unwrap_or_else(|| Block::new(T_DATA, size));
+                block.set_len(size);
+                let n = chunk::read_full(&mut reader, block.payload())?;
+                if n > 0 {
+                    block.set_len(n);
+                    sent += n as u64;
+                    hasher.update(block.payload());
+                    spare = out.data(block)?;
+                }
+                if n < size {
                     break;
                 }
-                hasher.update(&buf[..n]);
-                out.data(&buf[..n])?;
             }
             hasher.finalize()
         }
         Some((bits, hashes)) => {
             out.send(header(MODE_DELTA))?;
+            out.flush()?;
             let hashes = hashes.lock().expect("signature lock");
             let mut delta = Delta::new(&file, Known::new(&hashes), out);
             chunk::scan(&file, meta.len(), *bits, None, |c| delta.chunk(c))?;
@@ -667,7 +721,7 @@ fn produce_inner(
 
 pub fn hash_reader(reader: &mut impl std::io::Read) -> Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = Buffer::new(chunk::READ);
     loop {
         let n = chunk::read_full(reader, &mut buf)?;
         if n == 0 {
@@ -746,7 +800,7 @@ struct Delta<'a, 'o> {
     copy_bytes: u64,
     /// Hash of the hashes, see `MODE_DELTA`.
     hasher: blake3::Hasher,
-    buf: Vec<u8>,
+    spare: Option<Block>,
 }
 
 impl<'a, 'o> Delta<'a, 'o> {
@@ -760,7 +814,7 @@ impl<'a, 'o> Delta<'a, 'o> {
             copy: (0, 0),
             copy_bytes: 0,
             hasher: blake3::Hasher::new(),
-            buf: Vec::new(),
+            spare: None,
         }
     }
 
@@ -800,6 +854,7 @@ impl<'a, 'o> Delta<'a, 'o> {
             let mut f = Frame::new(T_COPY);
             f.var(start as u64).var(count as u64);
             self.out.send(f)?;
+            self.out.flush()?;
             self.copy = (start + count, 0);
             self.copy_bytes = 0;
         }
@@ -809,10 +864,12 @@ impl<'a, 'o> Delta<'a, 'o> {
     fn flush_literal(&mut self) -> Result<()> {
         while self.literal < self.pos {
             let n = (self.pos - self.literal).min(BLOCK as u64);
-            self.buf.resize(n as usize, 0);
-            chunk::read_at(self.file, &mut self.buf, self.literal)?;
-            self.hasher.update(blake3::hash(&self.buf).as_bytes());
-            self.out.data(&self.buf)?;
+            let block = self.spare.take();
+            let mut block = block.unwrap_or_else(|| Block::new(T_DATA, n as usize));
+            block.set_len(n as usize);
+            chunk::read_at(self.file, block.payload(), self.literal)?;
+            self.hasher.update(blake3::hash(block.payload()).as_bytes());
+            self.spare = self.out.data(block)?;
             self.literal += n;
         }
         Ok(())

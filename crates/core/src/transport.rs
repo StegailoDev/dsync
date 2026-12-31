@@ -107,7 +107,7 @@ pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig 
     // used for data actually buffered, not reserved up front.
     t.stream_receive_window(quinn::VarInt::from_u32(8 << 20));
     t.receive_window(quinn::VarInt::from_u32(16 << 20));
-    t.send_window(8 << 20);
+    t.send_window(crate::lanes::WINDOW.0);
     t.max_concurrent_uni_streams(quinn::VarInt::from_u32(256));
     t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(4));
     t.keep_alive_interval(Some(Duration::from_secs(5)));
@@ -115,6 +115,13 @@ pub fn transport_config(cc: Congestion, tunnel: bool) -> quinn::TransportConfig 
         quinn::IdleTimeout::try_from(Duration::from_secs(60)).expect("valid idle timeout"),
     ));
     t.initial_rtt(Duration::from_millis(100));
+    // The usual acknowledgement of every other packet takes both sides a good part of
+    // their processor time.
+    let mut acks = quinn::AckFrequencyConfig::default();
+    acks.ack_eliciting_threshold(quinn::VarInt::from_u32(10));
+    // For the last ones of a burst. Waiting longer slows the start down.
+    acks.max_ack_delay(Some(Duration::from_millis(2)));
+    t.ack_frequency_config(Some(acks));
     if tunnel {
         t.initial_mtu(crate::relay::TUNNEL_MTU);
         t.mtu_discovery_config(None);
@@ -358,8 +365,15 @@ pub fn endpoint(bind: SocketAddr, server: Option<quinn::ServerConfig>) -> Result
         quinn::EndpointConfig::default(),
         server,
         socket,
-        Arc::new(quinn::TokioRuntime),
+        runtime(),
     )?)
+}
+
+fn runtime() -> Arc<dyn quinn::Runtime> {
+    #[cfg(target_os = "linux")]
+    return Arc::new(crate::udp::LeanRuntime);
+    #[cfg(not(target_os = "linux"))]
+    Arc::new(quinn::TokioRuntime)
 }
 
 /// Binds a free port of `ports` (dual-stack where possible), if possible one

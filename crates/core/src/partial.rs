@@ -6,8 +6,9 @@
 //! log is not trusted: a segment counts only if it still has its hash, so a
 //! crash of the whole computer in between does no harm either.
 
-use crate::chunk::read_at;
+use crate::chunk::{READ, read_at, write_at};
 use crate::error::{Context, Result};
+use crate::pool::Buffer;
 use crate::{bail, err, meta};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -29,12 +30,27 @@ const RECORD: usize = 4 + 32;
 /// Threads that check what an earlier attempt left.
 const CHECKERS: usize = 8;
 
-/// Hash of a segment that starts at an offset.
-pub type HashOf = fn(&[u8], u64) -> [u8; 32];
+/// Reads a segment, given its offset and length, and returns its hash.
+pub type HashOf = fn(&File, u64, u64) -> Result<[u8; 32]>;
 
 /// For segments between two dsyncs.
-pub fn plain_hash(data: &[u8], _offset: u64) -> [u8; 32] {
-    *blake3::hash(data).as_bytes()
+pub fn plain_hash(file: &File, offset: u64, len: u64) -> Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    feed(&mut hasher, file, offset, len)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Hashes a part of a file.
+pub fn feed(hasher: &mut blake3::Hasher, file: &File, offset: u64, len: u64) -> Result<()> {
+    let mut buf = Buffer::new(len.min(READ as u64) as usize);
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(READ as u64) as usize;
+        read_at(file, &mut buf[..n], offset + done)?;
+        hasher.update(&buf[..n]);
+        done += n as u64;
+    }
+    Ok(())
 }
 
 /// A temporary file. Unless it is installed, it is deleted when dropped. One
@@ -43,6 +59,8 @@ pub struct Temp {
     path: PathBuf,
     file: Option<File>,
     log: Option<Log>,
+    /// Whose turn it is to write.
+    turn: Mutex<()>,
 }
 
 struct Log {
@@ -63,6 +81,7 @@ impl Temp {
             path,
             file: Some(file),
             log: None,
+            turn: Mutex::default(),
         })
     }
 
@@ -94,6 +113,7 @@ impl Temp {
                     segments: AtomicU64::new(0),
                     useless: AtomicBool::new(false),
                 }),
+                turn: Mutex::default(),
             },
             Err(_) => Self::new(target)?,
         };
@@ -124,6 +144,7 @@ impl Temp {
                 segments: AtomicU64::new(0),
                 useless: AtomicBool::new(false),
             }),
+            turn: Mutex::default(),
         };
         let valid = read.is_ok()
             && data.len() >= HEADER
@@ -168,6 +189,15 @@ impl Temp {
 
     pub fn file(&self) -> &File {
         self.file.as_ref().expect("open until dropped")
+    }
+
+    /// Writes a piece, also while others write theirs.
+    pub fn write(&self, data: &[u8], offset: u64) -> std::io::Result<()> {
+        // Linux does one of them at a time and lets the others wait with their
+        // processors busy. With this lock, they sleep.
+        let turn = cfg!(target_os = "linux").then_some(&self.turn);
+        let _turn = turn.map(|turn| turn.lock().expect("write lock"));
+        write_at(self.file(), data, offset)
     }
 
     fn allocate(&mut self, size: u64) -> Result<()> {
@@ -252,15 +282,12 @@ fn check(
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                let mut buf = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Relaxed);
                     let Some(hash) = hashes.get(i) else { return };
                     let Some(hash) = hash else { continue };
                     let (offset, len) = segment(size, segment_size, i as u64);
-                    buf.resize(len as usize, 0);
-                    let ok =
-                        read_at(file, &mut buf, offset).is_ok() && hash_of(&buf, offset) == *hash;
+                    let ok = hash_of(file, offset, len).is_ok_and(|found| found == *hash);
                     have[i].store(ok, Relaxed);
                 }
             });
@@ -352,7 +379,6 @@ fn target_name<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::write_at;
 
     #[test]
     fn continues_with_what_is_intact() {

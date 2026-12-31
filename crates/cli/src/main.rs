@@ -120,7 +120,8 @@ Output:
 Transfer:
       --bwlimit RATE       send at most this much per second, such as 500K, 20M or
                            1.5G; 0 for no limit
-      --compress-level N   zstd level (default 3, 0 disables)
+      --compress-level N   zstd level (default 3, or 1 where that is
+                           about as good; 0 disables)
       --no-compress        same as --compress-level 0
   -j, --jobs N             files transferred in parallel (default 8)
       --connections N      parallel connections per session (default 4)

@@ -10,11 +10,11 @@
 //! enough that connections are rarely given up.
 
 use super::digest::Digest;
-use super::hash::{Hashes, Units, from_units, hash_of_part, in_parallel, merge};
+use super::hash::{Hashes, Units, from_units, hash_part, in_parallel, merge};
 use super::http::Url;
 use super::s3::{self, Known};
 use super::source::{Body, Connection, Failure, Source};
-use crate::chunk::{read_at, write_at};
+use crate::chunk::read_at;
 use crate::err;
 use crate::error::{Error, Result};
 use crate::event::{Event, Events};
@@ -33,7 +33,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 /// Bytes written and hashed at once.
-const BUFFER: usize = 1 << 20;
+const BUFFER: usize = 256 << 10;
 /// A file has about this many segments, unless they get too small or large.
 const SEGMENTS: u64 = 512;
 /// How often idle connections look for something to do.
@@ -323,7 +323,7 @@ fn copy_from(
         while done < len {
             let n = (len - done).min(BUFFER as u64) as usize;
             read_at(&old, &mut buf[..n], from + done)?;
-            write_at(temp.file(), &buf[..n], offset + done)?;
+            temp.write(&buf[..n], offset + done)?;
             hasher.update(&buf[..n]);
             done += n as u64;
         }
@@ -550,7 +550,7 @@ impl Pool {
             }
             let count = size.div_ceil(segment) as usize;
             if count > 1 {
-                if let Some(rest) = Temp::resume(&target, size, segment, &identity, hash_of_part) {
+                if let Some(rest) = Temp::resume(&target, size, segment, &identity, hash_part) {
                     return Ok(rest);
                 }
                 let temp = Temp::resumable(&target, size, segment, &identity)?;
@@ -864,7 +864,7 @@ impl Cursor {
         let offset = self.pos - buf.len() as u64;
         self.writing = Some(tokio::task::spawn_blocking(move || {
             hasher.update(&buf);
-            let result = write_at(temp.file(), &buf, offset).map_err(Error::from);
+            let result = temp.write(&buf, offset).map_err(Error::from);
             drop(temp);
             (buf, hasher, result)
         }));

@@ -429,7 +429,7 @@ where
     let sender = match protocol {
         Protocol::Http1 => {
             let (sender, conn) = http1::Builder::new()
-                .max_buf_size(1 << 20)
+                .max_buf_size(512 << 10)
                 .handshake(io)
                 .await?;
             tokio::spawn(conn);

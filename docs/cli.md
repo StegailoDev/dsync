@@ -158,7 +158,7 @@ terminal, unless `NO_COLOR` is set.
 | option | effect |
 |---|---|
 | `--bwlimit RATE` | send at most this much [per second](#using-only-a-part-of-the-line) |
-| `--compress-level N` | zstd level, default 3; `0` or `--no-compress` disables |
+| `--compress-level N` | zstd level, default 3, or 1 where that is about as good; `0` or `--no-compress` disables |
 | `-j N`, `--jobs N` | files and segments in flight, default 8 |
 | `--connections N` | parallel connections, default 4; [twice as many](how-it-works.md#several-connections) over TCP |
 | `--cc cubic\|bbr` | congestion controller of direct connections |

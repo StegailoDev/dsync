@@ -8,6 +8,7 @@ use super::hash::Hasher;
 use crate::chunk::read_at;
 use crate::error::Result;
 use crate::limit::Limiter;
+use crate::pool::Buffer;
 use crate::stats::Stats;
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -246,7 +247,7 @@ struct Reading {
     next: Option<JoinHandle<Read>>,
 }
 
-type Read = io::Result<(Vec<u8>, Hasher)>;
+type Read = io::Result<(Buffer, Hasher)>;
 
 impl Default for Payload {
     fn default() -> Self {
@@ -314,7 +315,7 @@ impl Reading {
         };
         let (file, offset) = (self.range.file.clone(), self.range.offset + self.at);
         self.next = Some(spawn_blocking(move || {
-            let mut data = vec![0; len as usize];
+            let mut data = Buffer::new(len as usize);
             read_at(&file, &mut data, offset)?;
             hasher.update(&data);
             Ok((data, hasher))
@@ -342,7 +343,7 @@ impl Reading {
             // Without the last piece, the server takes nothing.
             return Poll::Ready(Some(Err(io::ErrorKind::InvalidData.into())));
         }
-        Poll::Ready(Some(Ok(data.into())))
+        Poll::Ready(Some(Ok(Bytes::from_owner(data))))
     }
 }
 

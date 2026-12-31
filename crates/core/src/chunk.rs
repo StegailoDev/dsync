@@ -14,9 +14,11 @@
 
 use crate::bail;
 use crate::error::Result;
+use crate::pool::Buffer;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const fn gear_table() -> [u64; 256] {
@@ -96,18 +98,20 @@ impl Chunker {
             };
             let part = &data[i..data.len().min(i + until - self.len)];
             let mut hash = self.hash;
-            let mut roll = |b: &u8| {
-                hash = (hash << 1).wrapping_add(GEAR[*b as usize]);
-                hash
-            };
             let found = match mask {
                 None => {
-                    part.iter().for_each(|b| {
-                        roll(b);
-                    });
+                    hash = roll(hash, part);
                     None
                 }
-                Some(mask) => part.iter().position(|b| roll(b) & mask == 0),
+                Some(mask) => {
+                    let clean = skip_clean(part, &mut hash, mask);
+                    let mut rest = part[clean..].iter();
+                    rest.position(|b| {
+                        hash = (hash << 1).wrapping_add(GEAR[*b as usize]);
+                        hash & mask == 0
+                    })
+                    .map(|at| clean + at)
+                }
             };
             let n = found.map_or(part.len(), |at| at + 1);
             self.hash = hash;
@@ -125,6 +129,50 @@ impl Chunker {
     pub fn pending(&self) -> usize {
         self.len
     }
+}
+
+fn roll(hash: u64, data: &[u8]) -> u64 {
+    data.iter()
+        .fold(hash, |h, b| (h << 1).wrapping_add(GEAR[*b as usize]))
+}
+
+/// Skips data without a boundary and returns how much. A boundary is where all bits of
+/// `mask`, which are the upper ones, are zero in the hash.
+///
+/// Every hash needs the one before it, so a processor cannot do much at once. But as
+/// only the last 64 bytes count, this can start at several places.
+fn skip_clean(data: &[u8], hash: &mut u64, mask: u64) -> usize {
+    const STRIPE: usize = 1024;
+    let limit = mask.wrapping_neg();
+    let mut done = 0;
+    for block in data.chunks_exact(4 * STRIPE) {
+        let (a, rest) = block.split_at(STRIPE);
+        let (b, rest) = rest.split_at(STRIPE);
+        let (c, d) = rest.split_at(STRIPE);
+        let before = |stripe: &[u8]| roll(0, &stripe[STRIPE - 64..]);
+        let mut hashes = [*hash, before(a), before(b), before(c)];
+        let mut lowest = u64::MAX;
+        let mut step = |hash: &mut u64, two: &[u8]| {
+            let (x, y) = (GEAR[two[0] as usize], GEAR[two[1] as usize]);
+            let first = (*hash << 1).wrapping_add(x);
+            *hash = (*hash << 2).wrapping_add((x << 1).wrapping_add(y));
+            lowest = lowest.min(first).min(*hash);
+        };
+        let ab = a.chunks_exact(2).zip(b.chunks_exact(2));
+        let cd = c.chunks_exact(2).zip(d.chunks_exact(2));
+        for ((a, b), (c, d)) in ab.zip(cd) {
+            step(&mut hashes[0], a);
+            step(&mut hashes[1], b);
+            step(&mut hashes[2], c);
+            step(&mut hashes[3], d);
+        }
+        if lowest < limit {
+            break;
+        }
+        *hash = hashes[3];
+        done += block.len();
+    }
+    done
 }
 
 pub type Hash = [u8; 32];
@@ -147,6 +195,8 @@ impl Chunk {
 /// What one thread scans at a time. Much larger than any chunk.
 const REGION: u64 = 64 << 20;
 const MAX_THREADS: usize = 8;
+/// What is read at once. Fits into the cache of a core.
+pub const READ: usize = 256 << 10;
 
 /// Cuts the first `size` bytes of `file` into chunks and passes them on in
 /// order. With `copy`, also writes what it reads to the same place there.
@@ -170,12 +220,13 @@ pub fn scan(
         return Ok(());
     }
     let next = AtomicU64::new(0);
+    let turn = Mutex::new(());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|s| {
         // Moved in here so that threads stop when this one is done early.
         let rx = rx;
         for _ in 0..threads {
-            let (tx, next) = (tx.clone(), &next);
+            let (tx, next, turn) = (tx.clone(), &next, &turn);
             s.spawn(move || {
                 loop {
                     let k = next.fetch_add(1, Relaxed);
@@ -185,6 +236,7 @@ pub fn scan(
                     let start = k * REGION;
                     let end = (start + REGION).min(size);
                     let mut cutter = Cutter::new(file, start, end, size, avg_bits, copy);
+                    cutter.turn = Some(turn);
                     let mut chunks = Vec::new();
                     let result = loop {
                         match cutter.next() {
@@ -241,9 +293,12 @@ pub fn scan(
 struct Cutter<'a> {
     file: &'a File,
     copy: Option<&'a File>,
+    /// Linux writes only one piece at a time to a file, and lets others wait
+    /// with their processors busy. With this lock, they sleep.
+    turn: Option<&'a Mutex<()>>,
     chunker: Chunker,
     hasher: blake3::Hasher,
-    buf: Vec<u8>,
+    buf: Buffer,
     /// The unused part of `buf`.
     at: usize,
     len: usize,
@@ -266,9 +321,10 @@ impl<'a> Cutter<'a> {
         Self {
             file,
             copy,
+            turn: None,
             chunker: Chunker::new(avg_bits),
             hasher: blake3::Hasher::new(),
-            buf: vec![0; (end - pos).min(1 << 20) as usize],
+            buf: Buffer::new((end - pos).min(READ as u64) as usize),
             at: 0,
             len: 0,
             pos,
@@ -289,6 +345,8 @@ impl<'a> Cutter<'a> {
                 }
                 read_at(self.file, &mut self.buf[..self.len], self.pos)?;
                 if let Some(copy) = self.copy {
+                    let turn = self.turn.filter(|_| cfg!(target_os = "linux"));
+                    let _turn = turn.map(|turn| turn.lock().expect("write lock"));
                     write_at(copy, &self.buf[..self.len], self.pos)?;
                 }
             }
@@ -390,6 +448,46 @@ mod tests {
         assert_eq!(avg_bits_for(100 << 20), 13);
         assert_eq!(avg_bits_for(5 << 30), 19);
         assert_eq!(avg_bits_for(u64::MAX), MAX_AVG_BITS);
+    }
+
+    /// As older versions do, whose chunks have to be the same.
+    fn plain_cuts(data: &[u8], bits: u8) -> Vec<usize> {
+        let c = Chunker::new(bits);
+        let (mut cuts, mut start) = (Vec::new(), 0);
+        let mut hash = 0u64;
+        for (i, b) in data.iter().enumerate() {
+            hash = (hash << 1).wrapping_add(GEAR[*b as usize]);
+            let len = i + 1 - start;
+            let mask = if len < c.avg { c.mask_s } else { c.mask_l };
+            if len >= c.min && hash & mask == 0 || len >= c.max {
+                cuts.push(i + 1);
+                (start, hash) = (i + 1, 0);
+            }
+        }
+        cuts
+    }
+
+    #[test]
+    fn stripes_miss_nothing() {
+        let mut data = pseudo_random(6 << 20, 5);
+        data[1 << 20..2 << 20].fill(7);
+        for (bits, piece) in [(13, 256 << 10), (13, 5_001), (15, 70_000), (18, 1 << 20)] {
+            let mut chunker = Chunker::new(bits);
+            let mut cuts = Vec::new();
+            for (k, piece_data) in data.chunks(piece).enumerate() {
+                let mut at = 0;
+                while let Some(n) = chunker.next_cut(&piece_data[at..]) {
+                    at += n;
+                    cuts.push(k * piece + at);
+                }
+            }
+            assert!(cuts.len() > 5);
+            assert_eq!(
+                cuts,
+                plain_cuts(&data, bits),
+                "{bits} bits, {piece} at once"
+            );
+        }
     }
 
     fn temp(name: &str, data: &[u8]) -> File {

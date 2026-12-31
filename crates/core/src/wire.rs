@@ -5,6 +5,7 @@
 
 use crate::bail;
 use crate::error::Result;
+use crate::pool::Buffer;
 use crate::proto::{MOVED, T_MOVED};
 use bytes::Bytes;
 
@@ -80,6 +81,38 @@ impl Frame {
         let len = (self.buf.len() - 4) as u32;
         self.buf[..4].copy_from_slice(&len.to_le_bytes());
         Bytes::from(self.buf)
+    }
+}
+
+/// A frame with a large block of data that is read right into its place.
+pub struct Block {
+    ty: u8,
+    buffer: Buffer,
+}
+
+impl Block {
+    const HEADER: usize = 5;
+
+    /// `len` bytes of payload.
+    pub fn new(ty: u8, len: usize) -> Self {
+        let buffer = Buffer::new(Self::HEADER + len);
+        Self { ty, buffer }
+    }
+
+    pub fn payload(&mut self) -> &mut [u8] {
+        &mut self.buffer[Self::HEADER..]
+    }
+
+    /// Changes the size. What was in it is lost if it gets larger.
+    pub fn set_len(&mut self, len: usize) {
+        self.buffer.resize(Self::HEADER + len);
+    }
+
+    pub fn finish(mut self) -> Bytes {
+        let len = (self.buffer.len() - 4) as u32;
+        self.buffer[..4].copy_from_slice(&len.to_le_bytes());
+        self.buffer[4] = self.ty;
+        Bytes::from_owner(self.buffer)
     }
 }
 
@@ -164,32 +197,56 @@ impl<'a> Dec<'a> {
 
 /// Reads one frame into `buf`. Returns `None` on a clean end of stream.
 pub async fn read_frame(r: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Result<Option<u8>> {
+    let (ty, len) = match read_header(r).await? {
+        Some((T_MOVED, _)) => {
+            buf.clear();
+            return Ok(Some(T_MOVED));
+        }
+        Some(header) => header,
+        None => return Ok(None),
+    };
+    buf.clear();
+    buf.resize(len, 0);
+    read_payload(r, ty, buf).await.map(Some)
+}
+
+/// The same for frames that are large.
+pub async fn read_block(r: &mut quinn::RecvStream) -> Result<Option<(u8, Buffer)>> {
+    let Some((ty, len)) = read_header(r).await? else {
+        return Ok(None);
+    };
+    let mut buf = Buffer::new(len);
+    let ty = read_payload(r, ty, &mut buf).await?;
+    Ok(Some((ty, buf)))
+}
+
+/// The type of a frame and the size of its payload.
+async fn read_header(r: &mut quinn::RecvStream) -> Result<Option<(u8, usize)>> {
     let mut header = [0u8; 5];
     match r.read_exact(&mut header).await {
         Ok(()) => {}
         Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
         Err(quinn::ReadExactError::FinishedEarly(_)) => bail!("stream ended inside a frame"),
-        Err(quinn::ReadExactError::ReadError(e)) => return moved(e, buf),
+        Err(quinn::ReadExactError::ReadError(e)) => return Ok(Some((moved(e)?, 0))),
     }
     let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
     if len == 0 || len > MAX_FRAME {
         bail!("invalid frame length {len}");
     }
-    buf.clear();
-    buf.resize(len - 1, 0);
+    Ok(Some((header[4], len - 1)))
+}
+
+async fn read_payload(r: &mut quinn::RecvStream, ty: u8, buf: &mut [u8]) -> Result<u8> {
     match r.read_exact(buf).await {
-        Ok(()) => Ok(Some(header[4])),
+        Ok(()) => Ok(ty),
         Err(quinn::ReadExactError::FinishedEarly(_)) => bail!("stream ended inside a frame"),
-        Err(quinn::ReadExactError::ReadError(e)) => moved(e, buf),
+        Err(quinn::ReadExactError::ReadError(e)) => moved(e),
     }
 }
 
-fn moved(e: quinn::ReadError, buf: &mut Vec<u8>) -> Result<Option<u8>> {
+fn moved(e: quinn::ReadError) -> Result<u8> {
     match e {
-        quinn::ReadError::Reset(code) if code == quinn::VarInt::from_u32(MOVED) => {
-            buf.clear();
-            Ok(Some(T_MOVED))
-        }
+        quinn::ReadError::Reset(code) if code == quinn::VarInt::from_u32(MOVED) => Ok(T_MOVED),
         e => Err(e.into()),
     }
 }

@@ -1,16 +1,14 @@
 //! BLAKE3 of large files with several threads. The hashes of the parts and that
 //! of the whole file come from the same pass.
 
-use crate::chunk::read_at;
 use crate::error::Result;
-use crate::partial::segment;
+use crate::partial::{feed, segment};
 use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
 use std::fs::File;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const THREADS: usize = 16;
-const BUFFER: usize = 1 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hashes {
@@ -76,7 +74,7 @@ pub fn whole_of(parts: &[[u8; 32]]) -> [u8; 32] {
 }
 
 /// The hash of one of several parts that is read from a file.
-fn hash_part(file: &File, offset: u64, len: u64) -> Result<[u8; 32]> {
+pub fn hash_part(file: &File, offset: u64, len: u64) -> Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     hasher.set_input_offset(offset);
     feed(&mut hasher, file, offset, len)?;
@@ -185,18 +183,6 @@ pub fn hash_of_part(data: &[u8], offset: u64) -> [u8; 32] {
     hasher.set_input_offset(offset);
     hasher.update(data);
     hasher.finalize_non_root()
-}
-
-fn feed(hasher: &mut blake3::Hasher, file: &File, offset: u64, len: u64) -> Result<()> {
-    let mut buf = vec![0; BUFFER.min(len as usize)];
-    let mut done = 0;
-    while done < len {
-        let n = (len - done).min(BUFFER as u64) as usize;
-        read_at(file, &mut buf[..n], offset + done)?;
-        hasher.update(&buf[..n]);
-        done += n as u64;
-    }
-    Ok(())
 }
 
 /// The left half of the tree is the largest complete one.

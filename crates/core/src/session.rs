@@ -469,12 +469,47 @@ impl Report {
     }
 }
 
+/// Whether there was a connection between two dsyncs.
+pub(crate) static GATHER: AtomicBool = AtomicBool::new(false);
+
+/// Called before a thread sleeps. While packets arrive in a steady flow, it would be
+/// woken up for every few of them, which costs more than what is to be done then. So
+/// this waits a moment for more, as network cards do. Windows sleeps for longer than
+/// asked, which made transfers slower there, as it did with S3.
+#[cfg(target_os = "linux")]
+fn gather() {
+    /// That many times in a row, with this much time for all of them.
+    const TIMES: u32 = 16;
+    const WITHIN: Duration = Duration::from_millis(16);
+    const WAIT: Duration = Duration::from_micros(250);
+    thread_local! {
+        static SLEEPS: std::cell::Cell<(u32, Option<Instant>)> =
+            const { std::cell::Cell::new((0, None)) };
+    }
+    let (count, since) = SLEEPS.get();
+    let now = Instant::now();
+    match since {
+        Some(since) if now - since < WITHIN => {
+            SLEEPS.set((count + 1, Some(since)));
+            if count >= TIMES && GATHER.load(Ordering::Relaxed) {
+                std::thread::sleep(WAIT);
+            }
+        }
+        // It was busy until now, and probably still is.
+        Some(_) if count >= TIMES => SLEEPS.set((TIMES / 2, Some(now))),
+        _ => SLEEPS.set((0, Some(now))),
+    }
+}
+
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
         .clamp(2, 4);
-    Ok(tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    #[cfg(target_os = "linux")]
+    builder.on_thread_park(gather);
+    Ok(builder
         .worker_threads(workers)
         .max_blocking_threads(64)
         .thread_stack_size(512 * 1024)

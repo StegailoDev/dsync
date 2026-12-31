@@ -116,6 +116,7 @@ impl Drop for LaneGuard {
 
 impl Lanes {
     pub fn new(primary: quinn::Connection) -> Arc<Self> {
+        crate::session::GATHER.store(true, Relaxed);
         let lanes = Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             slots: Arc::new(Semaphore::new(0)),
@@ -136,12 +137,14 @@ impl Lanes {
     pub fn add(&self, conn: quinn::Connection) {
         let mut inner = self.inner.lock().expect("lanes lock");
         inner.watchers.retain(|w| w.send(conn.clone()).is_ok());
-        inner.lanes.push(Arc::new(Lane {
+        let lane = Arc::new(Lane {
             tunnel: crate::relay::is_pipe(&conn),
             _spare: conn.clone(),
             conn,
             streams: Mutex::default(),
-        }));
+        });
+        tokio::spawn(fit_window(Arc::downgrade(&lane)));
+        inner.lanes.push(lane);
     }
 
     /// The open lane with the fewest active streams, for one more.
@@ -291,6 +294,48 @@ impl Lanes {
         }
         // No more lanes will be accepted or watched.
         self.inner.lock().expect("lanes lock").watchers.clear();
+    }
+}
+
+/// The least and the most that is kept in memory until it has arrived.
+pub const WINDOW: (u64, u64) = (1 << 20, 8 << 20);
+
+/// Keeps no more on the way than the path can carry. More would only wait in some queue,
+/// and take memory here for that time.
+async fn fit_window(lane: Weak<Lane>) {
+    const EVERY: Duration = Duration::from_millis(25);
+    const IDLE: Duration = Duration::from_millis(500);
+    // The usual jitter of a path and of the threads.
+    const SLACK: Duration = Duration::from_millis(10);
+    let mut fastest = Duration::MAX;
+    let mut wait = EVERY;
+    let (mut window, mut sent, mut at) = (WINDOW.0, 0, Instant::now());
+    loop {
+        tokio::time::sleep(wait).await;
+        // Nobody else needs it if this fails.
+        let Some(lane) = lane.upgrade() else { return };
+        if lane.conn.close_reason().is_some() {
+            return;
+        }
+        let stats = lane.conn.stats();
+        let (now, total) = (Instant::now(), stats.udp_tx.bytes);
+        let rate = (total - sent) as f64 / (now - at).as_secs_f64();
+        (sent, at) = (total, now);
+        // Nothing to learn from an idle one.
+        if rate < 1e5 {
+            wait = (wait * 2).min(IDLE);
+            continue;
+        }
+        wait = EVERY.max(stats.path.rtt / 4);
+        fastest = fastest.min(stats.path.rtt);
+        let needed = 3.0 * rate * (fastest + SLACK).as_secs_f64();
+        let wanted = (needed as u64).clamp(WINDOW.0, WINDOW.1);
+        // Slowly down, as the rate varies.
+        let next = wanted.max(window - window / 16);
+        if next != window {
+            window = next;
+            lane.conn.set_send_window(window);
+        }
     }
 }
 
