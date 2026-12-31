@@ -30,10 +30,11 @@ fn main() -> Result<(), dsync::Error> {
 ```
 
 * `sync` blocks and brings its own runtime. In async code use `sync_async` on
-  a Tokio runtime with I/O and time enabled, and let it run to completion.
+  a Tokio runtime with I/O and time enabled. It can be [stopped](#stopping) at any time.
 * The library never prints. Install an `Events` handler to see warnings,
   transferred and deleted paths, and progress (`cfg.progress = true`).
-* A transfer in which some files failed is `Ok`: check `Report::errors()`.
+* A transfer in which some files failed is `Ok`: check `Report::errors()`, and
+  `Report::failed` for [the reasons](#files-that-failed).
 * `Error::kind()` tells what sort of error it is, such as `ErrorKind::NotFound`, and
   `Error::hint()` what may help. `ErrorKind::as_str()` gives the
   [names](automation.md#errors) that the command uses.
@@ -41,11 +42,84 @@ fn main() -> Result<(), dsync::Error> {
   flag, for settings that come from a file or a form.
 * `watch` and `watch_async` keep two directories [the same](cli.md#both-directions),
   in both directions with `cfg.two_way = true`. They return only if something
-  fails for good; to stop earlier, drop the future of `watch_async`.
+  fails for good, or if they are [stopped](#stopping).
 * `list` and `remove` (and `list_async`, `remove_async`) look after the files at
   [one place](#files-at-one-place).
+* `clean` and `clean_async` remove [what interrupted transfers have left](#leftovers).
 * `probe` and `probe_async` measure [which way is the fastest](cli.md#which-way-is-the-fastest).
 * `serve` and `serve_async` run the [daemon](cli.md#daemon) in your process.
+
+## Stopping
+
+```rust
+let cfg = Config::default();
+let cancel = cfg.cancel.clone();
+let transfer = tokio::spawn(async move { dsync::sync_async("data/", "host:data", &cfg).await });
+// Later, from anywhere:
+cancel.cancel();
+let result = transfer.await?; // an error of the kind ErrorKind::Cancelled
+```
+
+When the call returns, nothing of it is running any more: no task, no thread, no `ssh`,
+and its temporary files are gone, except [those that can be continued](#leftovers). That
+is usually a matter of milliseconds. If a disk or a server does not answer, it takes up to
+80 seconds.
+
+* Dropping the future, as `tokio::time::timeout` and `select!` do, stops the same things
+  in the same way. They end in the background then, so you cannot tell when, and the
+  runtime has to live on for that long. Prefer `cancel` if you want to start the same
+  transfer again or end the program.
+* Clones of a `Config` have the same `cancel`. Once used, it stays cancelled, so
+  assign a new `Cancel::new()` before the next transfer.
+* This is the same for `watch`, `list`, `remove`, `clean` and `probe`.
+
+## Leftovers
+
+What has arrived of a large file stays after an interruption, for the next transfer of this
+file. [Where that is](cli.md#after-an-interruption), and that it **costs money in S3**,
+matters if there is no next one, as with backups that have a new name each time:
+
+```rust
+cfg.options.resume = false;
+
+let day = std::time::Duration::from_secs(24 * 3600);
+let cleaned = dsync::clean("s3://bucket/backups", day, &cfg)?;
+println!("{} bytes are free again", cleaned.bytes());
+```
+
+* Without `options.resume`, nothing stays after an error or when a transfer is stopped.
+  After a crash or `kill -9`, something still does.
+* `clean` removes that, if nothing was written to it for a day here. It works in
+  directories, over SSH, with a daemon and in S3. A transfer that is
+  [still running](cli.md#cleaning) is left alone.
+* The result lists what was `removed`, or would be with `dry_run`, and what `failed`.
+  `in_use` and `newer` count what was left alone.
+
+## Files that failed
+
+```rust
+for file in &report.failed {
+    match file.kind {
+        ErrorKind::DiskFull => return Err("the disk is full".into()),
+        ErrorKind::PermissionDenied => eprintln!("no access to {}", file.path),
+        _ => eprintln!("{}: {}", file.path, file.message),
+    }
+}
+```
+
+`Report::errors()` counts all of them. `Report::failed` has at most 10,000 from each side,
+and none from the other side if that is older than 0.6.
+
+## Some files only
+
+```rust
+cfg.options.files = Some(vec!["2026/12/db.tar".into(), "config".into()]);
+dsync::sync("s3://bucket/backups", "restored", &cfg)?;
+```
+
+This copies only these files and directories, as
+[`--files-from`](cli.md#from-a-list) does. One that is not there is in `Report::failed`,
+with the kind `NotFound`.
 
 ## Files at one place
 

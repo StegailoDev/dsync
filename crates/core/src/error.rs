@@ -32,11 +32,13 @@ pub enum ErrorKind {
     /// Contents do not match their checksum.
     Corrupt,
     DiskFull,
+    /// The caller did not want it any more, see [`Cancel`](crate::Cancel).
+    Cancelled,
     #[default]
     Other,
 }
 
-const KINDS: [(ErrorKind, &str); 11] = [
+const KINDS: [(ErrorKind, &str); 12] = [
     (ErrorKind::Usage, "usage"),
     (ErrorKind::NotFound, "not_found"),
     (ErrorKind::PermissionDenied, "permission_denied"),
@@ -47,6 +49,7 @@ const KINDS: [(ErrorKind, &str); 11] = [
     (ErrorKind::Conflict, "conflict"),
     (ErrorKind::Corrupt, "corrupt"),
     (ErrorKind::DiskFull, "disk_full"),
+    (ErrorKind::Cancelled, "cancelled"),
     (ErrorKind::Other, "other"),
 ];
 

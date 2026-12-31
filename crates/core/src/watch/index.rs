@@ -6,6 +6,7 @@ use crate::filter::Filter;
 use crate::partial::is_temporary;
 use crate::proto::{Entry, Kind, Options};
 use crate::scan::{entry_from_meta, join_safe, walk};
+use crate::tasks;
 use notify::Watcher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -195,7 +196,7 @@ impl Index {
     }
 
     fn walk(&self, dir: &Path, prefix: &str) -> Vec<Entry> {
-        let (mut entries, mut warnings, mut errors) = (Vec::new(), Vec::new(), 0);
+        let (mut entries, mut warnings, mut failed) = (Vec::new(), Vec::new(), Vec::new());
         if !fs::symlink_metadata(dir).is_err_and(|e| e.kind() == NotFound) {
             walk(
                 dir,
@@ -203,7 +204,7 @@ impl Index {
                 &self.filter,
                 &mut entries,
                 &mut warnings,
-                &mut errors,
+                &mut failed,
             );
         }
         for warning in warnings {
@@ -419,7 +420,7 @@ impl Watch {
             if missed || Instant::now() >= next {
                 let index = index.clone();
                 let started = Instant::now();
-                let _ = tokio::task::spawn_blocking(move || index.rescan()).await;
+                let _ = tasks::spawn_blocking(move || index.rescan()).await;
                 let least = match self.watcher {
                     Some(_) => LOOK_AGAIN,
                     None => LOOK,
@@ -433,7 +434,7 @@ impl Watch {
             let looked = {
                 let index = index.clone();
                 let busy = std::mem::take(&mut busy);
-                tokio::task::spawn_blocking(move || {
+                tasks::spawn_blocking(move || {
                     let busy: HashMap<_, _> = paths
                         .iter()
                         .filter(|path| being_written(&index.root, path, busy.get(*path)))

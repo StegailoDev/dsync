@@ -15,6 +15,7 @@
 use crate::bail;
 use crate::error::Result;
 use crate::pool::Buffer;
+use crate::tasks;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
@@ -226,8 +227,8 @@ pub fn scan(
         // Moved in here so that threads stop when this one is done early.
         let rx = rx;
         for _ in 0..threads {
-            let (tx, next, turn) = (tx.clone(), &next, &turn);
-            s.spawn(move || {
+            let (tx, next, turn, scope) = (tx.clone(), &next, &turn, tasks::current());
+            let work = move || {
                 loop {
                     let k = next.fetch_add(1, Relaxed);
                     if k >= regions {
@@ -249,7 +250,8 @@ pub fn scan(
                         return;
                     }
                 }
-            });
+            };
+            s.spawn(|| tasks::within(scope, work));
         }
         drop(tx);
         let mut early = BTreeMap::new();
@@ -374,13 +376,16 @@ impl<'a> Cutter<'a> {
 
 /// Reads exactly `buf.len()` bytes. The file's own position is undefined
 /// afterwards.
+/// Fails if nobody needs the data any more, as does the next one.
 #[cfg(unix)]
 pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    tasks::check_io()?;
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
 }
 
 #[cfg(windows)]
 pub fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    tasks::check_io()?;
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = file.seek_read(buf, offset)?;
@@ -414,6 +419,7 @@ pub fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result
 
 /// Like `read_exact` but tolerates EOF; returns the number of bytes read.
 pub fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    tasks::check_io()?;
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {

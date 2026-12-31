@@ -4,6 +4,7 @@ mod ui;
 
 use dsync::{Config, DEFAULT_PORT, ErrorKind, Events, ServeConfig};
 use std::process::ExitCode;
+use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -39,6 +40,7 @@ dsync: fast, verified file synchronization
   dsync SRC DST            copy a file or directory, or only what has changed
   dsync watch A B          keep both the same until Ctrl-C
   dsync probe SRC [DST]    measure which way is the fastest
+  dsync clean PLACE        remove what interrupted transfers have left
   dsync serve --root DIR   run a daemon for dsync:// clients
 
 SRC and DST are local paths, HOST:PATH over SSH, dsync://HOST/PATH or
@@ -71,6 +73,7 @@ Usage:
   dsync [OPTIONS] SRC DST
   dsync watch [OPTIONS] A B            keep both the same until Ctrl-C
   dsync probe [OPTIONS] SRC [DST]      measure which way is the fastest
+  dsync clean [OPTIONS] PLACE          remove what interrupted transfers have left
   dsync serve --root DIR [OPTIONS]     (see dsync serve --help)
 
 Places:
@@ -99,6 +102,10 @@ What to copy:
                            (repeatable; directories end with /)
       --since TIME         only files created or modified since then
       --before TIME        only files neither created nor modified since then
+      --files-from FILE    only the files and directories that are listed in FILE,
+                           one path in each line, which starts in SRC, or in the
+                           standard input with -. SRC is a directory; with or
+                           without a / at its end, its contents are meant
       --time WHICH         what these two look at: modified, created or either
                            (default)
                            TIME is 90m, 12h, 7d, 2w, today, yesterday,
@@ -106,6 +113,9 @@ What to copy:
                            other than local time, or @SECONDS since 1970.
                            What is skipped is not deleted by --delete, either
   -W, --whole-file         never use delta transfer
+      --no-resume          leave nothing behind after an error or Ctrl-C. By
+                           default, what has arrived of a large file stays, so
+                           that the next transfer can go on with it
       --no-perms           do not copy permission bits
       --fsync              flush every file to disk before installing it
 
@@ -160,6 +170,13 @@ Both directions:
   dsync watch does this for every change at once. A and B are directories, of
   which one may be remote, or places in S3.
       --one-way            only from A to B, deletions with --delete
+
+Cleaning:
+  dsync clean removes hidden temporary files in a directory and those below it,
+  or unfinished uploads in S3, which cost money. What a running transfer uses
+  stays. -n only shows them, --ignore works, too.
+      --older-than TIME    only what was last written to so long ago, such as 2h
+                           or 7d (default 1d)
 
 From S3 to S3:
       --ignore-existing    copy only what is missing in DST
@@ -250,6 +267,7 @@ const WITH_VALUE: &[(&str, &str)] = &[
     ("digest", "digest"),
     ("exclude", "exclude"),
     ("exclude-regex", "exclude-regex"),
+    ("files-from", "files-from"),
     ("fingerprint", "fingerprint"),
     ("header", "header"),
     ("http", "http"),
@@ -282,6 +300,9 @@ const WITH_VALUE: &[(&str, &str)] = &[
     ("user", "user"),
 ];
 
+/// The only one that is not a setting.
+const OLDER_THAN: &str = "older-than";
+
 const SWITCHES: &[&str] = &[
     "archive",
     "checksum",
@@ -294,6 +315,7 @@ const SWITCHES: &[&str] = &[
     "json",
     "no-compress",
     "no-perms",
+    "no-resume",
     "one-way",
     "progress",
     "quiet",
@@ -308,7 +330,7 @@ const SWITCHES: &[&str] = &[
 fn unknown_option(arg: &str) -> Failure {
     let given = arg.trim_start_matches('-');
     let known = WITH_VALUE.iter().map(|(name, _)| *name);
-    let known = known.chain(SWITCHES.iter().copied());
+    let known = known.chain(SWITCHES.iter().copied()).chain([OLDER_THAN]);
     let closest = known.min_by_key(|name| distance(given, name));
     let close = |name: &&str| distance(given, name) <= 1 + given.len() / 4;
     let hint = match closest.filter(close) {
@@ -375,6 +397,7 @@ fn run() -> Result<ExitCode> {
 
     let mut cfg = Config::default();
     let mut one_way = false;
+    let mut older_than = None;
     let mut output = ui::Output::default();
     let mut json = false;
     let mut positional = Vec::new();
@@ -391,6 +414,18 @@ fn run() -> Result<ExitCode> {
                 set(&mut cfg, &flag, setting, &value)?;
                 continue;
             }
+            if name == OLDER_THAN {
+                let value = args.value("--older-than", inline)?;
+                let time = match value.as_str() {
+                    "0" => Some(Duration::ZERO),
+                    value => dsync::internal::duration(value),
+                };
+                older_than = Some(time.ok_or_else(|| {
+                    let text = format!("--older-than: expected a time like 2h or 7d, got {value}");
+                    usage(text, "")
+                })?);
+                continue;
+            }
             if inline.is_some() && SWITCHES.contains(&name) {
                 return Err(usage(format!("--{name} does not take a value"), ""));
             }
@@ -399,6 +434,7 @@ fn run() -> Result<ExitCode> {
                 | "ignore-existing" => cfg.set(name, "true")?,
                 "one-way" => one_way = true,
                 "no-perms" => cfg.set("perms", "false")?,
+                "no-resume" => cfg.set("resume", "false")?,
                 "no-compress" => cfg.set("compress-level", "0")?,
                 "progress" => output.progress = true,
                 "verbose" => output.verbose = true,
@@ -447,6 +483,13 @@ fn run() -> Result<ExitCode> {
     let first = positional.first().map(String::as_str);
     let is_there = |name: &str| std::path::Path::new(name).exists();
     let is_command = |name: &str| first == Some(name) && (positional.len() != 2 || !is_there(name));
+    if is_command("clean") {
+        let older_than = older_than.unwrap_or(Duration::from_secs(24 * 3600));
+        return clean(&positional[1..], cfg, output, older_than);
+    }
+    if older_than.is_some() {
+        return Err(usage("--older-than is for dsync clean", ""));
+    }
     if is_command("probe") {
         return probe(&positional[1..], cfg, output, json);
     }
@@ -527,6 +570,36 @@ fn probe(places: &[String], mut cfg: Config, output: ui::Output, json: bool) -> 
     Ok(match result.fastest() {
         Some(_) => ExitCode::SUCCESS,
         None => ExitCode::from(1),
+    })
+}
+
+fn clean(
+    places: &[String],
+    mut cfg: Config,
+    output: ui::Output,
+    older_than: Duration,
+) -> Result<ExitCode> {
+    let [place] = places else {
+        return Err(usage(
+            "one place is needed",
+            "the form is dsync clean PLACE",
+        ));
+    };
+    let (quiet, dry_run, json) = (output.quiet, output.dry_run, output.json);
+    let ui = ui::Ui::new(output);
+    cfg.events = Events::new({
+        let ui = ui.clone();
+        move |event| ui.event(event)
+    });
+    let result = dsync::clean(place, older_than, &cfg)?;
+    if json {
+        ui::print_json("cleaned", &result.to_json());
+    } else if !quiet {
+        ui::print_cleaned(&result, dry_run);
+    }
+    Ok(match result.failed.is_empty() {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::from(23),
     })
 }
 
@@ -631,6 +704,7 @@ mod tests {
                     || *name == "exclude-regex"
             );
         }
+        assert!(USAGE.contains("--older-than TIME"));
         for name in SWITCHES {
             let always_on = ["archive", "recursive", "times", "compress"].contains(name);
             assert!(always_on || USAGE.contains(&format!("--{name}")), "{name}");

@@ -15,7 +15,8 @@ use crate::removal::{self, Removal};
 use crate::scan::{entry_from_meta, has_trailing_separator, join_safe};
 use crate::sender::{MEANTIME, WANT_CHECK, WANT_REST, WANT_SIG, WANT_SIG_LATER, hash_reader};
 use crate::session::error_from;
-use crate::stats::Stats;
+use crate::stats::{Failed, Stats};
+use crate::tasks;
 use crate::watch::Sig;
 use crate::wire::{self, Dec, Frame, read_block, read_frame};
 use crate::{ErrorKind, bail, err, gone};
@@ -232,6 +233,8 @@ impl Dest {
 
 pub struct ReceiverOutcome {
     pub sender: Totals,
+    /// What the sender could not read.
+    pub failed: Vec<Failed>,
     /// The entries of a round.
     pub listed: Vec<Listed>,
 }
@@ -245,15 +248,15 @@ pub enum Incoming {
 /// The data streams of a session, from all its connections.
 pub struct DataStreams {
     rx: mpsc::UnboundedReceiver<Incoming>,
-    acceptor: tokio::task::JoinHandle<()>,
+    acceptor: tasks::Task<()>,
 }
 
 impl DataStreams {
     pub fn new(lanes: &Lanes) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut new_lanes = lanes.watch();
-        let acceptor = tokio::spawn(async move {
-            let mut accepting = tokio::task::JoinSet::new();
+        let acceptor = tasks::spawn(async move {
+            let mut accepting = tasks::Set::new();
             let mut primary = true;
             while let Some(conn) = new_lanes.recv().await {
                 accepting.spawn(accept_streams(conn, tx.clone(), primary));
@@ -296,6 +299,8 @@ pub async fn run_receiver(
     round: Option<Round>,
 ) -> Result<ReceiverOutcome> {
     let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<Note>();
+    // For what the peer knows already.
+    let here = events.clone();
     let events = if forward {
         let notes = notes_tx.clone();
         let dry_run = opts.dry_run;
@@ -357,7 +362,7 @@ pub async fn run_receiver(
 
     // Control-stream writer, fed by the planner and the main loop.
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Bytes>(64);
-    let writer = tokio::spawn(async move {
+    let writer = tasks::spawn(async move {
         let mut cs = cs;
         while let Some(frame) = ctrl_rx.recv().await {
             wire::write(&mut cs, frame).await?;
@@ -367,7 +372,7 @@ pub async fn run_receiver(
     });
     let forwarder = {
         let ctrl_tx = ctrl_tx.clone();
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             while let Some(note) = notes_rx.recv().await {
                 match note {
                     Note::Frame(frame) => {
@@ -393,7 +398,7 @@ pub async fn run_receiver(
             while let Some(incoming) = streams.rx.recv().await {
                 match incoming {
                     Incoming::Stream(stream) => {
-                        tokio::spawn(receive(stream, shared.clone(), done_tx.clone()));
+                        tasks::spawn(receive(stream, shared.clone(), done_tx.clone()));
                     }
                     Incoming::Lost(why) => {
                         let _ = done_tx.send(Completion::ConnectionLost(why));
@@ -405,9 +410,12 @@ pub async fn run_receiver(
     };
     let main = async {
         let mut buf = Vec::new();
-        let Some(T_LIST_BEGIN) = read_frame(&mut cr, &mut buf).await? else {
-            bail!("expected file list from sender");
-        };
+        match read_frame(&mut cr, &mut buf).await? {
+            Some(T_LIST_BEGIN) => {}
+            // The reason follows.
+            None => return Err(gone!("the sender closed the session without a file list")),
+            Some(_) => bail!("expected file list from sender"),
+        }
         let mut d = Dec::new(&buf);
         let single_file = d.u8()? != 0;
         let dest_path = PathBuf::from(if dest.is_empty() { "." } else { dest.as_str() });
@@ -458,7 +466,7 @@ pub async fn run_receiver(
                 let shared = shared.clone();
                 let ctrl_tx = ctrl_tx.clone();
                 let plan_rx = plan_rx.clone();
-                tokio::task::spawn_blocking(move || planner(&plan_rx, &shared, &ctrl_tx))
+                tasks::spawn_blocking(move || planner(&plan_rx, &shared, &ctrl_tx))
             })
             .collect();
 
@@ -534,8 +542,7 @@ pub async fn run_receiver(
                             Kind::Symlink => {
                                 if !opts.dry_run {
                                     if let Err(e) = make_symlink(&target, &entry.link, removal) {
-                                        Stats::add(&stats.errors, 1);
-                                        events.warn(format!("{}: {e}", entry.path));
+                                        stats.fail(&events, &entry.path, &e);
                                     } else {
                                         shared.in_place(i);
                                     }
@@ -547,8 +554,7 @@ pub async fn run_receiver(
                                 Stats::add(&stats.bytes, entry.size);
                                 let item = plan_file(i, &entry, target, &shared);
                                 let item = item.unwrap_or_else(|e| {
-                                    Stats::add(&stats.errors, 1);
-                                    events.warn(format!("{}: {}", entry.path, e.full()));
+                                    stats.fail(&events, &entry.path, &e);
                                     None
                                 });
                                 if let Some(item) = item {
@@ -568,7 +574,7 @@ pub async fn run_receiver(
                         }
                     }
                 }
-                T_WARN => shared.events.warn(Dec::new(&buf).str()?),
+                T_WARN => here.warn(Dec::new(&buf).str()?),
                 T_LIST_END => break Dec::new(&buf).u8()? != 0,
                 T_ERROR => return Err(error_from(&buf)),
                 other => bail!("unexpected frame {other} from sender"),
@@ -632,12 +638,15 @@ pub async fn run_receiver(
 
     let mut done = Frame::new(T_DONE);
     stats.totals().encode(&mut done);
+    if alone && features & F_DETAILS != 0 {
+        encode_failed(&stats.all_failed(), &mut done);
+    }
     let mut listed = Vec::new();
     if let Some(guard) = &shared.guard {
         listed = std::mem::take(&mut *guard.listed.lock().expect("list lock"));
     }
     if let Some(finish) = finish {
-        (listed, done) = tokio::task::spawn_blocking(move || {
+        (listed, done) = tasks::spawn_blocking(move || {
             finish(&listed, &mut done);
             (listed, done)
         })
@@ -651,7 +660,7 @@ pub async fn run_receiver(
     writer.await??;
 
     let mut buf = Vec::new();
-    let sender_totals = loop {
+    let (sender, failed) = loop {
         let Some(ty) = read_frame(&mut cr, &mut buf).await? else {
             return Err(gone!("sender closed the session without a summary"));
         };
@@ -662,9 +671,9 @@ pub async fn run_receiver(
                 if !d.is_empty() {
                     totals.files_ignored = d.var()?;
                 }
-                break totals;
+                break (totals, decode_failed(&mut d)?);
             }
-            T_WARN => shared.events.warn(Dec::new(&buf).str()?),
+            T_WARN => here.warn(Dec::new(&buf).str()?),
             T_ERROR => return Err(error_from(&buf)),
             other => bail!("unexpected frame {other} from sender"),
         }
@@ -673,7 +682,8 @@ pub async fn run_receiver(
         lanes.close_all(b"done");
     }
     Ok(ReceiverOutcome {
-        sender: sender_totals,
+        sender,
+        failed,
         listed,
     })
 }
@@ -704,11 +714,12 @@ async fn receive(
     shared: Arc<Shared>,
     done_tx: mpsc::UnboundedSender<Completion>,
 ) {
-    let completion = match receive_file(stream, &shared).await {
+    let mut rel = String::new();
+    let completion = match receive_file(stream, &shared, &mut rel).await {
         Ok(c) => c,
         Err(e) => {
-            Stats::add(&shared.stats.errors, 1);
-            shared.events.warn(e.to_string());
+            let text = e.to_string();
+            shared.stats.fail_as(&shared.events, &rel, &e, &text);
             Completion::Failed
         }
     };
@@ -912,6 +923,10 @@ fn rest_of(item: &PlanItem, shared: &Shared) -> Option<(Temp, Vec<bool>)> {
     if !possible {
         return None;
     }
+    if !shared.opts.resume {
+        Temp::forget(&item.target);
+        return None;
+    }
     Temp::resume(
         &item.target,
         item.size,
@@ -1015,7 +1030,12 @@ enum Msg {
     Frame(u8, Buffer),
 }
 
-async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Result<Completion> {
+/// Tells in `name` which file it is.
+async fn receive_file(
+    mut stream: quinn::RecvStream,
+    shared: &Arc<Shared>,
+    name: &mut String,
+) -> Result<Completion> {
     let mut buf = Vec::new();
     match read_frame(&mut stream, &mut buf).await? {
         Some(T_FILE) => {}
@@ -1030,6 +1050,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
         return Ok(Completion::Partial);
     }
     let rel = d.str()?.to_string();
+    name.clone_from(&rel);
     let mode = d.u8()?;
     let size = d.var()?;
     let mtime = d.i64()?;
@@ -1086,7 +1107,7 @@ async fn receive_file(mut stream: quinn::RecvStream, shared: &Arc<Shared>) -> Re
     }
     let writer = {
         let shared = shared.clone();
-        tokio::task::spawn_blocking(move || {
+        tasks::spawn_blocking(move || {
             write_file(rx, &mut planned, mode, meta, &shared, index).map(|c| (c, planned))
         })
     };
@@ -1161,8 +1182,12 @@ fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Option<Arc<Mutex<Assem
         match planned.rest.take() {
             Some(rest) => Ok(rest),
             None => {
-                let id = identity(seg.size, seg.meta.mtime);
-                let tmp = Temp::resumable(&planned.target, seg.size, SEGMENT, &id)?;
+                let (target, size) = (&planned.target, seg.size);
+                let id = identity(size, seg.meta.mtime);
+                let tmp = match shared.opts.resume {
+                    true => Temp::resumable(target, size, SEGMENT, &id)?,
+                    false => Temp::sized(target, size)?,
+                };
                 Ok((tmp, vec![false; seg.count as usize]))
             }
         }
@@ -1170,8 +1195,7 @@ fn assembly_for(seg: &Segment, shared: &Shared) -> Result<Option<Arc<Mutex<Assem
     let (tmp, have) = match create() {
         Ok((tmp, have)) => (Some(Arc::new(tmp)), have),
         Err(e) => {
-            Stats::add(&shared.stats.errors, 1);
-            shared.events.warn(format!("{}: {e}", seg.rel));
+            shared.stats.fail(&shared.events, &seg.rel, &e);
             (
                 None,
                 vec![false; if valid { seg.count as usize } else { 0 }],
@@ -1233,7 +1257,7 @@ async fn receive_segment(
             let writer = {
                 let shared = shared.clone();
                 let (offset, len) = (seg.offset, seg.len);
-                tokio::task::spawn_blocking(move || {
+                tasks::spawn_blocking(move || {
                     write_segment(rx, &file, offset, len, &done[segment], &shared.stats)
                 })
             };
@@ -1267,8 +1291,7 @@ async fn receive_segment(
         if let Err(e) = &result {
             if !a.failed {
                 a.failed = true;
-                Stats::add(&shared.stats.errors, 1);
-                shared.events.warn(format!("{}: {e}", a.rel));
+                shared.stats.fail(&shared.events, &a.rel, e);
             }
         }
         a.remaining -= 1;
@@ -1283,7 +1306,7 @@ async fn receive_segment(
         .expect("assemblies lock")
         .insert(seg.index, None);
     let shared = shared.clone();
-    tokio::task::spawn_blocking(move || {
+    tasks::spawn_blocking(move || {
         let mut a = asm.lock().expect("assembly lock");
         let tmp = a.tmp.take();
         if a.failed {
@@ -1296,8 +1319,7 @@ async fn receive_segment(
                 Completion::Done
             }
             Err(e) => {
-                Stats::add(&shared.stats.errors, 1);
-                shared.events.warn(format!("{}: {e}", a.rel));
+                shared.stats.fail(&shared.events, &a.rel, &e);
                 Completion::Failed
             }
         }
@@ -1351,7 +1373,7 @@ fn write_segment(
                 *done = true;
                 return Ok(true);
             }
-            T_FAIL => bail!("{}", Dec::new(&payload).str()?),
+            T_FAIL => return Err(why_failed(&payload)),
             other => bail!("unexpected frame {other} in file data"),
         }
     }
@@ -1405,7 +1427,7 @@ fn write_file(
                     shared.file_in_place(index, &planned.target)?;
                     return Ok(Completion::Done);
                 }
-                T_FAIL => bail!("{}", Dec::new(&payload).str()?),
+                T_FAIL => return Err(why_failed(&payload)),
                 other => bail!("unexpected frame {other}"),
             }
         }
@@ -1503,7 +1525,7 @@ fn write_temp(
                 }
                 return Ok((tmp, *hasher.finalize().as_bytes() == expected));
             }
-            T_FAIL => bail!("{}", Dec::new(&payload).str()?),
+            T_FAIL => return Err(why_failed(&payload)),
             other => bail!("unexpected frame {other} in file data"),
         }
     }
@@ -1561,7 +1583,8 @@ fn copy_chunks(
             .map(|part| {
                 let (at, to) = (start, pos + (start - from));
                 start = part[part.len() - 1].end;
-                s.spawn(move || copy(part, at, to))
+                let scope = tasks::current();
+                s.spawn(move || tasks::within(scope, || copy(part, at, to)))
             })
             .collect();
         let mut hashes = Vec::with_capacity(chunks.len());
@@ -1712,6 +1735,9 @@ pub fn delete_extraneous(
     let mut extra = Vec::new();
     let mut stack = vec![(removal.root().to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
+        if tasks::check().is_err() {
+            return;
+        }
         let Ok(read) = fs::read_dir(&dir) else {
             continue;
         };
@@ -1759,6 +1785,9 @@ pub fn delete_extraneous(
         return removal::skip(&e, stats, events);
     }
     for (path, rel, is_dir) in extra {
+        if tasks::check().is_err() {
+            return;
+        }
         let result = match is_dir {
             _ if dry_run => Ok(()),
             true => removal.remove_dir(&path),
@@ -1770,8 +1799,7 @@ pub fn delete_extraneous(
                 events.emit(Event::Deleted(&rel));
             }
             Err(e) => {
-                Stats::add(&stats.errors, 1);
-                events.warn(format!("cannot delete {rel}: {e}"));
+                stats.fail_as(events, &rel, &e, &format!("cannot delete {rel}: {e}"));
             }
         }
     }

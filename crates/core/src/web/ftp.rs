@@ -7,10 +7,13 @@ use super::source::{Failure, Source};
 use super::tree::{Remote, Tree};
 use crate::error::{Context, Error, Result};
 use crate::meta::{self, Meta};
+use crate::select::{self, Selection};
 use crate::session::Config;
 use crate::stats::Stats;
-use crate::{ErrorKind, bail, err};
+use crate::tasks;
+use crate::{ErrorKind, bail, err, misuse};
 use bytes::{Bytes, BytesMut};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -404,6 +407,10 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
         true => None,
         false => ftp.stat(&path).await?,
     };
+    let selection = Selection::new(&cfg.options)?;
+    if selection.is_some() && single.is_some() {
+        misuse!("--files-from needs a directory as the source");
+    }
     let name = path.rsplit('/').next().unwrap_or_default().to_string();
     if let Some((size, mtime)) = single {
         let target = PathBuf::from(if dst.is_empty() { "." } else { dst });
@@ -429,14 +436,15 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
     let mut tree = Tree::new(&root, cfg, stats.clone(), pool.clone())?;
     let loading = {
         let pool = pool.clone();
-        tokio::spawn(async move { pool.run(count, None).await })
+        tasks::spawn(async move { pool.run(count, None).await })
     };
     let mut listed = true;
     let mut dirs = vec![(path.clone(), String::new())];
-    if !trailing && !name.is_empty() {
+    if !trailing && !name.is_empty() && selection.is_none() {
         dirs[0].1 = name.clone();
     }
     let mut first = true;
+    let mut found = BTreeSet::new();
     while let Some((dir, rel)) = dirs.pop() {
         let entries = match ftp.list(&dir).await {
             Ok(entries) => entries,
@@ -445,8 +453,8 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
                 return Err(e).with_ctx(|| format!("cannot read {}", url.path));
             }
             Err(e) => {
-                cfg.events.warn(format!("cannot read directory {rel}: {e}"));
-                Stats::add(&stats.errors, 1);
+                let text = format!("cannot read directory {rel}: {e}");
+                stats.fail_as(&cfg.events, &rel, &e, &text);
                 listed = false;
                 if ftp.command("NOOP").await.is_err() {
                     let Source::Ftp { client, .. } = pool.source() else {
@@ -472,6 +480,13 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
             for entry in entries {
                 let rel = below(&rel, &entry.name);
                 let path = format!("{dir}/{}", entry.name);
+                if let Some(selection) = &selection {
+                    let of = selection.find(&rel);
+                    if of.is_none() && !(entry.is_dir && selection.is_below(&rel)) {
+                        continue;
+                    }
+                    found.extend(of.map(String::from));
+                }
                 if tree.is_excluded(&rel, entry.is_dir) {
                     continue;
                 }
@@ -483,6 +498,9 @@ pub async fn download(url: &Url, dst: &str, cfg: &Config, stats: &Arc<Stats>) ->
                 }
             }
         });
+    }
+    for path in selection.iter().flat_map(|s| s.missing(&found)) {
+        stats.fail(&cfg.events, &path, &select::nothing_there());
     }
     stats.list_done.store(true, Relaxed);
     pool.source().reuse(ftp);

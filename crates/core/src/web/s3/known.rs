@@ -6,13 +6,13 @@
 use super::Known;
 use crate::error::Result;
 use crate::meta::Meta;
-use crate::partial::Temp;
+use crate::partial::{Lock, Temp, is_in_use, lock, open_locked};
 use crate::session::cache_dir;
 use crate::wire::{Dec, Frame, hex};
 use std::collections::HashMap;
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8] = b"DSYNCS32";
 
@@ -126,40 +126,127 @@ fn decode(data: &[u8]) -> Result<HashMap<String, (String, Known)>> {
 }
 
 /// An upload in parts that was started. Remembered so that it can go on after
-/// an interruption.
+/// an interruption, and so that it can be found if it does not.
 pub struct Started {
     path: PathBuf,
+    /// Locked, and open as long as someone works on the upload.
+    file: Option<File>,
+    /// `BUCKET/KEY`
+    place: String,
     pub upload: Option<(String, [u8; 32])>,
 }
 
 impl Started {
     pub fn load(bucket: &str, key: &str) -> Self {
-        let file = name(&format!("{bucket}/{key}"));
-        let path = cache_dir().join("uploads").join(file);
-        let read = || {
-            let text = fs::read_to_string(&path).ok()?;
-            let (hash, id) = text.split_once(' ')?;
-            let hash = crate::wire::unhex(hash).ok()?.try_into().ok()?;
-            Some((id.to_string(), hash))
-        };
-        let upload = read();
-        Self { path, upload }
+        let place = format!("{bucket}/{key}");
+        let path = uploads().join(name(&place));
+        // Someone else may be at work on it. Then this one is not remembered.
+        let file = open_locked(&path, false).ok();
+        let record = file.as_ref().and_then(|file| Record::read(file).ok()?);
+        Self {
+            path,
+            file,
+            place,
+            upload: record.map(|r| (r.id, r.hash)),
+        }
     }
 
     pub fn save(&mut self, id: &str, hash: [u8; 32]) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::write(&self.path, format!("{} {id}", hex(&hash)))?;
+        fs::create_dir_all(uploads())?;
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            None => match open_locked(&self.path, true) {
+                Err(e) if is_in_use(&e) => return Ok(()),
+                file => file?,
+            },
+        };
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        // Versions before 0.6 only know the second line.
+        file.write_all(format!("{}\n{} {id}", self.place, hex(&hash)).as_bytes())?;
+        self.file = Some(file);
         self.upload = Some((id.into(), hash));
         Ok(())
     }
 
     pub fn forget(&mut self) {
-        if self.upload.take().is_some() {
-            let _ = fs::remove_file(&self.path);
+        self.upload = None;
+        if let Some(file) = self.file.take() {
+            forget(file, &self.path);
         }
     }
+}
+
+fn uploads() -> PathBuf {
+    cache_dir().join("uploads")
+}
+
+/// Deletes a file that is locked.
+fn forget(file: File, path: &Path) {
+    // Windows deletes only closed files.
+    let mut file = Some(file);
+    if cfg!(windows) {
+        file = None;
+    }
+    let _ = fs::remove_file(path);
+    drop(file);
+}
+
+/// What is remembered of an upload.
+pub struct Record {
+    /// `None` if a version before 0.6 has started it.
+    pub place: Option<String>,
+    pub id: String,
+    hash: [u8; 32],
+}
+
+impl Record {
+    fn read(mut file: &File) -> Result<Option<Self>> {
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(Self::parse(&text))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (place, line) = match text.rsplit_once('\n') {
+            Some((place, line)) => (Some(place.to_string()), line),
+            None => (None, text),
+        };
+        let (hash, id) = line.split_once(' ')?;
+        Some(Self {
+            place,
+            id: id.to_string(),
+            hash: crate::wire::unhex(hash).ok()?.try_into().ok()?,
+        })
+    }
+}
+
+/// The record of an upload that nobody works on any more. It stays locked.
+pub struct Dead {
+    pub record: Record,
+    file: File,
+    path: PathBuf,
+}
+
+impl Dead {
+    pub fn forget(self) {
+        forget(self.file, &self.path);
+    }
+}
+
+/// All records of uploads that were interrupted.
+pub fn interrupted() -> Vec<Dead> {
+    let Ok(files) = fs::read_dir(uploads()) else {
+        return Vec::new();
+    };
+    let dead = files.flatten().filter_map(|item| {
+        let path = item.path();
+        let file = open_locked(&path, false).ok()?;
+        let record = Record::read(&file).ok()??;
+        let is_certain = lock(&file) == Lock::Ours;
+        is_certain.then_some(Dead { record, file, path })
+    });
+    dead.collect()
 }
 
 #[cfg(test)]
@@ -184,5 +271,16 @@ mod tests {
         entries.insert("b".to_string(), ("y".to_string(), Known::default()));
         assert_eq!(decode(&encode(&entries)).unwrap(), entries);
         assert!(decode(b"nothing").is_err());
+    }
+
+    #[test]
+    fn records_of_uploads() {
+        let hash = "07".repeat(32);
+        let new = Record::parse(&format!("aws b/a b\nc\n{hash} id")).unwrap();
+        assert_eq!(new.place.as_deref(), Some("aws b/a b\nc"));
+        assert_eq!((new.id.as_str(), new.hash), ("id", [7; 32]));
+        let old = Record::parse(&format!("{hash} id")).unwrap();
+        assert!(old.place.is_none() && old.id == "id");
+        assert!(Record::parse("aws b/x").is_none());
     }
 }

@@ -5,7 +5,8 @@ use super::super::payload::{Contents, Range};
 use super::backup::{Backup, directory_of};
 use super::blocks::{self, Match};
 use super::client::{Call, DELETE_AT_ONCE, S3};
-use super::known::{Cache, Started};
+use super::known::Cache;
+use super::pending::{Pending, What};
 use super::{BULK, COPIES, Known, Object, PARTS, Place};
 use super::{REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
 use crate::chunk::read_at;
@@ -18,8 +19,10 @@ use crate::partial::segment;
 use crate::proto::{Entry, Kind};
 use crate::removal;
 use crate::scan::scan_source;
+use crate::select::Selection;
 use crate::session::Config;
 use crate::stats::Stats;
+use crate::tasks;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -51,12 +54,14 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     s3.connect_early(1);
     let tree = {
         let (src, filter) = (src.to_string(), filter.clone());
-        tokio::task::spawn_blocking(move || scan_source(&src, &filter)).await??
+        let selection = Selection::new(&cfg.options)?;
+        let scan = move || scan_source(&src, &filter, selection.as_ref());
+        tasks::spawn_blocking(scan).await??
     };
     for warning in &tree.warnings {
         cfg.events.warn(warning);
     }
-    Stats::add(&stats.errors, tree.read_errors);
+    stats.failed(&tree.failed);
     Stats::add(&stats.files_ignored, tree.ignored);
     if tree.single_file && tree.entries.is_empty() {
         return Ok(1);
@@ -177,7 +182,7 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
         peak: AtomicUsize::new(1),
         typical: Mutex::default(),
     });
-    let mut workers = tokio::task::JoinSet::new();
+    let mut workers = tasks::Set::new();
     for _ in 0..count {
         workers.spawn(sender.clone().work());
     }
@@ -186,7 +191,7 @@ pub async fn upload(src: &str, place: &Place, cfg: &Config, stats: &Arc<Stats>) 
     }
 
     if cfg.options.delete && !tree.single_file {
-        if tree.read_errors > 0 {
+        if !tree.failed.is_empty() {
             cfg.events
                 .warn("the source could not be read completely, nothing was deleted");
         } else {
@@ -325,7 +330,7 @@ struct Large {
     etags: Mutex<Vec<Option<String>>>,
     left: AtomicUsize,
     failed: AtomicBool,
-    started: Mutex<Started>,
+    pending: Mutex<Pending>,
 }
 
 impl Sender {
@@ -392,8 +397,7 @@ impl Sender {
     }
 
     fn report(&self, name: &str, e: &Error) {
-        Stats::add(&self.stats.errors, 1);
-        self.cfg.events.warn(format!("{name}: {e}"));
+        self.stats.fail(&self.cfg.events, name, e);
     }
 
     fn sent(&self, name: &str) {
@@ -463,7 +467,7 @@ impl Sender {
     async fn at_once(&self, key: String, entry: &Entry) -> Result<()> {
         let path = self.base.join(&entry.path);
         let size = entry.size;
-        let read = tokio::task::spawn_blocking(move || contents(File::open(path)?, size));
+        let read = tasks::spawn_blocking(move || contents(File::open(path)?, size));
         let (data, hash) = read.await??;
         let known = Known {
             hash: Some(hash),
@@ -526,13 +530,13 @@ impl Sender {
     /// Starts to send a large file. Its parts are sent by everyone.
     async fn large(&self, key: String, entry: Entry, known: Known) -> Result<()> {
         let path = self.base.join(&entry.path);
-        let file = Arc::new(tokio::task::spawn_blocking(move || File::open(path)).await??);
+        let file = Arc::new(tasks::spawn_blocking(move || File::open(path)).await??);
         let old = self.remote.get(&key);
         let part = part_size(entry.size);
         let (hashes, blocks) = {
             let (file, size) = (file.clone(), entry.size);
             let work = move || blocks::describe(&file, size, part);
-            tokio::task::spawn_blocking(work).await??
+            tasks::spawn_blocking(work).await??
         };
         let count = hashes.parts.len();
         let same = old.is_some_and(|o| o.size == entry.size) && known.hash == Some(hashes.whole);
@@ -547,7 +551,7 @@ impl Sender {
             Some(old) => {
                 let (file, size) = (file.clone(), entry.size);
                 let work = move || blocks::search(&file, size, &known.blocks, old);
-                tokio::task::spawn_blocking(work).await??
+                tasks::spawn_blocking(work).await??
             }
             None => Vec::new(),
         };
@@ -558,40 +562,20 @@ impl Sender {
             *place = place.or(found.map(|m| m.object + (offset - m.file)));
         }
 
-        let mut started = Started::load(&self.s3.identity(), &key);
-        let mut etags = vec![None; count];
-        let mut upload = None;
-        if let Some((id, hash)) = started.upload.clone() {
-            if hash == hashes.whole {
-                if let Some(parts) = self.s3.uploaded(&key, &id, entry.size, part).await? {
-                    for (index, etag) in parts {
-                        etags[index] = Some(etag);
-                    }
-                    upload = Some(id);
-                }
-            } else {
-                // The storage would keep, and charge for, its parts forever.
-                self.s3.abort(&key, &id).await;
-            }
-        }
-        let upload = match upload {
-            Some(id) => id,
-            None => {
-                started.forget();
-                let known = Known {
-                    hash: Some(hashes.whole),
-                    blocks: blocks.clone(),
-                    ..Known::default()
-                };
-                let mut headers = self.known(&entry, known).to_headers();
-                headers.push(content_type(&key));
-                let id = self.s3.start_upload(&key, headers).await?;
-                if let Err(e) = started.save(&id, hashes.whole) {
-                    self.cfg.events.info(format!("cannot write the cache: {e}"));
-                }
-                id
-            }
+        let new = Known {
+            hash: Some(hashes.whole),
+            blocks: blocks.clone(),
+            ..Known::default()
         };
+        let mut headers = self.known(&entry, new).to_headers();
+        headers.push(content_type(&key));
+        let what = What {
+            key: key.clone(),
+            hash: hashes.whole,
+            size: entry.size,
+            part,
+        };
+        let (pending, etags) = Pending::new(&self.s3, what, headers, &self.cfg).await?;
         let missing: Vec<_> = (0..count).filter(|i| etags[*i].is_none()).collect();
         for i in (0..count).filter(|i| etags[*i].is_some()) {
             let (_, len) = segment(entry.size, part, i as u64);
@@ -603,13 +587,13 @@ impl Sender {
             entry,
             part,
             hashes,
-            upload,
+            upload: pending.id().to_string(),
             blocks,
             old_etag: old.map_or(String::new(), |o| o.etag.clone()),
             etags: Mutex::new(etags),
             left: AtomicUsize::new(missing.len()),
             failed: AtomicBool::new(false),
-            started: Mutex::new(started),
+            pending: Mutex::new(pending),
         });
         if missing.is_empty() {
             return self.complete(&large).await;
@@ -792,7 +776,7 @@ impl Sender {
             .s3
             .complete_upload(&large.key, &large.upload, &etags)
             .await?;
-        large.started.lock().expect("started").forget();
+        large.pending.lock().expect("pending").done();
         if let Some(etag) = etag {
             let known = Known {
                 meta: None,
@@ -848,14 +832,12 @@ impl Sender {
                 }
                 let kept = batch.iter().filter(|key| !failed.contains_key(*key));
                 let kept: Vec<_> = kept.cloned().collect();
-                for (key, message) in self.s3.delete(&kept).await? {
-                    failed.insert(key, err!("{message}"));
-                }
+                failed.extend(self.s3.delete(&kept).await?);
             }
             for (key, e) in &failed {
-                Stats::add(&self.stats.errors, 1);
-                let events = &self.cfg.events;
-                events.warn(format!("cannot delete {}: {e}", rel(key)));
+                let (events, rel) = (&self.cfg.events, rel(key));
+                let text = format!("cannot delete {rel}: {e}");
+                self.stats.fail_as(events, &rel, e, &text);
             }
             for key in batch.iter().filter(|key| !failed.contains_key(*key)) {
                 Stats::add(&self.stats.files_deleted, 1);
@@ -868,7 +850,7 @@ impl Sender {
 
 async fn hash_path(path: PathBuf, size: u64) -> Result<Hashes> {
     let work = move || hash_file(&File::open(path)?, size, part_size(size));
-    tokio::task::spawn_blocking(work).await?
+    tasks::spawn_blocking(work).await?
 }
 
 /// What to send of a small file, and its hash.

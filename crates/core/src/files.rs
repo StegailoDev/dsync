@@ -15,9 +15,10 @@ use crate::proto::{self, *};
 use crate::receiver::{ensure_no_symlink_parents, remove_file};
 use crate::scan::{join_safe, walk};
 use crate::session::{Config, Location, Report, Session, at, check_login, error_from};
-use crate::stats::Stats;
+use crate::stats::{Failed, Stats};
+use crate::tasks;
 use crate::wire::{self, Dec, Frame, read_frame};
-use crate::{ErrorKind, bail, err, misuse, web};
+use crate::{ErrorKind, bail, clean, err, misuse, web};
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind::{NotADirectory, NotFound};
@@ -55,7 +56,7 @@ pub enum Outcome {
     Removed,
     /// There is no such file.
     Missing,
-    Failed(String),
+    Failed(Failed),
 }
 
 pub async fn list(place: &str, cfg: &Config) -> Result<Vec<Entry>> {
@@ -68,7 +69,7 @@ pub async fn list(place: &str, cfg: &Config) -> Result<Vec<Entry>> {
             let root = directory(path, path)?;
             let (options, shown) = (cfg.options.clone(), path.clone());
             let read = move || list_local(&root, &shown, &options);
-            let (entries, warnings) = tokio::task::spawn_blocking(read).await??;
+            let (entries, warnings) = tasks::spawn_blocking(read).await??;
             warnings.iter().for_each(|w| cfg.events.warn(w));
             entries
                 .into_iter()
@@ -107,7 +108,7 @@ pub async fn remove(place: &str, paths: Vec<String>, cfg: &Config) -> Result<Rep
         Location::Local(path) => {
             let (root, paths) = (directory(path, path)?, paths.clone());
             let work = move || remove_local(&root, &paths, dry_run);
-            tokio::task::spawn_blocking(work).await?
+            tasks::spawn_blocking(work).await?
         }
         remote => {
             let mut session = start(remote, Role::Remove, cfg).await?;
@@ -124,6 +125,7 @@ pub async fn remove(place: &str, paths: Vec<String>, cfg: &Config) -> Result<Rep
     let stats = Stats::default();
     tell(&paths, &outcomes, &cfg.events, &stats);
     report.receiver = stats.totals();
+    report.failed = stats.all_failed();
     report.elapsed = started.elapsed();
     Ok(report)
 }
@@ -137,9 +139,9 @@ fn tell(paths: &[String], outcomes: &[Outcome], events: &Events, stats: &Stats) 
                 events.emit(Event::Deleted(path));
             }
             Outcome::Missing => {}
-            Outcome::Failed(why) => {
-                Stats::add(&stats.errors, 1);
-                events.warn(format!("cannot delete {path}: {why}"));
+            Outcome::Failed(e) => {
+                events.warn(format!("cannot delete {path}: {}", e.message));
+                stats.failed(std::slice::from_ref(e));
             }
         }
     }
@@ -177,7 +179,15 @@ fn list_local(
     fs::read_dir(root).with_ctx(|| format!("cannot read {shown}"))?;
     let filter = filter(options)?;
     let (mut entries, mut warnings) = (Vec::new(), Vec::new());
-    walk(root, "", &filter, &mut entries, &mut warnings, &mut 0);
+    walk(
+        root,
+        "",
+        &filter,
+        &mut entries,
+        &mut warnings,
+        &mut Vec::new(),
+    );
+    tasks::check()?;
     entries.retain(|e| e.kind == Kind::File);
     Ok((entries, warnings))
 }
@@ -186,10 +196,13 @@ fn list_local(
 fn remove_local(root: &Path, paths: &[String], dry_run: bool) -> Vec<Outcome> {
     let mut safe = HashSet::new();
     let mut remove = |path: &String| -> Result<Outcome> {
-        let abs = join_safe(root, path).map_err(|_| err!("not a path below the directory"))?;
+        let abs = join_safe(root, path)
+            .map_err(|_| err!("not a path below the directory").of(ErrorKind::Usage))?;
         ensure_no_symlink_parents(root, &abs, &mut safe)?;
         let result = match fs::symlink_metadata(&abs) {
-            Ok(meta) if meta.is_dir() => bail!("it is a directory"),
+            Ok(meta) if meta.is_dir() => {
+                return Err(err!("it is a directory").of(ErrorKind::Conflict));
+            }
             Ok(_) if dry_run => Ok(()),
             Ok(_) => remove_file(&abs),
             Err(e) => Err(e),
@@ -200,20 +213,23 @@ fn remove_local(root: &Path, paths: &[String], dry_run: bool) -> Vec<Outcome> {
             Err(e) => Err(e.into()),
         }
     };
-    let or_failed = |r: Result<Outcome>| r.unwrap_or_else(|e| Outcome::Failed(e.to_string()));
-    paths.iter().map(|path| or_failed(remove(path))).collect()
+    let mut or_failed = |path: &String| {
+        let result = tasks::check().and_then(|()| remove(path));
+        result.unwrap_or_else(|e| Outcome::Failed(Failed::new(path, &e)))
+    };
+    paths.iter().map(&mut or_failed).collect()
 }
 
-async fn start(remote: &Location, role: Role, cfg: &Config) -> Result<Session> {
+pub async fn start(remote: &Location, role: Role, cfg: &Config) -> Result<Session> {
     let mut cfg = cfg.clone();
     // More would only help with file contents.
     cfg.connections = 1;
     Session::start(remote, role, 0, &cfg, Arc::default()).await
 }
 
-type Control<'a> = (&'a mut quinn::SendStream, &'a mut quinn::RecvStream);
+pub type Control<'a> = (&'a mut quinn::SendStream, &'a mut quinn::RecvStream);
 
-fn control(session: &mut Session) -> Result<Control<'_>> {
+pub fn control(session: &mut Session) -> Result<Control<'_>> {
     let control = session.control.as_mut();
     let (cs, cr) = control.ok_or_else(|| err!("no session"))?;
     Ok((cs, cr))
@@ -241,6 +257,7 @@ async fn receive_list(session: &mut Session, events: &Events) -> Result<Vec<Entr
 }
 
 async fn request_removal(session: &mut Session, paths: &[String]) -> Result<Vec<Outcome>> {
+    let features = session.features;
     let (cs, cr) = control(session)?;
     let put = |path: &String, f: &mut Frame| {
         f.str(path);
@@ -250,12 +267,24 @@ async fn request_removal(session: &mut Session, paths: &[String]) -> Result<Vec<
         Ok(match d.u8()? {
             0 => Outcome::Removed,
             1 => Outcome::Missing,
-            _ => Outcome::Failed(d.str()?.to_string()),
+            _ => {
+                let e = Error::new(d.str()?);
+                let kind = match features & F_DETAILS {
+                    0 => ErrorKind::Other,
+                    _ => ErrorKind::from_name(d.str()?),
+                };
+                Outcome::Failed(Failed::new("", &e.of(kind)))
+            }
         })
     };
-    let outcomes = receive_all(cr, T_REMOVED, get).await?;
+    let mut outcomes = receive_all(cr, T_REMOVED, get).await?;
     if outcomes.len() != paths.len() {
         bail!("unexpected answer");
+    }
+    for (path, outcome) in paths.iter().zip(&mut outcomes) {
+        if let Outcome::Failed(e) = outcome {
+            e.path.clone_from(path);
+        }
     }
     Ok(outcomes)
 }
@@ -273,22 +302,28 @@ pub async fn serve(
     let work = async {
         if role == Role::List {
             let read = move || list_local(&root, &shown, &options);
-            let (entries, warnings) = tokio::task::spawn_blocking(read).await??;
+            let (entries, warnings) = tasks::spawn_blocking(read).await??;
             return send_list(&mut cs, &entries, &warnings, features).await;
+        }
+        if role == Role::Clean {
+            return clean::serve((&mut cs, &mut cr), root, options, events).await;
         }
         let paths = receive_all(&mut cr, T_REMOVE, |d| Ok(d.str()?.to_string())).await?;
         let work = move || {
             let outcomes = remove_local(&root, &paths, options.dry_run);
             (paths, outcomes)
         };
-        let (paths, outcomes) = tokio::task::spawn_blocking(work).await?;
+        let (paths, outcomes) = tasks::spawn_blocking(work).await?;
         tell(&paths, &outcomes, events, &Stats::default());
         let put = |outcome: &Outcome, f: &mut Frame| {
             match outcome {
                 Outcome::Removed => f.u8(0),
                 Outcome::Missing => f.u8(1),
-                Outcome::Failed(why) => f.u8(2).str(why),
+                Outcome::Failed(e) => f.u8(2).str(&e.message),
             };
+            if let (Outcome::Failed(e), true) = (outcome, features & F_DETAILS != 0) {
+                f.str(e.kind.as_str());
+            }
         };
         send_all(&mut cs, T_REMOVED, &outcomes, put).await
     };
@@ -330,7 +365,7 @@ async fn send_list(
 }
 
 /// Sends items in frames that begin with whether they are the last one.
-async fn send_all<T>(
+pub async fn send_all<T>(
     cs: &mut quinn::SendStream,
     ty: u8,
     items: &[T],
@@ -352,7 +387,7 @@ async fn send_all<T>(
     }
 }
 
-async fn receive_all<T>(
+pub async fn receive_all<T>(
     cr: &mut quinn::RecvStream,
     ty: u8,
     get: impl Fn(&mut Dec<'_>) -> Result<T>,
@@ -386,6 +421,7 @@ mod tests {
         let cfg = Config::default();
         check(crate::list_async("x", &cfg));
         check(crate::remove_async("x", &["y"], &cfg));
+        check(crate::clean_async("x", Duration::ZERO, &cfg));
         check(crate::remove_async("x", &["y".to_string()], &cfg));
     }
 }

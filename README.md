@@ -16,6 +16,7 @@ dsync watch ./project/ user@server:project/     # keep both the same
 dsync ./photos/ s3://bucket/photos/             # to S3, or from it
 dsync https://example.com/image.iso .           # download over 10 connections
 dsync probe user@server:                        # which way is the fastest?
+dsync clean s3://bucket/backups/                # remove unfinished uploads
 ```
 
 Uploading 1 GiB from a Windows PC to a Linux server over the internet:

@@ -65,7 +65,7 @@ pub fn parse(text: &str, now: SystemTime) -> Result<SystemTime> {
 }
 
 /// `1d12h`
-fn duration(text: &str) -> Option<Duration> {
+pub fn duration(text: &str) -> Option<Duration> {
     let mut rest = text;
     let mut total = 0u64;
     while !rest.is_empty() {
@@ -94,7 +94,7 @@ fn numbers(text: &str, separator: char, digits: &[usize]) -> Option<Vec<i64>> {
 }
 
 /// Returns what is in front of the time zone, and its offset in seconds.
-fn split_zone(time: &str) -> Option<(&str, Option<i64>)> {
+pub fn split_zone(time: &str) -> Option<(&str, Option<i64>)> {
     if let Some(clock) = time.strip_suffix(['Z', 'z']) {
         return Some((clock, Some(0)));
     }

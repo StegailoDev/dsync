@@ -9,9 +9,11 @@ use crate::proto::Options;
 use crate::receiver::{self, ensure_no_symlink_parents};
 use crate::session::Config;
 use crate::stats::Stats;
+use crate::tasks;
 use crate::{ErrorKind, bail, err, misuse};
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -66,6 +68,9 @@ pub fn prepare(cfg: &Config) -> Result<Config> {
     Ok(cfg)
 }
 
+/// Bytes to copy at a time. Nothing can stop that.
+const COPY: u64 = 64 << 20;
+
 /// Says that more would be deleted than allowed.
 pub fn too_many(files: u64, most: u64) -> Error {
     err!("{files} files would be deleted, but --max-delete allows only {most}")
@@ -75,8 +80,8 @@ pub fn too_many(files: u64, most: u64) -> Error {
 
 /// The same for the user, if everything else is done nevertheless.
 pub fn skip(why: &Error, stats: &Stats, events: &Events) {
-    Stats::add(&stats.errors, 1);
-    events.warn(format!("nothing was deleted: {}", why.full()));
+    let text = format!("nothing was deleted: {}", why.full());
+    stats.fail_as(events, "", why, &text);
 }
 
 /// Everything that is replaced or deleted below `root` goes through this.
@@ -315,7 +320,10 @@ fn copy(from: &Path, to: &Path, meta: &Metadata) -> Result<()> {
         bail!("links cannot be copied");
     }
     let tmp = Temp::new(to)?;
-    std::io::copy(&mut File::open(from)?, &mut tmp.file())?;
+    let from_file = File::open(from)?;
+    while std::io::copy(&mut (&from_file).take(COPY), &mut tmp.file())? > 0 {
+        tasks::check()?;
+    }
     Meta::read(from, meta).apply(tmp.path(), Some(tmp.file()), true)?;
     tmp.install(to)
 }

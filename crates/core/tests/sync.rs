@@ -870,3 +870,267 @@ fn is_not_faster_than_allowed() {
     }
     assert!(same(&t.path("src/big"), &t.path("down/big")));
 }
+
+/// The hidden files in a directory.
+fn hidden(dir: &Path) -> usize {
+    let Ok(items) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let names = items.flatten().map(|i| i.file_name());
+    names
+        .filter(|n| n.to_string_lossy().starts_with('.'))
+        .count()
+}
+
+/// Waits until something large has arrived in part.
+fn wait_for_part(dir: &Path) {
+    let has = |name: &str, least: u64| {
+        let meta = fs::metadata(dir.join(name));
+        meta.is_ok_and(|m| m.len() > least)
+    };
+    for _ in 0..2000 {
+        if has(".big.dsync-log", 60) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("nothing has arrived");
+}
+
+/// Whatever is cancelled has ended completely when the call returns, or soon after
+/// its future was dropped. What stays can be continued, or removed.
+#[test]
+fn stops_and_cleans_up() {
+    let t = TempDir::new("cancel");
+    fs::create_dir_all(t.path("root")).unwrap();
+    let (url, cfg) = daemon(&t, false);
+    fs::write(t.path("src/big"), noise(60 << 20, 3)).unwrap();
+    fs::write(t.path("src/small"), "small").unwrap();
+    let ways = [
+        (t.arg("src/"), t.arg("local"), t.path("local")),
+        (t.arg("src/"), format!("{url}/up"), t.path("root/up")),
+        (t.arg("src/"), t.arg("root/from"), t.path("root/from")),
+        (format!("{url}/from/"), t.arg("down"), t.path("down")),
+    ];
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (from, to, dir) in &ways {
+        if from.contains("/from/") {
+            // Something to load.
+            dsync::sync(&t.arg("src/"), &t.arg("root/from"), &cfg).unwrap();
+        }
+        for (resume, drops) in [(false, false), (false, true), (true, false), (true, true)] {
+            let again = cfg.clone();
+            let mut cfg = cfg.clone();
+            cfg.cancel = dsync::Cancel::new();
+            cfg.set("bwlimit", "30M").unwrap();
+            cfg.set("resume", &resume.to_string()).unwrap();
+            let cancel = cfg.cancel.clone();
+            let transfer = {
+                let (from, to) = (from.clone(), to.clone());
+                runtime.spawn(async move { dsync::sync_async(&from, &to, &cfg).await })
+            };
+            if resume {
+                wait_for_part(dir);
+            } else {
+                while hidden(dir) == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            let started = std::time::Instant::now();
+            let is_remote = to.starts_with("dsync:");
+            let expected = if resume { 2 } else { 0 };
+            if drops {
+                transfer.abort();
+            } else {
+                cancel.cancel();
+                let e = runtime.block_on(transfer).unwrap().unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Cancelled, "{e}");
+                // The other side ends on its own.
+                assert!(is_remote || hidden(dir) == expected, "{to} {resume}");
+            }
+            while hidden(dir) != expected {
+                assert!(started.elapsed() < Duration::from_secs(5), "{to} {resume}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let time = started.elapsed();
+            assert!(time < Duration::from_secs(3), "{to} {resume}: {time:?}");
+            assert!(!dir.join("big").exists());
+            if resume && drops {
+                let r = dsync::sync(from, to, &again).unwrap();
+                let kept = r.receiver.matched_bytes;
+                assert!(kept >= 4 << 20, "{to}: {kept}");
+                assert!(same(&t.path("src/big"), &dir.join("big")));
+                assert_eq!(hidden(dir), 0);
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+    // It stays cancelled.
+    let mut cfg = Config::default();
+    cfg.cancel.clone().cancel();
+    let e = dsync::sync(&t.arg("src/"), &t.arg("local"), &cfg).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled);
+    assert!(dsync::list(&t.arg("src"), &cfg).is_err());
+    cfg.cancel = dsync::Cancel::new();
+    assert_eq!(dsync::list(&t.arg("src"), &cfg).unwrap().len(), 2);
+}
+
+/// Without continuing, nothing that is already there is used either.
+#[test]
+fn removes_what_is_left() {
+    let t = TempDir::new("clean");
+    fs::create_dir_all(t.path("root/up/sub")).unwrap();
+    let (url, cfg) = daemon(&t, false);
+    let day = Duration::from_secs(86400);
+    for (place, dir) in [
+        (t.arg("root/up"), t.path("root/up")),
+        (format!("{url}/up"), t.path("root/up")),
+    ] {
+        let leave = || {
+            for name in [".a.dsync-part", ".a.dsync-log", "sub/.b.7-1.dsync-tmp", "c"] {
+                fs::write(dir.join(name), "12345").unwrap();
+            }
+        };
+        leave();
+        let mut cfg = cfg.clone();
+        let log = recorder(&mut cfg);
+        let new = dsync::clean(&place, day, &cfg).unwrap();
+        assert_eq!((new.removed.len(), new.newer, new.in_use), (0, 2, 0));
+        cfg.options.dry_run = true;
+        let found = dsync::clean(&place, Duration::ZERO, &cfg).unwrap();
+        assert_eq!(hidden(&dir) + hidden(&dir.join("sub")), 3);
+        cfg.options.dry_run = false;
+        let removed = dsync::clean(&place, Duration::ZERO, &cfg).unwrap();
+        assert_eq!(found, removed);
+        let names: Vec<_> = removed.removed.iter().map(|l| &l.path[..]).collect();
+        assert_eq!(names, [".a.dsync-part", "sub/.b.7-1.dsync-tmp"]);
+        assert!(removed.bytes() <= 15 && removed.failed.is_empty());
+        assert_eq!(log.lock().unwrap().len(), 4);
+        assert_eq!(files(&dir), ["c"]);
+        assert!(
+            removed
+                .to_json()
+                .contains("\"in_use\":0,\"newer\":0,\"failed\":[]}")
+        );
+
+        let e = dsync::clean(&format!("{place}/none"), day, &cfg).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+
+        // It is also what a transfer does with its own.
+        leave();
+        fs::write(t.path("src/a"), noise(20 << 20, 5)).unwrap();
+        cfg.set("resume", "false").unwrap();
+        let r = dsync::sync(&t.arg("src/"), &place, &cfg).unwrap();
+        assert_eq!((r.errors(), hidden(&dir)), (0, 0));
+        fs::remove_file(dir.join("a")).unwrap();
+        dsync::clean(&place, Duration::ZERO, &cfg).unwrap();
+    }
+    // Not while it is needed.
+    let place = format!("{url}/up");
+    let (from, to, mut slow) = (t.arg("src/"), place.clone(), cfg.clone());
+    slow.set("bwlimit", "20M").unwrap();
+    let transfer = std::thread::spawn(move || dsync::sync(&from, &to, &slow).unwrap());
+    while hidden(&t.path("root/up")) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for place in [&place, &t.arg("root/up")] {
+        let found = dsync::clean(place, Duration::ZERO, &cfg).unwrap();
+        assert_eq!((found.removed.len(), found.in_use), (0, 1), "{found:?}");
+    }
+    assert_eq!(transfer.join().unwrap().errors(), 0);
+    assert!(same(&t.path("src/a"), &t.path("root/up/a")));
+
+    let e = dsync::clean("https://example.org/", day, &cfg).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Usage);
+}
+
+#[test]
+fn copies_only_the_files_in_a_list() {
+    let t = TempDir::new("list");
+    fs::create_dir_all(t.path("root")).unwrap();
+    let (url, cfg) = daemon(&t, false);
+    for name in [
+        "a",
+        "b",
+        "deep/x",
+        "deep/y",
+        "deep/er/1",
+        "deep/er/2",
+        "deep/er/z.log",
+    ] {
+        fs::write(t.path("src").join(name), name).unwrap();
+        fs::create_dir_all(t.path("root/src/deep/er")).unwrap();
+        fs::write(t.path("root/src").join(name), name).unwrap();
+    }
+    let list = "a\r\n\n./deep/er/\ndeep/er/1\n/deep/x\nnone\ndeep/none/x\n";
+    fs::write(t.path("list"), list).unwrap();
+    for (from, to, dir) in [
+        (t.arg("src"), t.arg("local"), t.path("local")),
+        (t.arg("src/"), format!("{url}/up"), t.path("root/up")),
+        (format!("{url}/src"), t.arg("down"), t.path("down")),
+    ] {
+        let mut cfg = cfg.clone();
+        let log = recorder(&mut cfg);
+        cfg.set("files-from", &t.arg("list")).unwrap();
+        cfg.set("exclude", "*.log").unwrap();
+        let r = dsync::sync(&from, &to, &cfg).unwrap();
+        assert_eq!(files(&dir), ["a", "deep/er/1", "deep/er/2", "deep/x"]);
+        assert_eq!((r.receiver.files_transferred, r.errors()), (4, 2));
+        // One is ignored because of its name, and the others because nobody asked.
+        assert_eq!(r.sender.files_ignored, 1);
+        let mut failed: Vec<_> = r.failed.iter().map(|e| (&e.path[..], e.kind)).collect();
+        failed.sort_by_key(|(path, _)| *path);
+        let missing = ErrorKind::NotFound;
+        assert_eq!(failed, [("deep/none/x", missing), ("none", missing)]);
+        let json = r.to_json();
+        assert!(
+            json.contains("{\"path\":\"none\",\"code\":\"not_found\","),
+            "{json}"
+        );
+        let log = log.lock().unwrap();
+        let warnings = log.iter().filter(|l| l.starts_with("warning"));
+        assert_eq!(warnings.count(), 2, "{log:?}");
+    }
+    let usage = |change: &dyn Fn(&mut Config), from: &str| {
+        let mut cfg = Config::default();
+        cfg.options.files = Some(vec!["a".into()]);
+        change(&mut cfg);
+        let e = dsync::sync(from, &t.arg("local"), &cfg).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Usage, "{e}");
+    };
+    usage(&|cfg| cfg.options.delete = true, &t.arg("src"));
+    usage(&|cfg| cfg.two_way = true, &t.arg("src"));
+    usage(
+        &|cfg| cfg.options.files = Some(vec!["../a".into()]),
+        &t.arg("src"),
+    );
+    usage(&|_| {}, &t.arg("src/a"));
+    usage(&|_| {}, "https://example.org/a");
+}
+
+/// Each file with what is wrong with it, from both sides.
+#[test]
+fn tells_why_files_failed() {
+    let t = TempDir::new("reasons");
+    fs::create_dir_all(t.path("root/up/taken/by")).unwrap();
+    fs::write(t.path("root/up/taken/by/files"), "x").unwrap();
+    let (url, cfg) = daemon(&t, false);
+    fs::write(t.path("src/taken"), "a file").unwrap();
+    fs::write(t.path("src/ok"), "ok").unwrap();
+    let up = format!("{url}/up");
+    let r = dsync::sync(&t.arg("src/"), &up, &cfg).unwrap();
+    assert_eq!((r.errors(), r.failed.len()), (1, 1));
+    assert_eq!(r.failed[0].path, "taken");
+    assert_eq!(r.failed[0].kind, ErrorKind::Conflict, "{:?}", r.failed);
+    let local = t.arg("root/up");
+    for place in [&up, &local] {
+        let r = dsync::remove(place, &["taken", "ok2", "../x"], &cfg).unwrap();
+        let failed: Vec<_> = r.failed.iter().map(|e| &e.path[..]).collect();
+        assert_eq!(failed, ["taken", "../x"]);
+        assert_eq!(r.failed[0].kind, ErrorKind::Conflict, "{:?}", r.failed);
+    }
+}

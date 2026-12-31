@@ -3,6 +3,7 @@
 
 use super::payload::Payload;
 use crate::error::{Context, Error, Result};
+use crate::tasks;
 use crate::{ErrorKind, bail, err, transport};
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
@@ -312,7 +313,7 @@ impl Client {
     }
 
     async fn tls(&self) -> Result<Arc<rustls::ClientConfig>> {
-        let load = || async { tokio::task::spawn_blocking(tls_config).await? };
+        let load = || async { tasks::spawn_blocking(tls_config).await? };
         self.tls.get_or_try_init(load).await.cloned()
     }
 
@@ -616,10 +617,13 @@ pub fn parse_date(s: &str) -> Option<i64> {
     Some(from_civil(year, month, day, h * 3600 + m * 60 + s))
 }
 
-/// Reads dates like `2024-01-31T12:00:00.000Z`.
+/// Reads dates like `2024-01-31T12:00:00.000Z` or `2024-01-31T15:00:00+03:00`.
 pub fn parse_iso(s: &str) -> Option<i64> {
-    let digits: String = s.chars().filter(char::is_ascii_digit).collect();
-    parse_compact(&digits)
+    let (date, time) = s.trim().split_once('T')?;
+    let (clock, zone) = crate::when::split_zone(time)?;
+    let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+    let time = parse_compact(&(digits(date) + &digits(clock)))?;
+    Some(time - zone.unwrap_or(0) * 1_000_000_000)
 }
 
 /// Reads dates like `20240131120000`, sometimes with a fraction.
@@ -725,6 +729,8 @@ mod tests {
         assert_eq!(date("yesterday"), None);
         let iso = parse_iso("1994-11-06T08:49:37.500Z");
         assert_eq!(iso, Some(784_111_777_000_000_000));
+        assert_eq!(parse_iso("1994-11-06T03:49:37-05:00"), iso);
+        assert_eq!(parse_iso("yesterday"), None);
         for (data, text) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj")] {
             assert_eq!(base64(data.as_bytes()), text);
             assert_eq!(unbase64(text).unwrap(), data.as_bytes());

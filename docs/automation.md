@@ -37,18 +37,26 @@ With `--json`, stdout has nothing but JSON, one object per line. Each has an
 | `watching` | `dsync watch`: both sides are the same now | `files`, `bytes` |
 | `synced` | `dsync watch`: changes were copied | `to_dst`, `to_src`, `moved`, `deleted`, `literal_bytes`, `elapsed_s` |
 | `report` | the last line, if it worked | see below |
+| `cleaned` | the last line of `dsync clean` | `removed` (`path`, `size` and `mtime` of each), `bytes`, `in_use`, `newer`, `failed` |
 | `probe` | the last line of `dsync probe` | `routes`, `fastest`, `compression` |
 | `error` | the last line, if it failed | `error` |
 
 ```json
 {"event":"file","path":"reports/2026.csv"}
-{"event":"report","files":120,"dirs":8,"bytes":73400320,"files_transferred":1,"files_unchanged":119,"files_deleted":0,"files_ignored":14,"errors":0,"elapsed_s":0.412}
+{"event":"report","files":120,"dirs":8,"bytes":73400320,"files_transferred":1,"files_unchanged":119,"files_deleted":0,"files_ignored":14,"errors":0,"elapsed_s":0.412,"failed":[]}
 ```
 
 This is a part of the report. `files_transferred`, `files_unchanged` and
 `files_deleted` say what was done, or with `-n` what would be. `errors` are files
 that failed, and `files_ignored` those left out by `--ignore`, `--since` and the like.
 `literal_bytes` had to be sent, `matched_bytes` were there already.
+
+`failed` tells which files failed and why, with the [codes](automation.md#errors) below. There are at
+most 10,000 from each side, and none from the other side if its dsync is older than 0.6.
+
+```json
+"failed":[{"path":"reports/2025.csv","code":"permission_denied","message":"Permission denied (os error 13)"}]
+```
 
 ## Errors
 
@@ -106,6 +114,16 @@ dsync --json --bwlimit 5M ./videos/ s3://bucket/videos/
 
 # A file that has to be the right one
 dsync --json --digest sha256:9f86d0… https://example.com/image.iso ./image.iso
+```
+
+```sh
+# Backups with a new name each time: leave nothing behind, and remove what
+# is there after a crash
+dsync --json --no-resume "db-$(date +%F).tar" s3://bucket/backups/
+dsync --json clean s3://bucket/backups/
+
+# Only what another program has chosen
+find-new-reports | dsync --json --files-from - user@server:reports ./reports/
 ```
 
 ```python

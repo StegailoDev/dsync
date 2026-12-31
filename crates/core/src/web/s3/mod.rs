@@ -8,17 +8,20 @@ mod auth;
 mod backup;
 mod between;
 mod blocks;
+mod clean;
 mod client;
 mod download;
 mod files;
 mod known;
 mod pair;
+mod pending;
 mod upload;
 mod xml;
 
 pub use auth::sha256;
 pub use between::between;
 pub use blocks::{Match, search};
+pub use clean::clean;
 pub use client::{Call, S3};
 pub use download::{download, split_target, verify};
 pub use files::{list, remove};
@@ -27,9 +30,9 @@ pub use upload::upload;
 
 use crate::error::Result;
 use crate::meta::Meta;
+use crate::tasks::Set;
 use crate::{ErrorKind, err, misuse};
 use hyper::HeaderMap;
-use tokio::task::JoinSet;
 
 /// Files that are larger than two of these are sent in parts.
 const PART: u64 = 8 << 20;
@@ -199,7 +202,7 @@ where
     R: Send + 'static,
     F: Future<Output = R> + Send + 'static,
 {
-    let mut tasks = JoinSet::new();
+    let mut tasks = Set::new();
     let mut out = Vec::new();
     for item in items {
         while tasks.len() >= limit {

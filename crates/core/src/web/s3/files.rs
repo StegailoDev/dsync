@@ -6,11 +6,13 @@ use super::{Known, Object, Place, REQUESTS_FOR_SMALL, for_all};
 use crate::error::Result;
 use crate::files::{Entry, Outcome, filter};
 use crate::session::Config;
+use crate::stats::Failed;
+use crate::{ErrorKind, err};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Prefix of the keys of all files at a place.
-fn prefix(place: &Place) -> String {
+pub fn prefix(place: &Place) -> String {
     match place.key.trim_end_matches('/') {
         "" => String::new(),
         key => format!("{key}/"),
@@ -85,10 +87,11 @@ pub async fn remove(place: &Place, paths: &[String], cfg: &Config) -> Result<Vec
     let failed: HashMap<_, _> = failed.into_iter().collect();
     let outcome = |path: &String| {
         if !is_usable(path) {
-            return Outcome::Failed("not a path below the directory".into());
+            let e = err!("not a path below the directory").of(ErrorKind::Usage);
+            return Outcome::Failed(Failed::new(path, &e));
         }
         match failed.get(&format!("{prefix}{path}")) {
-            Some(why) => Outcome::Failed(why.clone()),
+            Some(e) => Outcome::Failed(Failed::new(path, e)),
             None => Outcome::Removed,
         }
     };

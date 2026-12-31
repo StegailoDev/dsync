@@ -357,6 +357,41 @@ fn continues_unless_the_file_changed() {
     assert_eq!(r.receiver.matched_bytes, 0);
 }
 
+/// Nothing stays, neither after an error nor when it is cancelled.
+#[test]
+fn leaves_nothing_without_continuing() {
+    let t = TempDir::new("leaves");
+    let site = Site {
+        breaks_after: 5 << 19,
+        ..Site::new(noise(32 << 20))
+    };
+    let (_, url) = site.start();
+    let (mut cfg, _) = config();
+    cfg.set("retries", "0").unwrap();
+    cfg.set("resume", "false").unwrap();
+    let left = || fs::read_dir(t.arg("in")).map_or(0, |dir| dir.count());
+    let r = dsync::sync(&url, &t.arg("in/"), &cfg).unwrap();
+    assert_eq!((r.errors(), left()), (1, 0));
+    assert_eq!(r.failed[0].path, "big file.bin");
+    assert_eq!(r.failed[0].kind, ErrorKind::Connection, "{:?}", r.failed);
+
+    let slow = Site {
+        pause: Duration::from_millis(20),
+        ..Site::new(noise(32 << 20))
+    };
+    let (_, url) = slow.start();
+    let cancel = cfg.cancel.clone();
+    let to = t.arg("in/");
+    let transfer = std::thread::spawn(move || dsync::sync(&url, &to, &cfg));
+    while left() == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    cancel.cancel();
+    let e = transfer.join().unwrap().unwrap_err();
+    assert_eq!((e.kind(), left()), (ErrorKind::Cancelled, 0));
+}
+
 /// On every connection, and in place of what is in the URL.
 #[test]
 fn logs_in_to_web_servers() {
@@ -915,6 +950,103 @@ fn lists_and_removes_files_in_s3() {
     for place in [&place, &format!("{place}-other")] {
         dsync::sync(&t.arg("src/"), place, &delete).unwrap();
         assert!(paths(place, &cfg).is_empty());
+    }
+}
+
+/// Uploads that were interrupted, and those that must not be touched.
+#[test]
+#[ignore = "needs a storage in DSYNC_TEST_S3"]
+fn removes_unfinished_uploads() {
+    let t = TempDir::new("s3-clean");
+    let place = std::env::var("DSYNC_TEST_S3").unwrap();
+    let place = format!("{place}/dsync-clean-{}", std::process::id());
+    let now = Duration::ZERO;
+    fs::create_dir_all(t.arg("src")).unwrap();
+    fs::write(t.arg("src/big"), noise(100 << 20)).unwrap();
+    let clean = |cfg: &Config| dsync::clean(&place, now, cfg).unwrap();
+    let interrupted = |resume: bool, change: &dyn Fn()| {
+        let (mut cfg, _) = config();
+        cfg.set("bwlimit", "30M").unwrap();
+        cfg.set("resume", &resume.to_string()).unwrap();
+        let cancel = cfg.cancel.clone();
+        let (from, to) = (t.arg("src/"), place.clone());
+        let transfer = std::thread::spawn(move || dsync::sync(&from, &to, &cfg));
+        std::thread::sleep(Duration::from_millis(2500));
+        change();
+        cancel.cancel();
+        let e = transfer.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Cancelled, "{e}");
+    };
+    let (cfg, _) = config();
+    let mut dry_run = cfg.clone();
+    dry_run.set("dry-run", "true").unwrap();
+
+    // While it runs, it is in use.
+    interrupted(true, &|| {
+        let found = clean(&cfg);
+        assert_eq!((found.removed.len(), found.in_use), (0, 1), "{found:?}");
+    });
+    let found = clean(&dry_run);
+    assert_eq!(found.removed.len(), 1, "{found:?}");
+    let leftover = &found.removed[0];
+    assert_eq!(leftover.path, "big");
+    assert!(leftover.size >= 4 << 20, "{leftover:?}");
+    let new = dsync::clean(&place, Duration::from_secs(3600), &cfg).unwrap();
+    assert_eq!((new.removed.len(), new.newer), (0, 1));
+    let mut other = cfg.clone();
+    other.set("exclude", "big").unwrap();
+    assert_eq!(clean(&other), Default::default());
+    // It can still be continued.
+    let r = dsync::sync(&t.arg("src/"), &place, &cfg).unwrap();
+    assert!(r.receiver.matched_bytes >= 4 << 20, "{r:?}");
+    assert_eq!(clean(&dry_run), Default::default());
+    dsync::remove(&place, &["big"], &cfg).unwrap();
+
+    interrupted(true, &|| {});
+    assert_eq!(clean(&cfg).removed.len(), 1);
+    assert_eq!(clean(&cfg), Default::default());
+
+    // Without continuing, there is nothing to remove.
+    interrupted(false, &|| {});
+    assert_eq!(clean(&dry_run), Default::default());
+    let mut never = cfg.clone();
+    never.set("resume", "false").unwrap();
+    interrupted(true, &|| {});
+    let r = dsync::sync(&t.arg("src/"), &place, &never).unwrap();
+    assert_eq!((r.receiver.matched_bytes, r.errors()), (0, 0));
+    assert_eq!(clean(&dry_run), Default::default());
+    dsync::remove(&place, &["big"], &cfg).unwrap();
+}
+
+#[test]
+#[ignore = "needs a storage in DSYNC_TEST_S3"]
+fn copies_files_in_a_list_from_s3() {
+    let t = TempDir::new("s3-list");
+    let place = std::env::var("DSYNC_TEST_S3").unwrap();
+    let place = format!("{place}/dsync-list-{}", std::process::id());
+    fs::create_dir_all(t.arg("src/deep/er")).unwrap();
+    let names = ["a", "a &%+я", "b", "deep/er/1", "deep/er/2", "deep/x"];
+    for name in names {
+        fs::write(t.arg("src/") + name, name).unwrap();
+    }
+    let (cfg, _) = config();
+    dsync::sync(&t.arg("src/"), &place, &cfg).unwrap();
+    let mut some = cfg.clone();
+    let files = ["a &%+я", "deep/er/", "none"];
+    some.options.files = Some(files.map(String::from).to_vec());
+    let copy = format!("{place}-copy");
+    for to in [t.arg("down"), copy.clone()] {
+        let r = dsync::sync(&place, &to, &some).unwrap();
+        assert_eq!((r.receiver.files_transferred, r.errors()), (3, 1), "{to}");
+        assert_eq!(r.failed[0].path, "none");
+        assert_eq!(r.failed[0].kind, ErrorKind::NotFound);
+        let paths = dsync::list(&to, &cfg).unwrap().into_iter().map(|e| e.path);
+        assert!(paths.eq(["a &%+я", "deep/er/1", "deep/er/2"]), "{to}");
+        let r = dsync::sync(&place, &to, &some).unwrap();
+        assert_eq!(r.receiver.files_unchanged, 3, "{to}");
+    }
+    for place in [&place, &copy] {
+        dsync::remove(place, &names, &cfg).unwrap();
     }
 }
 

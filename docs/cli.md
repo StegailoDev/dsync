@@ -4,6 +4,7 @@
 dsync [OPTIONS] SRC DST              copy
 dsync watch [OPTIONS] A B            keep both the same until Ctrl-C
 dsync probe [OPTIONS] SRC [DST]      measure which way is the fastest
+dsync clean [OPTIONS] PLACE          remove what interrupted transfers have left
 dsync serve --root DIR [OPTIONS]     run a daemon
 ```
 
@@ -31,6 +32,7 @@ One of the two must be local, except from S3 to S3.
 | `--delete` | delete destination entries that are missing from the source |
 | `--max-delete N` | if more files than `N` [would be deleted](#not-losing-anything), delete none |
 | `--backup-dir DIR` | keep [what is replaced or deleted](#not-losing-anything) in `DIR` |
+| `--files-from FILE` | only the files and directories [in this list](#from-a-list) |
 | `--ignore PATTERN` | leave [matching paths](#which-files) alone; repeatable |
 | `--ignore-regex REGEX` | the same with a regular expression; repeatable |
 | `--since TIME` | only files created or modified [since then](#by-time) |
@@ -99,6 +101,26 @@ dsync --before 2026-12-01 ./photos/ user@nas:photos/
 What is left out is never deleted at the destination, not even with `--delete`. A file
 has to pass all of these options.
 
+### From a list
+
+```sh
+printf '%s\n' 2026/12/db.tar config/ | dsync --files-from - user@server:backups ./restored/
+```
+
+`--files-from FILE` copies only what is listed in `FILE`, or in the standard input with
+`-`. Each line is one path, which starts in `SRC`: a file, or a directory with everything
+in it. Empty lines are skipped.
+
+* The files keep their paths, so `2026/12/db.tar` becomes `restored/2026/12/db.tar`.
+* `SRC` has to be a directory. Its own name is never added, with or without a `/` at its
+  end.
+* For a path that does not exist there is a warning, and the exit status is `23`. All
+  others are copied.
+* Only the directories in the list are read. In S3, a few files out of very many are
+  asked for one by one instead of listing the bucket.
+* `--ignore`, `--since` and the like apply as well. `--delete`, `--two-way` and `watch`
+  do not go together with it, and web servers have no directories.
+
 ### By name
 
 `--ignore PATTERN`, also spelled `--ignore-path` or `--exclude`:
@@ -162,14 +184,13 @@ terminal, unless `NO_COLOR` is set.
 | `-j N`, `--jobs N` | files and segments in flight, default 8 |
 | `--connections N` | parallel connections, default 4; [twice as many](how-it-works.md#several-connections) over TCP |
 | `--cc cubic\|bbr` | congestion controller of direct connections |
+| `--no-resume` | [leave nothing behind](#after-an-interruption) after an error or Ctrl-C |
 | `--retries N` | attempts to connect again, without any progress in between, after a connection broke; default 5 |
 
 Compression turns itself off for data that does not compress, so there is
 rarely a reason to disable it.
 
-If a connection breaks, dsync connects again and goes on. If dsync itself is
-stopped, large files that are not complete stay next to their destination as
-`.dsync-part` files, and the same command continues them.
+If a connection breaks, dsync connects again and goes on.
 
 ### Using only a part of the line
 
@@ -186,6 +207,85 @@ It applies to everything that is copied, also between two directories on one com
 In both directions, it applies to each of them. File lists, hashes and the overhead of the
 connections come on top, and so does what the storage copies itself from S3 to S3.
 `dsync probe` ignores it.
+
+## After an interruption
+
+If dsync is stopped, what has arrived of large files stays, and the same command goes on
+with it. Usually that is all there is to know. But **if the file never comes again**, such
+as a backup with the date in its name, **nothing removes what is left of it**:
+
+| where | what stays | |
+|---|---|---|
+| directories, also remote ones | `.NAME.dsync-part` and `.NAME.dsync-log` next to where the file would be, up to the size of the file | hidden on Linux, because of the dot |
+| directories, after a crash or `kill -9` | `.NAME.….dsync-tmp`, usually small | the same |
+| S3 | an unfinished multipart upload | **costs money** like any other data, but is in no list of files |
+
+This helps:
+
+* `--no-resume` removes everything at once after an error or Ctrl-C, on both sides. The
+  next transfer begins again, and so does a large file if the connection to another dsync
+  breaks. It does not help if dsync itself has no chance to do anything, as with
+  `kill -9` or a power failure.
+* `dsync clean` removes what is there already.
+* In S3, a [rule for the bucket](#a-rule-for-the-bucket) does the same without dsync.
+
+### Cleaning
+
+```sh
+dsync clean -n --older-than 0 s3://bucket/backups/   # what is there?
+dsync clean s3://bucket/backups/                     # if older than a day
+dsync clean --older-than 7d user@server:/srv/backups
+```
+
+`dsync clean PLACE` looks in a directory and all below it, or at everything in S3 whose
+name begins with the path. It removes only what the table above lists, never complete
+files.
+
+| option | effect |
+|---|---|
+| `--older-than TIME` | only if nothing was written to it for so long, such as `2h` or `7d`; default `1d`, and `0` for everything |
+| `-n`, `--dry-run` | only list it |
+| `--ignore PATTERN` | leave files with matching names alone, as [above](#by-name) |
+| `-v`, `-q`, `--json` | as [above](#output) |
+
+What a running transfer needs is not touched, and counted as *in use*:
+
+* In directories, dsync sees that on the computer where they are, if the transfer is by
+  version 0.6 or later. On network drives, and with older versions, only the time tells:
+  do not go below the default there.
+* In S3, dsync sees it for uploads that you have started on the same computer. An upload
+  from elsewhere counts as in use until an hour after its last part has arrived,
+  whatever `--older-than` says. This includes uploads by other programs, which are
+  removed as well if they are older. dsync also forgets what it had noted about the
+  uploads it removes.
+
+The other side needs dsync 0.6 or later.
+
+### A rule for the bucket
+
+S3 can remove unfinished uploads by itself. That is worth having in every bucket, whatever
+program writes to it:
+
+```json
+{
+  "Rules": [{
+    "ID": "remove-unfinished-uploads",
+    "Status": "Enabled",
+    "Filter": {"Prefix": ""},
+    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}
+  }]
+}
+```
+
+```sh
+aws s3api get-bucket-lifecycle-configuration --bucket BUCKET   # are there rules already?
+aws s3api put-bucket-lifecycle-configuration --bucket BUCKET \
+  --lifecycle-configuration file://rule.json
+```
+
+The second command **replaces all rules** of the bucket, so add this one to those that the
+first command shows. The days count from the beginning of an upload, so choose more than
+the longest one takes. Most other storages know this rule, too, but not all of them.
 
 ## Both directions
 

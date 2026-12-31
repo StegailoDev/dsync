@@ -89,11 +89,12 @@ void dsync_config_free(dsync_config *config);
  * DSYNC_ERROR.
  *
  *   "true"/"false":  dry-run checksum delete whole-file fsync perms two-way
- *                    ignore-existing
+ *                    ignore-existing resume
  *   numbers:         compress-level jobs connections retries
  *   times:           since before, such as 7d or 2026-12-31T18:30
  *   text:            exclude exclude-regex header (these are repeatable)
  *                    ssh remote-dsync port token fingerprint digest
+ *                    files-from (a file with one path in each line)
  *                    user (NAME:PASSWORD) bearer
  *                    s3-access-key s3-secret-key s3-session-token
  *                    s3-endpoint s3-region s3-profile, and the same with

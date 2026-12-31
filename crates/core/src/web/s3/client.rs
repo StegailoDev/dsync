@@ -11,6 +11,8 @@ use crate::limit::Limiter;
 use crate::partial::segment;
 use crate::session::Config;
 use crate::stats::Stats;
+use crate::tasks::Set;
+use crate::tasks::{self, Task};
 use crate::{ErrorKind, err};
 use bytes::Bytes;
 use hyper::{HeaderMap, Request};
@@ -19,7 +21,6 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
 
 const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
 /// Longest answer that is not file data.
@@ -35,6 +36,16 @@ pub const DELETE_AT_ONCE: usize = DELETE_BATCH * DELETE_REQUESTS;
 const LISTS: usize = 32;
 /// Expected objects in each of them. A bit less than a page has.
 const LISTED_AT_ONCE: usize = 900;
+
+/// How often to delete an upload that comes back.
+const ABORTS: usize = 4;
+
+/// An upload that is not complete.
+pub struct Upload {
+    pub key: String,
+    pub id: String,
+    pub started: Option<i64>,
+}
 
 /// Where a listing goes on.
 #[derive(Clone)]
@@ -58,7 +69,7 @@ pub struct S3 {
     skew: AtomicI64,
     idle: Mutex<Vec<Conn>>,
     /// Connections that are being made before anyone needs them.
-    early: Mutex<VecDeque<JoinHandle<Result<Conn>>>>,
+    early: Mutex<VecDeque<Task<Result<Conn>>>>,
     retries: u32,
 }
 
@@ -351,7 +362,7 @@ impl S3 {
         let mut early = self.early.lock().expect("early");
         for _ in 0..count {
             let s3 = self.clone();
-            early.push_back(tokio::spawn(async move { s3.connect().await }));
+            early.push_back(tasks::spawn(async move { s3.connect().await }));
         }
     }
 
@@ -666,7 +677,7 @@ impl S3 {
             // Those with one availability zone have no order.
             None => !self.place.bucket.ends_with("--x-s3"),
         };
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             let listed = s3.list_into(&pages, &prefix, keys, at_once).await;
             if let Err(e) = listed {
                 let _ = pages.send(Err(e)).await;
@@ -691,7 +702,7 @@ impl S3 {
             Some(last) => self.places(prefix, keys, &last).await,
             None => Vec::new(),
         };
-        let mut lists = JoinSet::new();
+        let mut lists = Set::new();
         let mut start = Start::Token(next);
         for end in places.into_iter().map(Some).chain([None]) {
             let (s3, pages, prefix) = (self.clone(), pages.clone(), prefix.to_string());
@@ -826,12 +837,101 @@ impl S3 {
         }
     }
 
-    /// Gives up on an upload. The storage would keep, and charge for, its parts.
-    pub async fn abort(&self, key: &str, upload: &str) {
-        let mut call = Call::new("DELETE", key);
+    /// Gives up on an upload. The storage would keep, and charge for, its parts. It
+    /// is no error if there is no such upload.
+    pub async fn abort(&self, key: &str, upload: &str) -> Result<()> {
         let query = [("uploadId", upload)];
-        call.query = &query;
-        let _ = self.call(call).await;
+        for _ in 0..ABORTS {
+            let mut call = Call::new("DELETE", key);
+            call.query = &query;
+            match self.call(call).await {
+                Ok(_) => {}
+                Err(e) if missing(&e) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+            // A part that was still on its way may have come later.
+            if self.parts_of(key, upload).await?.is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(err!("the storage does not delete the upload"))
+    }
+
+    /// Size of all parts of an upload, and when the last one came. `None` if there
+    /// is no such upload.
+    pub async fn parts_of(&self, key: &str, upload: &str) -> Result<Option<(u64, i64)>> {
+        let (mut size, mut last) = (0, 0);
+        let mut marker = "0".to_string();
+        loop {
+            let mut call = Call::new("GET", key);
+            let query = [("uploadId", upload), ("part-number-marker", &marker[..])];
+            call.query = &query;
+            let xml = match self.call(call).await {
+                Ok(answer) => answer.body,
+                Err(e) if missing(&e) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            for part in xml::all(&xml, "Part") {
+                size += xml::text(part, "Size").map_or(0, |s| s.parse().unwrap_or(0));
+                let time = xml::text(part, "LastModified").and_then(|t| parse_iso(&t));
+                last = last.max(time.unwrap_or(0));
+            }
+            let more = xml::text(&xml, "IsTruncated").as_deref() == Some("true");
+            match xml::text(&xml, "NextPartNumberMarker").filter(|next| more && *next != marker) {
+                Some(next) => marker = next,
+                None => return Ok(Some((size, last))),
+            }
+        }
+    }
+
+    /// All uploads with a prefix that are not complete, and the time at the storage.
+    /// Only `None` if it cannot tell.
+    pub async fn uploads(&self, prefix: &str) -> Result<(Option<Vec<Upload>>, i64)> {
+        let mut out = Vec::new();
+        let (mut key_marker, mut id_marker) = (String::new(), String::new());
+        loop {
+            let mut query = vec![("uploads", ""), ("encoding-type", "url")];
+            if !prefix.is_empty() {
+                query.push(("prefix", prefix));
+            }
+            if !key_marker.is_empty() {
+                query.push(("key-marker", &key_marker));
+                query.push(("upload-id-marker", &id_marker));
+            }
+            let mut call = Call::new("GET", "");
+            call.query = &query;
+            let here = || crate::meta::system_time_ns(SystemTime::now());
+            let answer = match self.call(call).await {
+                Ok(answer) => answer,
+                Err(e) if e.status.is_some_and(|s| [405, 501].contains(&s)) => {
+                    return Ok((None, here()));
+                }
+                Err(e) if missing(&e) => return Err(no_bucket(&self.place)),
+                Err(e) => return Err(e.into()),
+            };
+            let now = answer.header("date").and_then(http::parse_date);
+            let xml = answer.body;
+            let encoded = xml::text(&xml, "EncodingType").is_some();
+            out.extend(xml::all(&xml, "Upload").filter_map(|u| {
+                Some(Upload {
+                    key: plain_key(xml::text(u, "Key")?, encoded),
+                    id: xml::text(u, "UploadId")?,
+                    started: xml::text(u, "Initiated").and_then(|t| parse_iso(&t)),
+                })
+            }));
+            let more = xml::text(&xml, "IsTruncated").as_deref() == Some("true");
+            let next = xml::text(&xml, "NextKeyMarker").map(|key| plain_key(key, encoded));
+            let next = (
+                next.unwrap_or_default(),
+                xml::text(&xml, "NextUploadIdMarker").unwrap_or_default(),
+            );
+            let is_new = next != (key_marker, id_marker);
+            if !more || next.0.is_empty() || !is_new {
+                return Ok((Some(out), now.unwrap_or_else(here)));
+            }
+            (key_marker, id_marker) = next;
+        }
     }
 
     /// Makes an object of the parts. Returns its `ETag`, if the storage tells.
@@ -862,9 +962,9 @@ impl S3 {
     }
 
     /// Deletes objects. Returns those that remain.
-    pub async fn delete(self: &Arc<Self>, keys: &[String]) -> Result<Vec<(String, String)>> {
+    pub async fn delete(self: &Arc<Self>, keys: &[String]) -> Result<Vec<(String, Error)>> {
         let mut batches = keys.chunks(DELETE_BATCH);
-        let mut running = JoinSet::new();
+        let mut running = Set::new();
         let mut failed = Vec::new();
         loop {
             while running.len() < DELETE_REQUESTS {
@@ -879,7 +979,7 @@ impl S3 {
         }
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<(String, String)>> {
+    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<(String, Error)>> {
         let list: String = keys
             .iter()
             .map(|k| format!("<Object><Key>{}</Key></Object>", xml::escape(k)))
@@ -900,7 +1000,7 @@ impl S3 {
                 let mut failed = Vec::new();
                 for key in keys {
                     if let Err(e) = self.call(Call::new("DELETE", key)).await {
-                        failed.push((key.clone(), e.error.to_string()));
+                        failed.push((key.clone(), e.error));
                     }
                 }
                 Ok(failed)
@@ -910,9 +1010,9 @@ impl S3 {
     }
 }
 
-fn failed_deletes(body: &str) -> Vec<(String, String)> {
+fn failed_deletes(body: &str) -> Vec<(String, Error)> {
     let text = |e: &str, name: &str| xml::text(e, name).unwrap_or_default();
     xml::all(body, "Error")
-        .map(|e| (text(e, "Key"), text(e, "Message")))
+        .map(|e| (text(e, "Key"), said(&text(e, "Code"), &text(e, "Message"))))
         .collect()
 }

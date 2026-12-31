@@ -12,6 +12,7 @@
 //! both at once: on a shared link, the UDP flows would leave little to TCP.
 
 use crate::error::Error;
+use crate::tasks;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -143,7 +144,7 @@ impl Lanes {
             conn,
             streams: Mutex::default(),
         });
-        tokio::spawn(fit_window(Arc::downgrade(&lane)));
+        tasks::spawn(fit_window(Arc::downgrade(&lane)));
         inner.lanes.push(lane);
     }
 

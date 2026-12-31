@@ -3,8 +3,9 @@
 //! This is the library behind the `dsync` command. It copies a file or a
 //! directory tree between this computer and another one, S3, or a web or FTP
 //! server, and transfers only what changed. [`watch`] keeps two directories the
-//! same, [`list`] and [`remove`] look after the files at a place, and [`probe`]
-//! tells which way to it is the fastest.
+//! same, [`list`] and [`remove`] look after the files at a place, [`clean`] removes
+//! what interrupted transfers have left there, and [`probe`] tells which way to it
+//! is the fastest.
 //!
 //! ```no_run
 //! use dsync::{Config, Event, Events};
@@ -25,9 +26,14 @@
 //! the remote host, and an `ssh` client on this one.
 //!
 //! A transfer that could not copy some files still returns `Ok`: check
-//! [`Report::errors`].
+//! [`Report::errors`], and [`Report::failed`] for the reasons.
+//!
+//! What has arrived of a large file stays after an interruption, so that the next
+//! transfer can go on with it. If there will be none, switch [`Options::resume`]
+//! off, or call [`clean`] now and then. [`Config::cancel`] stops a transfer.
 
 mod chunk;
+mod clean;
 mod error;
 mod event;
 mod files;
@@ -44,9 +50,11 @@ mod receiver;
 mod relay;
 mod removal;
 mod scan;
+mod select;
 mod sender;
 mod session;
 mod stats;
+mod tasks;
 mod transport;
 #[cfg(target_os = "linux")]
 mod udp;
@@ -57,15 +65,19 @@ mod wire;
 
 pub(crate) use error::{bail, err, gone, misuse};
 
+pub use clean::{Cleaned, Leftover};
 pub use error::ErrorKind;
 pub use event::{Event, Events, Progress, Synced};
 pub use files::Entry;
 pub use probe::{Compression, Probe, Route};
 pub use proto::{FileTime, Options, Totals};
 pub use session::{Config, DEFAULT_PORT, Location, Prefer, Report, ServeConfig, TransportMode};
+pub use stats::Failed;
+pub use tasks::Cancel;
 pub use transport::{Congestion, Fingerprint};
 
 use std::fmt;
+use std::time::Duration;
 
 /// Why a transfer failed: a message for people, and its [`kind`](Self::kind) for
 /// programs.
@@ -117,15 +129,17 @@ impl From<error::Error> for Error {
 ///
 /// Starts its own runtime, so call [`sync_async`] from async code instead.
 pub fn sync(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    Ok(session::sync(src, dst, cfg)?)
+    session::block_on(&session::runtime()?, || sync_async(src, dst, cfg))?
 }
 
 /// Like [`sync`], on the caller's Tokio runtime (time and I/O enabled).
 ///
-/// Run it to completion: dropping the future does not stop work that was
-/// already handed to other tasks.
+/// To stop it, use [`Config::cancel`] and wait for the end, or drop the future.
+/// Dropping it stops the same work and cleans up in the same way, but in the
+/// background, so nothing tells when that is done; the runtime has to live on for
+/// a moment. Every other function here behaves like that, too.
 pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    Ok(session::sync_async(src, dst, cfg).await?)
+    tasks::call(&cfg.cancel, session::sync_async(src, dst, cfg)).await
 }
 
 /// Keeps `src` and `dst` the same until something fails that trying again does
@@ -138,9 +152,10 @@ pub fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     session::block_on(&session::runtime()?, || watch_async(src, dst, cfg))?
 }
 
-/// Like [`watch`], on the caller's Tokio runtime. Drop the future to stop.
+/// Like [`watch`], on the caller's Tokio runtime. Drop the future
+/// or use [`Config::cancel`] to stop.
 pub async fn watch_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    Ok(watch::watch(src, dst, cfg).await?)
+    tasks::call(&cfg.cancel, watch::watch(src, dst, cfg)).await
 }
 
 /// Measures how fast the ways to a place are: connections over UDP, TCP and SSH,
@@ -154,7 +169,7 @@ pub fn probe(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> {
 
 /// Like [`probe`], on the caller's Tokio runtime.
 pub async fn probe_async(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> {
-    Ok(probe::probe(src, dst, cfg).await?)
+    tasks::call(&cfg.cancel, probe::probe(src, dst, cfg)).await
 }
 
 /// Lists all files in the directory `dst` and those below it, sorted by path.
@@ -174,7 +189,7 @@ pub fn list(dst: &str, cfg: &Config) -> Result<Vec<Entry>> {
 
 /// Like [`list`], on the caller's Tokio runtime.
 pub async fn list_async(dst: &str, cfg: &Config) -> Result<Vec<Entry>> {
-    Ok(files::list(dst, cfg).await?)
+    tasks::call(&cfg.cancel, files::list(dst, cfg)).await
 }
 
 /// Removes files from the directory `dst` and leaves all others alone.
@@ -204,7 +219,42 @@ pub fn remove<P: AsRef<str> + Sync>(dst: &str, paths: &[P], cfg: &Config) -> Res
 /// Like [`remove`], on the caller's Tokio runtime.
 pub async fn remove_async<P: AsRef<str>>(dst: &str, paths: &[P], cfg: &Config) -> Result<Report> {
     let paths = paths.iter().map(|path| path.as_ref().to_string()).collect();
-    Ok(files::remove(dst, paths, cfg).await?)
+    tasks::call(&cfg.cancel, files::remove(dst, paths, cfg)).await
+}
+
+/// Removes what interrupted transfers have left in the directory `dst` and those
+/// below it, if nothing was written to it for `older_than`.
+///
+/// Usually, the next transfer of a file goes on with what is there, or removes it.
+/// If a file never comes again, that stays: in directories as hidden files, and in
+/// S3 as unfinished multipart uploads, which cost money but are in no listing.
+/// [`list`] does not show either, and other files are left alone. To only see what
+/// there is, set [`Options::dry_run`]. [`Options::excludes`] apply, but not the
+/// filters by time.
+///
+/// Transfers that are still running are left alone, whatever `older_than` is. In a
+/// directory, that is certain for those by dsync 0.6 or later on the same computer.
+/// In S3, it is for those that this user has started on this computer. For others,
+/// including those by other programs, `older_than` has to be longer than the time
+/// that they need for a part of a file, and at least an hour always has to pass. A
+/// day is a good choice.
+///
+/// `dst` is as in [`list`]. The other side needs dsync 0.6 or later.
+///
+/// ```no_run
+/// # let cfg = dsync::Config::default();
+/// let day = std::time::Duration::from_secs(24 * 3600);
+/// let cleaned = dsync::clean("s3://bucket/backups", day, &cfg)?;
+/// println!("{} bytes are free again", cleaned.bytes());
+/// # Ok::<(), dsync::Error>(())
+/// ```
+pub fn clean(dst: &str, older_than: Duration, cfg: &Config) -> Result<Cleaned> {
+    session::block_on(&session::runtime()?, || clean_async(dst, older_than, cfg))?
+}
+
+/// Like [`clean`], on the caller's Tokio runtime.
+pub async fn clean_async(dst: &str, older_than: Duration, cfg: &Config) -> Result<Cleaned> {
+    tasks::call(&cfg.cancel, clean::clean(dst, older_than, cfg)).await
 }
 
 /// Runs a daemon for `dsync://` clients. Returns only on failure.
@@ -250,23 +300,45 @@ pub mod internal {
     /// Temporary files are deleted then, except those of large files, which can
     /// be continued.
     pub fn run(src: &str, dst: &str, cfg: &Config, watch: bool) -> Result<Option<Report>> {
-        let runtime = session::runtime()?;
-        let work = || async {
+        interruptible(cfg, || async {
             match watch {
-                true => crate::watch_async(src, dst, cfg).await.map(Some),
-                false => crate::sync_async(src, dst, cfg).await.map(Some),
+                true => crate::watch_async(src, dst, cfg).await,
+                false => crate::sync_async(src, dst, cfg).await,
             }
-        };
+        })
+    }
+
+    /// Runs something until it is done, or until Ctrl-C. With the second one,
+    /// nothing is cleaned up any more.
+    fn interruptible<T: Send, F: Future<Output = Result<T>>>(
+        cfg: &Config,
+        work: impl FnOnce() -> F + Send,
+    ) -> Result<Option<T>> {
+        let runtime = session::runtime()?;
         let interrupted = || async {
+            session::interrupted().await;
+            cfg.cancel.cancel();
             session::interrupted().await;
             Ok(None)
         };
-        let both = || crate::lanes::first(work(), interrupted());
+        let both = || async {
+            let work = async { work().await.map(Some) };
+            crate::lanes::first(work, interrupted()).await
+        };
         let result = session::block_on(&runtime, both)?;
-        if matches!(result, Ok(None)) {
-            runtime.shutdown_timeout(Duration::from_secs(3));
+        if !cfg.cancel.is_cancelled() {
+            return result;
         }
-        result
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        match result {
+            Err(e) if e.kind() == crate::ErrorKind::Cancelled => Ok(None),
+            result => result,
+        }
+    }
+
+    /// Reads a time such as `1d12h`.
+    pub fn duration(text: &str) -> Option<Duration> {
+        crate::when::duration(text)
     }
 
     pub fn run_ssh_server(ports: Option<(u16, u16)>, cc: Congestion) -> Result<()> {

@@ -9,8 +9,10 @@ use crate::receiver::run_receiver;
 use crate::relay::{self, PIPE_CLIENT, PIPE_SERVER, PipeSocket};
 use crate::removal;
 use crate::scan::join_safe;
+use crate::select;
 use crate::sender::{Source, run_sender};
-use crate::stats::{Stats, report_progress};
+use crate::stats::{Failed, Stats, report_progress};
+use crate::tasks::{self, Cancel};
 use crate::transport::{self, Congestion, Fingerprint, Identity};
 use crate::wire::{self, Dec, Frame, hex, read_frame};
 use crate::{ErrorKind, bail, err, gone, misuse};
@@ -26,6 +28,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// started over SSH.
 pub const DEFAULT_PORT: u16 = 7444;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Someone may have to type a password.
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Shorter: a firewall that drops packets delays the use of SSH instead.
 const TCP_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -141,6 +145,8 @@ pub struct Config {
     pub events: Events,
     /// Emit [`Event::Progress`](crate::Event::Progress).
     pub progress: bool,
+    /// Stops what was started with this configuration.
+    pub cancel: Cancel,
     pub transport: TransportMode,
     /// Connections per session. Over TCP and through SSH, long transfers may
     /// use twice as many.
@@ -218,6 +224,7 @@ impl Default for Config {
             fingerprint: None,
             events: Events::default(),
             progress: false,
+            cancel: Cancel::new(),
             transport: TransportMode::Auto,
             connections: 4,
             retries: 5,
@@ -290,6 +297,11 @@ impl Config {
                 "backup-dir" => o.backup_dir = Some(value.to_string()),
                 "max-delete" => o.max_delete = Some(count()? as u64),
                 "bwlimit" => o.bwlimit = crate::limit::parse(value)?,
+                "resume" => o.resume = flag()?,
+                "files-from" => {
+                    let files = o.files.get_or_insert_default();
+                    files.extend(select::read_list(value)?);
+                }
                 "since" => o.since = Some(crate::when::parse(value, SystemTime::now())?),
                 "before" => o.before = Some(crate::when::parse(value, SystemTime::now())?),
                 "time" => {
@@ -426,6 +438,10 @@ pub struct Report {
     /// How many of the transferred files went to the source. That only happens
     /// between two places in S3, if it is allowed.
     pub files_to_src: u64,
+    /// What [`errors`](Self::errors) counts, and why. There may be fewer: at most
+    /// 10,000 from each side, and none from the other side if that is older than
+    /// version 0.6.
+    pub failed: Vec<Failed>,
 }
 
 impl Report {
@@ -444,7 +460,7 @@ impl Report {
                 "\"files_unchanged\":{},\"files_deleted\":{},\"literal_bytes\":{},",
                 "\"matched_bytes\":{},\"payload_bytes\":{},\"errors\":{},\"files_ignored\":{},",
                 "\"udp_tx\":{},\"udp_rx\":{},\"rtt_ms\":{:.1},\"lost_packets\":{},\"connections\":{},",
-                "\"elapsed_s\":{:.3},\"direction\":\"{}\"}}"
+                "\"elapsed_s\":{:.3},\"direction\":\"{}\",\"failed\":{}}}"
             ),
             t.files,
             t.dirs,
@@ -465,6 +481,7 @@ impl Report {
             self.connections,
             self.elapsed.as_secs_f64(),
             if self.push { "push" } else { "pull" },
+            crate::stats::failed_as_json(&self.failed),
         )
     }
 }
@@ -559,10 +576,6 @@ pub(crate) async fn interrupted() {
     ctrl_c.await;
 }
 
-pub fn sync(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
-    block_on(&runtime()?, || sync_async(src, dst, cfg))?
-}
-
 /// How far one attempt got.
 #[derive(Default)]
 struct Link {
@@ -594,6 +607,7 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let src = Location::parse_inner(src)?;
     let dst = Location::parse_inner(dst)?;
     check_login(&src, Some(&dst), cfg)?;
+    select::check(&src, cfg)?;
     let cfg = &removal::prepare(cfg)?;
     match (&src, &dst) {
         (Location::Web(url), Location::Local(path)) => {
@@ -627,7 +641,9 @@ pub async fn sync_async(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let mut connected = false;
     loop {
         let mut link = Link::default();
-        let result = run_session(&src, &dst, cfg, &mut link).await;
+        // Nothing of this attempt may get in the way of the next one.
+        let session = run_session(&src, &dst, cfg, &mut link);
+        let result = tasks::run(&cfg.cancel, session).await;
         if link.progress {
             failures = 0;
         }
@@ -681,7 +697,7 @@ async fn run_session(
 
     let progress = cfg
         .progress
-        .then(|| tokio::spawn(report_progress(stats.clone(), cfg.events.clone())));
+        .then(|| tasks::spawn(report_progress(stats.clone(), cfg.events.clone())));
     let events = cfg.events.clone();
     let result = if server_role == Role::Sender {
         let (stats, dest) = (stats.clone(), local_path);
@@ -689,16 +705,16 @@ async fn run_session(
             lanes, cs, cr, dest, opts, features, stats, events, false, None,
         )
         .await
-        .map(|o| (o.sender, true))
+        .map(|o| (o.sender, o.failed, true))
     } else {
         let (stats, source) = (stats.clone(), Source::Path(local_path));
         run_sender(lanes, cs, cr, source, opts, features, stats, events)
             .await
-            .map(|o| (o.receiver, false))
+            .map(|o| (o.receiver, o.failed, false))
     }
-    .map(|(theirs, receiving)| match receiving {
-        true => (stats.totals(), theirs),
-        false => (theirs, stats.totals()),
+    .map(|(theirs, failed, receiving)| match receiving {
+        true => (stats.totals(), theirs, failed),
+        false => (theirs, stats.totals(), failed),
     });
     if let Some(progress) = progress {
         progress.abort();
@@ -717,11 +733,14 @@ async fn run_session(
     let why = session.lanes.why_failed();
     let why = why.filter(|why| !is_gone(why));
     let net = session.end().await;
-    let (receiver, sender) = result.map_err(|e| match why {
+    let (receiver, sender, theirs) = result.map_err(|e| match why {
         Some(why) if is_gone(&e) => at(remote, why),
         _ => e,
     })?;
+    let mut failed = stats.all_failed();
+    failed.extend(theirs);
     Ok(Report {
+        failed,
         receiver,
         sender,
         elapsed: started.elapsed(),
@@ -742,13 +761,36 @@ struct Connected {
     token: Vec<u8>,
     path: String,
     routes: Routes,
-    /// The `ssh` command.
-    child: Option<Child>,
+    child: Option<Ssh>,
     /// The server is in this process.
     local_server: Option<LocalServer>,
 }
 
-type LocalServer = tokio::task::JoinHandle<Result<bool>>;
+/// A running `ssh` command. It ends by itself once nothing is connected to it.
+struct Ssh(Option<Child>);
+
+impl Ssh {
+    fn running(&mut self) -> &mut Child {
+        self.0.as_mut().expect("until it is dropped")
+    }
+
+    fn take(mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for Ssh {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            tasks::later(async move {
+                let finish = move || finish_children(vec![child]);
+                let _ = tasks::spawn_blocking(finish).await;
+            });
+        }
+    }
+}
+
+type LocalServer = tasks::Task<()>;
 
 async fn connect(remote: &Location, cfg: &Config) -> Result<Connected> {
     let mut child = None;
@@ -762,10 +804,14 @@ async fn connect(remote: &Location, cfg: &Config) -> Result<Connected> {
             let ep = transport::endpoint("127.0.0.1:0".parse()?, Some(server))?;
             let addr = ep.local_addr()?;
             let fp = identity.fingerprint();
-            local_server = Some(tokio::spawn(async move {
-                let incoming = ep.accept().await.ok_or_else(|| err!("endpoint closed"))?;
-                let conn = incoming.await?;
-                serve_connection(conn, &token, None, false, Events::default()).await
+            local_server = Some(tasks::spawn(async move {
+                let Some(incoming) = ep.accept().await else {
+                    return;
+                };
+                if let Ok(conn) = incoming.await {
+                    // The client is told if something goes wrong.
+                    let _ = serve_connection(conn, &token, None, false, Events::default()).await;
+                }
             }));
             let (ep, conn, _) =
                 transport::connect(addr, Some(fp), cfg.congestion, CONNECT_TIMEOUT).await?;
@@ -774,7 +820,7 @@ async fn connect(remote: &Location, cfg: &Config) -> Result<Connected> {
         Location::Ssh { target, path } => {
             let mut boot = {
                 let (cfg, target) = (cfg.clone(), target.clone());
-                tokio::task::spawn_blocking(move || ssh_bootstrap(&cfg, &target)).await??
+                tasks::spawn_blocking(move || ssh_bootstrap(&cfg, &target)).await??
             };
             let fp = Some(boot.fingerprint);
             let cc = cfg.congestion;
@@ -789,13 +835,13 @@ async fn connect(remote: &Location, cfg: &Config) -> Result<Connected> {
             } else {
                 // Start the tunnel right away; in auto mode race it against
                 // a direct UDP connection and prefer the direct one.
-                let mut stdin = boot.child.stdin.take().expect("piped stdin");
+                let mut stdin = boot.child.running().stdin.take().expect("piped stdin");
                 stdin.write_all(b"RELAY\n")?;
                 stdin.flush()?;
                 let reader = boot.stdout.take().expect("bootstrap stdout");
                 let pipe = PipeSocket::new(reader, stdin, PIPE_CLIENT, PIPE_SERVER)?;
                 let pipe_ep = transport::pipe_endpoint(pipe, None)?;
-                let tunnel = tokio::spawn(transport::connect_on(
+                let tunnel = tasks::spawn(transport::connect_on(
                     pipe_ep,
                     PIPE_SERVER,
                     fp,
@@ -804,7 +850,7 @@ async fn connect(remote: &Location, cfg: &Config) -> Result<Connected> {
                     CONNECT_TIMEOUT,
                 ));
                 let direct = (cfg.transport == TransportMode::Auto)
-                    .then(|| tokio::spawn(transport::connect(boot.addr, fp, cc, PROBE_TIMEOUT)));
+                    .then(|| tasks::spawn(transport::connect(boot.addr, fp, cc, PROBE_TIMEOUT)));
                 let (ep, conn, via) = race_connections(tunnel, direct).await?;
                 cfg.events.info(format!("connected via {via}"));
                 (ep, conn)
@@ -884,21 +930,41 @@ pub(crate) struct Session {
     pub control: Option<(quinn::SendStream, quinn::RecvStream)>,
     /// What a server that watches says about itself.
     pub watch: u64,
-    extra: Arc<ExtraLanes>,
-    joiner: tokio::task::JoinHandle<()>,
-    endpoint: quinn::Endpoint,
-    child: Arc<Mutex<Option<Child>>>,
-    /// Notices when the `ssh` command ends.
-    child_watcher: tokio::task::JoinHandle<()>,
     child_is_gone: Arc<AtomicBool>,
+    /// Until the session has ended.
+    rest: Option<Rest>,
+}
+
+/// What has to be put away at the end of a session.
+struct Rest {
+    lanes: Arc<Lanes>,
+    extra: Arc<ExtraLanes>,
+    joiner: tasks::Task<()>,
+    endpoint: quinn::Endpoint,
+    child: Arc<Mutex<Option<Ssh>>>,
+    /// Notices when the `ssh` command ends.
+    child_watcher: tasks::Task<()>,
     local_server: Option<LocalServer>,
+}
+
+/// If nobody waited for the end, it comes later.
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(rest) = self.rest.take() {
+            // The server should not go on in the meantime.
+            rest.lanes.close_all(b"cancelled");
+            tasks::later(async move {
+                rest.end().await;
+            });
+        }
+    }
 }
 
 /// Closes the connections if the `ssh` command ends before they do. Over UDP,
 /// it would take long to find out otherwise that there is no server any more.
-async fn watch_child(child: Arc<Mutex<Option<Child>>>, lanes: Arc<Lanes>, gone: Arc<AtomicBool>) {
+async fn watch_child(child: Arc<Mutex<Option<Ssh>>>, lanes: Arc<Lanes>, gone: Arc<AtomicBool>) {
     let has_ended = || match &mut *child.lock().expect("child lock") {
-        Some(child) => !matches!(child.try_wait(), Ok(None)),
+        Some(child) => !matches!(child.running().try_wait(), Ok(None)),
         None => false,
     };
     while !has_ended() {
@@ -937,7 +1003,7 @@ impl Session {
         let lanes = Lanes::new(conn.clone());
         let extra = Arc::new(ExtraLanes::default());
         let (id_tx, id_rx) = tokio::sync::watch::channel(None);
-        let joiner = tokio::spawn(open_lanes(
+        let joiner = tasks::spawn(open_lanes(
             routes,
             cfg.clone(),
             token.clone(),
@@ -949,18 +1015,22 @@ impl Session {
         let child = Arc::new(Mutex::new(child));
         let child_is_gone = Arc::new(AtomicBool::new(false));
         let watcher = watch_child(child.clone(), lanes.clone(), child_is_gone.clone());
+        let rest = Rest {
+            lanes: lanes.clone(),
+            extra,
+            joiner,
+            endpoint,
+            child,
+            child_watcher: tasks::spawn(watcher),
+            local_server,
+        };
         let mut session = Self {
             lanes,
             features: 0,
             control: None,
             watch: 0,
-            extra,
-            joiner,
-            endpoint,
-            child,
-            child_watcher: tokio::spawn(watcher),
             child_is_gone,
-            local_server,
+            rest: Some(rest),
         };
         let hello = Hello {
             token,
@@ -986,6 +1056,10 @@ impl Session {
                 if session.features & F_LIMITS == 0 && cfg.options.needs_limits(role) {
                     session.end().await;
                     return Err(too_old(remote, "0.5"));
+                }
+                if session.features & F_DETAILS == 0 && cfg.options.needs_choice(role) {
+                    session.end().await;
+                    return Err(too_old(remote, "0.6"));
                 }
                 if role == Role::Watch {
                     session.watch = d.var()?;
@@ -1018,10 +1092,21 @@ impl Session {
 
     /// Waits for the extra connections, if they are made at all.
     pub async fn all_connected(&mut self, limit: Duration) {
-        let _ = tokio::time::timeout(limit, &mut self.joiner).await;
+        if let Some(rest) = &mut self.rest {
+            let _ = tokio::time::timeout(limit, &mut rest.joiner).await;
+        }
     }
 
-    pub async fn end(self) -> NetStats {
+    pub async fn end(mut self) -> NetStats {
+        let rest = self.rest.take().expect("it ends once");
+        let net = NetStats::of(&self.lanes.connections());
+        // Also if nobody waits for it any more.
+        tasks::surely(rest.end()).await.unwrap_or(net)
+    }
+}
+
+impl Rest {
+    async fn end(self) -> NetStats {
         self.joiner.abort();
         self.child_watcher.abort();
         let conns = self.lanes.connections();
@@ -1035,12 +1120,12 @@ impl Session {
         let idle = endpoints.iter().filter(udp).map(|e| e.wait_idle());
         let _ = tokio::time::timeout(CLOSE_GRACE, join_all(idle)).await;
         if let Some(server) = self.local_server {
-            // The client was told if something went wrong.
             let _ = server.await;
         }
         let mut children = std::mem::take(&mut *self.extra.children.lock().expect("lanes lock"));
         children.extend(self.child.lock().expect("child lock").take());
-        let _ = tokio::task::spawn_blocking(move || finish_children(children)).await;
+        let children = children.into_iter().filter_map(Ssh::take).collect();
+        let _ = tasks::spawn_blocking(move || finish_children(children)).await;
         net
     }
 }
@@ -1104,7 +1189,7 @@ struct Routes {
 #[derive(Default)]
 struct ExtraLanes {
     endpoints: std::sync::Mutex<Vec<quinn::Endpoint>>,
-    children: std::sync::Mutex<Vec<Child>>,
+    children: std::sync::Mutex<Vec<Ssh>>,
 }
 
 async fn open_lanes(
@@ -1118,7 +1203,7 @@ async fn open_lanes(
 ) {
     let cfg = Arc::new(cfg);
     let token = Arc::new(token);
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = tasks::Set::new();
     let mut open = |route: LaneRoute, count: usize| {
         for _ in 0..count {
             let (route, cfg, token, id) = (route.clone(), cfg.clone(), token.clone(), id.clone());
@@ -1138,7 +1223,7 @@ async fn open_lanes(
         // Finds out early whether a firewall lets TCP through.
         let probe = routes
             .tcp
-            .map(|addr| tokio::spawn(async move { tcp_connect(addr).await.map(|_| addr) }));
+            .map(|addr| tasks::spawn(async move { tcp_connect(addr).await.map(|_| addr) }));
         // SSH sessions are costly to start: only for real data to move.
         while stats.bytes_planned.load(Ordering::Relaxed) < TUNNELS_AFTER {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1250,6 +1335,7 @@ async fn open_lane(
                 .with_ctx(|| format!("cannot run {program}"))?;
             let mut stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
+            let child = Ssh(Some(child));
             extra.children.lock().expect("lanes lock").push(child);
             // Not on the command line, which other users of the server can see.
             stdin.write_all(token)?;
@@ -1298,8 +1384,7 @@ async fn connect_tcp(
     Ok((ep, conn))
 }
 
-type ConnectTask =
-    tokio::task::JoinHandle<Result<(quinn::Endpoint, quinn::Connection, Option<Fingerprint>)>>;
+type ConnectTask = tasks::Task<Result<(quinn::Endpoint, quinn::Connection, Option<Fingerprint>)>>;
 
 /// Picks the direct connection when it succeeds within a short grace period
 /// after the tunnel is up; otherwise the tunnel.
@@ -1419,7 +1504,7 @@ pub async fn serve_connection(
     }
     let writes = match hello.server_role {
         Role::Sender | Role::Probe | Role::List => false,
-        Role::Receiver | Role::Remove => true,
+        Role::Receiver | Role::Remove | Role::Clean => true,
         Role::Watch => hello.watch & W_WRITES != 0,
     };
     if read_only && writes {
@@ -1444,10 +1529,12 @@ pub async fn serve_connection(
         return refuse(&conn, &mut cs, e.of(ErrorKind::NotFound)).await;
     }
     let files = match hello.server_role {
-        Role::List | Role::Remove => match crate::files::directory(&path, &hello.path) {
-            Ok(root) => Some((root, hello.path.clone())),
-            Err(e) => return refuse(&conn, &mut cs, e).await,
-        },
+        Role::List | Role::Remove | Role::Clean => {
+            match crate::files::directory(&path, &hello.path) {
+                Ok(root) => Some((root, hello.path.clone())),
+                Err(e) => return refuse(&conn, &mut cs, e).await,
+            }
+        }
         _ => None,
     };
     if hello.server_role == Role::Watch {
@@ -1637,7 +1724,7 @@ fn confine_backup(root: &Path, dir: &str) -> Result<String> {
 }
 
 struct Bootstrap {
-    child: Child,
+    child: Ssh,
     attach_port: Option<u16>,
     tcp_addr: Option<SocketAddr>,
     stdout: Option<BufReader<std::process::ChildStdout>>,
@@ -1714,14 +1801,20 @@ fn ssh_bootstrap(cfg: &Config, target: &str) -> Result<Bootstrap> {
             }
         }
     });
-    let (line, reader) = match rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(Some(v)) => v,
-        _ => {
-            let _ = child.kill();
-            let status = child.wait().ok();
-            return Err(not_started(cfg, target, status.and_then(|s| s.code())));
+    let started = Instant::now();
+    let (line, reader) = loop {
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Some(v)) => break v,
+            Err(Timeout) if tasks::check().is_ok() && started.elapsed() < BOOTSTRAP_TIMEOUT => {}
+            _ => {
+                let _ = child.kill();
+                let status = child.wait().ok();
+                return Err(not_started(cfg, target, status.and_then(|s| s.code())));
+            }
         }
     };
+    let child = Ssh(Some(child));
     // DSYNC-READY 1 <port> <fingerprint> <token> <server-ip|->
     //     [<attach-port> [<TCP port|0> <protocol version>]]
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -1977,16 +2070,16 @@ fn spawn_acceptor(
     tx: tokio::sync::mpsc::UnboundedSender<Result<()>>,
     active: Arc<AtomicUsize>,
 ) {
-    tokio::spawn(async move {
+    tasks::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let tx = tx.clone();
             let token = token.clone();
             let active = active.clone();
-            tokio::spawn(async move {
+            tasks::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
                 active.fetch_add(1, Ordering::Relaxed);
-                let result =
-                    serve_connection(conn, &token[..], None, false, Events::default()).await;
+                let session = serve_connection(conn, &token[..], None, false, Events::default());
+                let result = tasks::run(&Cancel::new(), session).await;
                 active.fetch_sub(1, Ordering::Relaxed);
                 match result {
                     // Extra lanes and stray or unauthenticated connections
@@ -2040,6 +2133,10 @@ pub fn serve(cfg: ServeConfig) -> Result<()> {
 }
 
 pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
+    tasks::run(&Cancel::new(), accept_all(cfg)).await
+}
+
+async fn accept_all(cfg: ServeConfig) -> Result<()> {
     if cfg.token.is_empty() {
         misuse!("a token is required, with --token or in DSYNC_TOKEN");
     }
@@ -2058,7 +2155,7 @@ pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
     let cfg = Arc::new(cfg);
     while let Some(incoming) = endpoint.accept().await {
         let cfg = cfg.clone();
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             let remote = incoming.remote_address();
             let conn = match incoming.await {
                 Ok(c) => c,
@@ -2068,15 +2165,14 @@ pub async fn serve_async(cfg: ServeConfig) -> Result<()> {
                     return;
                 }
             };
-            if let Err(e) = serve_connection(
+            let session = serve_connection(
                 conn,
                 cfg.token.as_bytes(),
                 Some(&cfg.root),
                 cfg.read_only,
                 cfg.events.clone(),
-            )
-            .await
-            {
+            );
+            if let Err(e) = tasks::run(&Cancel::new(), session).await {
                 cfg.events.warn(format!("session with {remote}: {e}"));
             }
         });
@@ -2226,7 +2322,7 @@ mod tests {
             let lanes = Lanes::new(conn);
             let extra = ExtraLanes::default();
             let (_tx, session) = tokio::sync::watch::channel(Some(session));
-            let accepted = tokio::task::spawn_blocking(move || listener.accept().unwrap().0);
+            let accepted = tasks::spawn_blocking(move || listener.accept().unwrap().0);
             let open = open_lane(&tcp, fp, &cfg, &token, session, &extra);
             let serve = async {
                 let pipe = relay::tcp_pipe(accepted.await.unwrap(), PIPE_SERVER, PIPE_CLIENT);
@@ -2238,7 +2334,7 @@ mod tests {
             lanes.add(lane);
 
             let stats = Arc::new(Stats::default());
-            let send = tokio::spawn(run_sender(
+            let send = tasks::spawn(run_sender(
                 lanes.clone(),
                 cs,
                 cr,

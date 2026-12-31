@@ -3,6 +3,7 @@
 
 use crate::error::Result;
 use crate::partial::{feed, segment};
+use crate::tasks;
 use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
 use std::fs::File;
 use std::sync::Mutex;
@@ -56,7 +57,10 @@ pub fn in_parallel<T: Send>(count: u64, work: impl Fn(u64) -> Result<T> + Sync) 
     };
     std::thread::scope(|s| {
         let threads: Vec<_> = (0..threads.min(THREADS).min(count as usize))
-            .map(|_| s.spawn(work))
+            .map(|_| {
+                let scope = tasks::current();
+                s.spawn(move || tasks::within(scope, work))
+            })
             .collect();
         threads
             .into_iter()

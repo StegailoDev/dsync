@@ -2,10 +2,46 @@
 
 use crate::event::{Event, Events, Progress};
 use crate::limit::Limiter;
+use crate::probe::json_string;
 use crate::proto::{Options, Totals};
-use std::sync::Arc;
+use crate::{ErrorKind, error::Error};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Something that could not be copied or deleted, see [`Report`](crate::Report).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Failed {
+    /// As in [`Event::File`]. Empty if it is not about a single file.
+    pub path: String,
+    pub kind: ErrorKind,
+    /// For people. The path is not always in it.
+    pub message: String,
+}
+
+impl Failed {
+    pub(crate) fn new(path: &str, e: &Error) -> Self {
+        Self {
+            path: path.into(),
+            kind: e.kind(),
+            message: e.message().into(),
+        }
+    }
+}
+
+/// A list of objects with `path`, `code` and `message`.
+pub fn failed_as_json(failed: &[Failed]) -> String {
+    let one = |e: &Failed| {
+        let (path, message) = (json_string(&e.path), json_string(&e.message));
+        let code = e.kind.as_str();
+        format!("{{\"path\":{path},\"code\":\"{code}\",\"message\":{message}}}")
+    };
+    format!("[{}]", failed.iter().map(one).collect::<Vec<_>>().join(","))
+}
+
+/// How many of them to remember. All are counted.
+const MOST_FAILED: usize = 10_000;
 
 #[derive(Default)]
 pub struct Stats {
@@ -23,6 +59,8 @@ pub struct Stats {
     pub matched_bytes: AtomicU64,
     pub payload_bytes: AtomicU64,
     pub errors: AtomicU64,
+    /// What they were about.
+    failed: Mutex<Vec<Failed>>,
     pub files_ignored: AtomicU64,
     pub list_done: AtomicBool,
     /// For what leaves this computer, and for what comes from servers without dsync.
@@ -51,6 +89,32 @@ impl Stats {
 
     pub fn add(counter: &AtomicU64, v: u64) {
         counter.fetch_add(v, Relaxed);
+    }
+
+    /// Counts, remembers and reports something that did not work.
+    pub fn fail(&self, events: &Events, path: &str, e: &Error) {
+        self.fail_as(events, path, e, &format!("{path}: {}", e.full()));
+    }
+
+    /// The same, with another text for the user.
+    pub fn fail_as(&self, events: &Events, path: &str, e: &Error, text: &str) {
+        // All the others fail then, too, but that is not worth a word.
+        if e.kind() != ErrorKind::Cancelled {
+            events.warn(text);
+        }
+        self.failed(&[Failed::new(path, e)]);
+    }
+
+    /// Counts what was reported already.
+    pub fn failed(&self, failed: &[Failed]) {
+        Self::add(&self.errors, failed.len() as u64);
+        let mut all = self.failed.lock().expect("failed lock");
+        let room = MOST_FAILED.saturating_sub(all.len());
+        all.extend(failed.iter().take(room).cloned());
+    }
+
+    pub fn all_failed(&self) -> Vec<Failed> {
+        self.failed.lock().expect("failed lock").clone()
     }
 
     pub fn totals(&self) -> Totals {

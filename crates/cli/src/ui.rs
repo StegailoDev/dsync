@@ -2,7 +2,7 @@
 
 use crate::Failure;
 use dsync::internal::json_string;
-use dsync::{Event, Probe, Progress, Report, Route, Synced};
+use dsync::{Cleaned, Event, Probe, Progress, Report, Route, Synced};
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -379,6 +379,29 @@ pub fn print_summary(r: &Report, dry_run: bool) {
         secs,
         human_bytes((t.literal_bytes + t.matched_bytes) as f64 / secs)
     );
+}
+
+pub fn print_cleaned(c: &Cleaned, dry_run: bool) {
+    let mut line = match c.removed.len() as u64 {
+        0 => "nothing to remove".to_string(),
+        count => {
+            let bytes = human_bytes(c.bytes() as f64);
+            format!("{} ({bytes}) removed", counted(count))
+        }
+    };
+    if c.in_use > 0 {
+        line += &format!(", {} in use", c.in_use);
+    }
+    if c.newer > 0 {
+        line += &format!(", {} not old enough (see --older-than)", c.newer);
+    }
+    if !c.failed.is_empty() {
+        line += &paint(RED, &format!(", {} failed", c.failed.len()));
+    }
+    if dry_run && !c.removed.is_empty() {
+        line += "\nnothing was changed (--dry-run)";
+    }
+    eprintln!("{line}");
 }
 
 /// A table of the ways, with the fastest one marked.

@@ -154,14 +154,14 @@ dependencies = [
 
 [[package]]
 name = "dsync-cli"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "dsync-core",
 ]
 
 [[package]]
 name = "dsync-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "dsync-ffi"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "dsync-core",
 ]

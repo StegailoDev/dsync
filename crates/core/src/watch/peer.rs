@@ -22,6 +22,7 @@ use crate::removal::Removal;
 use crate::scan::{SourceTree, join_safe};
 use crate::sender::{Source, hash_reader, run_sender};
 use crate::stats::Stats;
+use crate::tasks;
 use crate::wire::{self, Dec, Frame, read_frame};
 use crate::{bail, err};
 use std::collections::HashSet;
@@ -289,17 +290,19 @@ pub fn hash_files(root: &Path, paths: &[String]) -> Vec<Option<Hash>> {
     };
     let next = AtomicUsize::new(0);
     let hashes = Mutex::new(vec![None; paths.len()]);
+    let work = || {
+        while let Some((i, path)) = {
+            let i = next.fetch_add(1, Relaxed);
+            paths.get(i).map(|path| (i, path))
+        } {
+            let hash = hash(path).ok();
+            hashes.lock().expect("hashes lock")[i] = hash;
+        }
+    };
     std::thread::scope(|s| {
         for _ in 0..READERS.min(paths.len()) {
-            s.spawn(|| {
-                while let Some((i, path)) = {
-                    let i = next.fetch_add(1, Relaxed);
-                    paths.get(i).map(|path| (i, path))
-                } {
-                    let hash = hash(path).ok();
-                    hashes.lock().expect("hashes lock")[i] = hash;
-                }
-            });
+            let scope = tasks::current();
+            s.spawn(|| tasks::within(scope, work));
         }
     });
     hashes.into_inner().expect("hashes lock")
@@ -354,7 +357,7 @@ pub fn tree(index: &Index, entries: Vec<Entry>) -> SourceTree {
         single_file: false,
         top: None,
         warnings: Vec::new(),
-        read_errors: 0,
+        failed: Vec::new(),
         ignored: 0,
     }
 }
@@ -407,7 +410,7 @@ pub async fn serve(
     let (index, mut changes) = Index::new(&root, &options, events.clone())?;
     let watching = {
         let (index, events) = (index.clone(), events.clone());
-        tokio::task::spawn_blocking(move || {
+        tasks::spawn_blocking(move || {
             let watch = (watch & W_ONCE == 0).then(|| Watch::start(&index.root, &events));
             index.scan();
             watch
@@ -426,7 +429,7 @@ pub async fn serve(
         events: events.clone(),
     });
     // Everything ends with this function.
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = tasks::Set::new();
     if let Some(watch) = watching {
         tasks.spawn(watch.run(index));
     }
@@ -513,12 +516,12 @@ impl Server {
                 let quiet = Events::default();
                 let removal = self.removal.clone();
                 let run = move || encode_done(&apply(&index, &work, &removal, &quiet));
-                tokio::task::spawn_blocking(run).await?
+                tasks::spawn_blocking(run).await?
             }
             HASH => {
                 let paths = decode_paths(&mut d)?;
                 let run = move || encode_hashes(&hash_files(&index.root, &paths));
-                tokio::task::spawn_blocking(run).await?
+                tasks::spawn_blocking(run).await?
             }
             other => bail!("unknown request {other}"),
         };

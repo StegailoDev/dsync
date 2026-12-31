@@ -3,6 +3,34 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
+## 0.6.0
+
+Works together with 0.2.0 and later on the other side. What is new needs 0.6.0 there, too,
+if the other side has to do it.
+
+* **`dsync clean PLACE`** removes what interrupted transfers have left: hidden
+  `.dsync-part` files in directories, and unfinished uploads in S3, which cost money but are
+  in no listing. It leaves running transfers alone, and by default everything that was
+  written to in the last day. In the library, this is `clean`.
+* **`--no-resume`** leaves nothing behind after an error or Ctrl-C, for files that have a
+  new name each time. In the library, this is `resume` in `Options`.
+* **`--files-from FILE`** copies only the files and directories in a list, in every
+  direction. In the library, this is `files` in `Options`.
+* **The library can be stopped**, with `Config::cancel` or by dropping the future. Nothing
+  goes on in the background any more: when a cancelled call returns, all of its work has
+  ended and its temporary files are gone.
+* **The reason for each file that failed** is in `Report::failed` and in the JSON report,
+  with the same codes as other errors. So a full disk can be told from missing
+  permissions.
+* The documentation tells [what stays after an
+  interruption](docs/cli.md#after-an-interruption), and which rule makes S3 remove
+  unfinished uploads by itself.
+* Warnings about the source were shown twice when copying between two directories or to
+  another computer.
+* If the source could not be read at all, the reason was sometimes replaced by "expected
+  file list from sender".
+* Rust: `Config`, `Options` and `Report` have new fields, and `ErrorKind` has `Cancelled`.
+
 ## 0.5.1
 
 Works together with 0.2.0 and later on the other side. The gain is largest if both sides

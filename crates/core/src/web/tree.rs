@@ -107,8 +107,7 @@ impl<'a> Tree<'a> {
 
     fn report(&self, rel: &str, result: Result<()>) {
         if let Err(e) = result {
-            Stats::add(&self.stats.errors, 1);
-            self.cfg.events.warn(format!("{rel}: {}", e.full()));
+            self.stats.fail(&self.cfg.events, rel, &e);
         }
     }
 

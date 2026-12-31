@@ -6,7 +6,7 @@
 //!   - sender -> receiver: `LIST_BEGIN`, `ENTRIES`*, `WARN`*, `LIST_END`, `BYE`;
 //!   - receiver -> sender: `WANT`*, `SIG`*, `WARN`*, `NOTE`*, `DONE`.
 //!   - a server that watches: see `watch::peer`;
-//!   - one that lists or removes files: see `files`.
+//!   - one that lists or removes files: see `files`, and `clean` for leftovers.
 //! * one unidirectional stream per transferred file, opened by the sender:
 //!   `FILE`, then `DATA` / `DATA_Z` / `COPY` frames, then `END` or `FAIL`.
 //!   Large files are split into segments with a stream each. Such a stream may
@@ -14,6 +14,7 @@
 
 use crate::error::{Error, Result};
 use crate::meta::{Meta, ns_to_system_time, system_time_ns};
+use crate::stats::Failed;
 use crate::wire::{Dec, Frame};
 use crate::{ErrorKind, bail, err};
 use std::time::SystemTime;
@@ -33,7 +34,11 @@ pub const F_RESUME: u64 = 2;
 pub const F_FILTERS: u64 = 4;
 /// `HELLO` ends with [`Options::encode_limits`].
 pub const F_LIMITS: u64 = 8;
-pub const FEATURES: u64 = F_ATTRIBUTES | F_RESUME | F_FILTERS | F_LIMITS;
+/// `HELLO` ends with [`Options::encode_choice`]. Whatever fails has a kind: `FAIL`
+/// ends with it, `REMOVED` has it, and the last `DONE` and `BYE` end with
+/// [`encode_failed`].
+pub const F_DETAILS: u64 = 16;
+pub const FEATURES: u64 = F_ATTRIBUTES | F_RESUME | F_FILTERS | F_LIMITS | F_DETAILS;
 pub const MAGIC: &[u8; 4] = b"DSYN";
 pub const ALPN: &[u8] = b"dsync/1";
 
@@ -74,6 +79,10 @@ pub const T_PROBE: u8 = 16;
 pub const T_REMOVE: u8 = 17;
 /// Server -> client: what became of each of them.
 pub const T_REMOVED: u8 = 18;
+
+/// Client -> server: how old in milliseconds the leftovers have to be that are to
+/// be removed. Server -> client: which those are, see `clean`.
+pub const T_CLEAN: u8 = 19;
 
 pub const T_FILE: u8 = 20;
 pub const T_DATA: u8 = 21;
@@ -187,6 +196,8 @@ pub enum Role {
     List = 4,
     /// Removes files that the client names.
     Remove = 5,
+    /// Removes what interrupted transfers have left. New in version 0.6.
+    Clean = 6,
 }
 
 impl Role {
@@ -196,6 +207,7 @@ impl Role {
             Role::Sender | Role::Receiver => "0.2",
             Role::Watch | Role::Probe => "0.3",
             Role::List | Role::Remove => "0.4.3",
+            Role::Clean => "0.6",
         }
     }
 }
@@ -253,6 +265,16 @@ pub struct Options {
     pub max_delete: Option<u64>,
     /// The most bytes of file contents to send per second, in each direction.
     pub bwlimit: Option<u64>,
+    /// Keep what has arrived of a large file after an interruption, so that the
+    /// next transfer of it can continue. This is the default. Without it, nothing
+    /// is left behind after an error or when a transfer is cancelled, and a file
+    /// starts from its beginning if a connection to another dsync is lost.
+    pub resume: bool,
+    /// Copy only these files and directories. The paths start in the source, which
+    /// has to be a directory; whether there is a slash at its end makes no
+    /// difference then. One that does not exist is an error, but the others are
+    /// copied nevertheless.
+    pub files: Option<Vec<String>>,
 }
 
 /// Which time of a file counts. One that does not tell when it was created was
@@ -285,6 +307,8 @@ impl Default for Options {
             backup_dir: None,
             max_delete: None,
             bwlimit: None,
+            resume: true,
+            files: None,
         }
     }
 }
@@ -349,8 +373,38 @@ impl Options {
             Role::Receiver => self.backup_dir.is_some() || self.delete && self.max_delete.is_some(),
             // It does both, but the client decides what is deleted.
             Role::Watch => self.backup_dir.is_some() || self.bwlimit.is_some(),
-            Role::Probe | Role::List | Role::Remove => false,
+            Role::Probe | Role::List | Role::Remove | Role::Clean => false,
         }
+    }
+
+    /// Whether the server has to know what version 0.5 does not.
+    pub fn needs_choice(&self, server: Role) -> bool {
+        match server {
+            Role::Sender => self.files.is_some(),
+            Role::Receiver | Role::Watch => !self.resume,
+            Role::Probe | Role::List | Role::Remove | Role::Clean => false,
+        }
+    }
+
+    pub fn encode_choice(&self, f: &mut Frame, server: Role) {
+        let files = self.files.as_ref().filter(|_| server == Role::Sender);
+        f.u8(u8::from(self.resume));
+        f.var(files.map_or(0, |files| files.len() as u64 + 1));
+        for file in files.into_iter().flatten() {
+            f.str(file);
+        }
+    }
+
+    pub fn decode_choice(&mut self, d: &mut Dec<'_>) -> Result<()> {
+        self.resume = d.u8()? != 0;
+        self.files = match d.var()? {
+            0 => None,
+            n => {
+                let files = (1..n).map(|_| Ok(d.str()?.to_string()));
+                Some(files.collect::<Result<_>>()?)
+            }
+        };
+        Ok(())
     }
 
     pub fn encode_limits(&self, f: &mut Frame) {
@@ -432,6 +486,9 @@ impl Hello {
         if self.features & F_LIMITS != 0 {
             self.options.encode_limits(&mut f);
         }
+        if self.features & F_DETAILS != 0 {
+            self.options.encode_choice(&mut f, self.server_role);
+        }
         f
     }
 
@@ -452,6 +509,7 @@ impl Hello {
             3 => Role::Probe,
             4 => Role::List,
             5 => Role::Remove,
+            6 => Role::Clean,
             v => bail!("unknown role {v}"),
         };
         let path = d.str()?.to_string();
@@ -466,6 +524,9 @@ impl Hello {
         }
         if features & F_LIMITS != 0 {
             options.decode_limits(&mut d)?;
+        }
+        if features & F_DETAILS != 0 {
+            options.decode_choice(&mut d)?;
         }
         Ok(Self {
             token,
@@ -540,6 +601,62 @@ impl Totals {
             files_ignored: 0,
         })
     }
+}
+
+/// The other side need not know more than this.
+const FAILED_BYTES: usize = 4 << 20;
+
+pub fn encode_failed(failed: &[Failed], f: &mut Frame) {
+    let mut left = FAILED_BYTES;
+    let fits = |e: &&Failed| {
+        let len = e.path.len() + e.message.len() + 30;
+        let fits = len <= left;
+        left -= len.min(left);
+        fits
+    };
+    let failed: Vec<_> = failed.iter().take_while(fits).collect();
+    f.var(failed.len() as u64);
+    for Failed {
+        path,
+        kind,
+        message,
+    } in failed
+    {
+        f.str(path).str(kind.as_str()).str(message);
+    }
+}
+
+/// Older versions have not sent any.
+pub fn decode_failed(d: &mut Dec<'_>) -> Result<Vec<Failed>> {
+    let count = if d.is_empty() { 0 } else { d.var()? };
+    let one = |_| {
+        Ok(Failed {
+            path: d.str()?.to_string(),
+            kind: ErrorKind::from_name(d.str()?),
+            message: d.str()?.to_string(),
+        })
+    };
+    (0..count).map(one).collect()
+}
+
+/// `FAIL`: why the rest of a file does not come.
+pub fn fail_frame(e: &Error) -> Frame {
+    let mut f = Frame::new(T_FAIL);
+    f.str(e.message()).str(e.kind().as_str());
+    f
+}
+
+/// Reads such a frame. Until version 0.5, it only had the message.
+pub fn why_failed(payload: &[u8]) -> Error {
+    let mut d = Dec::new(payload);
+    let mut read = || -> Result<Error> {
+        let e = Error::new(d.str()?);
+        Ok(match d.is_empty() {
+            true => e,
+            false => e.of(ErrorKind::from_name(d.str()?)),
+        })
+    };
+    read().unwrap_or_else(|e| e)
 }
 
 /// Tells the user what to do when the two sides do not fit together.

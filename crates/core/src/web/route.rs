@@ -11,13 +11,13 @@ use crate::event::Events;
 use crate::meta::Meta;
 use crate::probe::{MEASURE, Route, WARM_UP};
 use crate::session::Config;
+use crate::tasks::Set;
 use crate::{bail, err};
 use fetch::{Item, Pool};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use tokio::task::JoinSet;
 
 /// Smaller files are through before it is clear what is faster.
 const LARGE: u64 = 1 << 30;
@@ -238,7 +238,7 @@ async fn measure(
 
     let connected = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new((source, item, AtomicU64::new(0), AtomicU64::new(0)));
-    let mut workers = JoinSet::new();
+    let mut workers = Set::new();
     for _ in 0..count.max(1) {
         let (shared, connected) = (shared.clone(), connected.clone());
         workers.spawn(async move {

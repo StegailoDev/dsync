@@ -18,6 +18,7 @@ use crate::removal::Removal;
 use crate::scan::{has_trailing_separator, join_safe};
 use crate::session::{Config, Location, Report};
 use crate::stats::{Stats, report_progress};
+use crate::tasks;
 use crate::{bail, err, misuse};
 use hyper::StatusCode;
 use std::fs::{self, File};
@@ -62,7 +63,7 @@ async fn with_report(
     let stats = Arc::new(Stats::new(&cfg.options));
     let progress = cfg
         .progress
-        .then(|| tokio::spawn(report_progress(stats.clone(), cfg.events.clone())));
+        .then(|| tasks::spawn(report_progress(stats.clone(), cfg.events.clone())));
     let result = work(stats.clone()).await;
     if let Some(progress) = progress {
         progress.abort();
@@ -79,6 +80,7 @@ async fn with_report(
         elapsed: started.elapsed(),
         connections,
         files_to_src: stats.files_to_src.load(Relaxed),
+        failed: stats.all_failed(),
         ..Report::default()
     })
 }
@@ -225,7 +227,7 @@ async fn is_current(
     }
     if let Some(digest) = cfg.digest.clone() {
         let file = File::open(target)?;
-        let checked = tokio::task::spawn_blocking(move || digest.check(file)).await?;
+        let checked = tasks::spawn_blocking(move || digest.check(file)).await?;
         return Ok(checked.is_ok());
     }
     let same = |t: i64| {
@@ -283,7 +285,7 @@ impl Whole {
             }
             removal.install(temp, &self.target).map(|()| self.name)
         };
-        let name = tokio::task::spawn_blocking(install).await??;
+        let name = tasks::spawn_blocking(install).await??;
         Stats::add(&stats.files_transferred, 1);
         cfg.events.emit(Event::File(&name));
         Ok(())

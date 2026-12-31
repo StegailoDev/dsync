@@ -1,5 +1,6 @@
 //! Checksums that others publish for their files.
 
+use crate::chunk::read_full;
 use crate::error::Result;
 use crate::wire::{hex, unhex};
 use crate::{ErrorKind, bail, err};
@@ -68,7 +69,7 @@ impl Digest {
         };
         let mut buf = vec![0; 1 << 20];
         loop {
-            let n = contents.read(&mut buf)?;
+            let n = read_full(&mut contents, &mut buf)?;
             if n == 0 {
                 break;
             }

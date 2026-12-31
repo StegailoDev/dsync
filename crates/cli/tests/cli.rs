@@ -466,6 +466,111 @@ fn lists_and_removes_over_ssh() {
     assert!(!server_runs(&t));
 }
 
+/// What stays after both sides were killed.
+#[test]
+fn cleans_over_ssh() {
+    let t = TempDir::new("clean");
+    let big: Vec<u8> = (0..100u32 << 18)
+        .flat_map(|i| i.wrapping_mul(0x9e37_79b1).to_le_bytes())
+        .collect();
+    fs::write(t.0.join("src/big.bin"), &big).unwrap();
+    let remote = format!("me@test:{}", t.arg("remote"));
+    let hidden = || {
+        let items = fs::read_dir(t.0.join("remote")).unwrap().flatten();
+        let names = items.map(|i| i.file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with('.')).count()
+    };
+    let start = |options: &[&str]| {
+        let mut command = t.command(&["--no-compress", "--bwlimit", "40M", "--transport", "tcp"]);
+        command.args(options).args([&t.arg("src/"), &remote]);
+        command.spawn().unwrap()
+    };
+    let clean = |options: &[&str]| {
+        let o = t.dsync(&[&["clean", "--json", &remote], options].concat());
+        check(&o);
+        stdout(&o)
+    };
+    let mut client = start(&[]);
+    wait_for_segments(&t.0.join("remote"));
+    let text = clean(&["--older-than", "0"]);
+    assert!(
+        text.contains("\"removed\":[],\"bytes\":0,\"in_use\":1"),
+        "{text}"
+    );
+    // Nobody can clean up then.
+    let pids = fs::read_to_string(t.0.join("ssh.sh.pids")).unwrap();
+    let server = pids.lines().next().unwrap();
+    check(&Command::new("kill").arg("-9").arg(server).output().unwrap());
+    client.kill().unwrap();
+    client.wait().unwrap();
+    assert_eq!(hidden(), 2);
+    let text = clean(&[]);
+    assert!(text.contains("\"newer\":1"), "{text}");
+    let text = clean(&["-n", "--older-than=0"]);
+    assert!(text.contains("\"path\":\".big.bin.dsync-part\""), "{text}");
+    assert_eq!(hidden(), 2);
+    let o = t.dsync(&["clean", "-v", "--older-than=0s", &remote]);
+    check(&o);
+    let text = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(text.contains("deleting .big.bin.dsync-part"), "{text}");
+    assert!(
+        text.contains("1 file (") && text.contains(" removed"),
+        "{text}"
+    );
+    assert_eq!(hidden(), 0);
+
+    // With Ctrl-C, both sides clean up by themselves.
+    for (options, left) in [(&["--no-resume"][..], 0), (&[], 2)] {
+        let _ = fs::remove_file(t.0.join("ssh.sh.pids"));
+        let mut client = start(options);
+        match left {
+            0 => std::thread::sleep(Duration::from_millis(1200)),
+            _ => wait_for_segments(&t.0.join("remote")),
+        }
+        let pid = client.id().to_string();
+        check(&Command::new("kill").args(["-INT", &pid]).output().unwrap());
+        assert_eq!(client.wait().unwrap().code(), Some(130));
+        while server_runs(&t) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(hidden(), left);
+    }
+    for args in [
+        &["clean"][..],
+        &["clean", "a", "b"],
+        &["--older-than=1d", "a", "b"],
+    ] {
+        assert_eq!(t.dsync(args).status.code(), Some(2));
+    }
+}
+
+/// From a file, and from the standard input.
+#[test]
+fn copies_a_list_over_ssh() {
+    use std::io::Write;
+    let t = TempDir::new("list");
+    for name in ["a", "b", "sub/c"] {
+        fs::write(t.0.join("src").join(name), name).unwrap();
+    }
+    let remote = format!("me@test:{}", t.arg("src"));
+    let mut command = t.command(&["--json", "--files-from", "-", &remote, &t.arg("back")]);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"b\nsub\nnone\n").unwrap();
+    drop(input);
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(23));
+    let text = stdout(&o);
+    let failed = "\"failed\":[{\"path\":\"none\",\"code\":\"not_found\",";
+    assert!(text.contains(failed), "{text}");
+    assert!(t.0.join("back/b").exists() && t.0.join("back/sub/c").exists());
+    assert!(!t.0.join("back/a").exists());
+}
+
 #[test]
 fn protects_over_ssh() {
     let t = TempDir::new("protect");
@@ -578,6 +683,29 @@ fn older_versions() {
             fs::read(t.0.join("back/.old/sub/a.txt")).unwrap(),
             b"before"
         );
+    }
+    if ["0.2.", "0.3.", "0.4.", "0.5."]
+        .iter()
+        .any(|v| is(&format!("dsync {v}")))
+    {
+        let mut cfg = library(&t, &old, "auto");
+        let src = format!("me@test:{}", t.arg("src"));
+        fs::create_dir_all(t.0.join("remote")).unwrap();
+        let cleaned = dsync::clean(&remote, Duration::ZERO, &cfg).map(drop);
+        cfg.options.files = Some(vec!["sub".into()]);
+        let listed = dsync::sync(&src, &t.arg("back"), &cfg).map(drop);
+        cfg.options.resume = false;
+        let kept = dsync::sync(&t.arg("src"), &remote, &cfg).map(drop);
+        for e in [cleaned.unwrap_err(), listed.unwrap_err(), kept.unwrap_err()] {
+            assert_eq!(e.kind(), dsync::ErrorKind::Incompatible, "{e}");
+            assert!(e.to_string().contains("0.6 or later"), "{e}");
+        }
+        // This side can do these by itself.
+        cfg.options.resume = true;
+        dsync::sync(&t.arg("src"), &remote, &cfg).unwrap();
+        cfg.options.resume = false;
+        cfg.options.files = None;
+        dsync::sync(&src, &t.arg("back"), &cfg).unwrap();
     }
     // What it says about an error is passed on.
     let o = t

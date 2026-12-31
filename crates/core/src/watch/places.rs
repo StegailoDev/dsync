@@ -5,6 +5,7 @@ use super::index::{Index, Watch};
 use crate::error::Result;
 use crate::event::{Event, Events, Synced};
 use crate::session::{Config, Location, Report};
+use crate::tasks;
 use crate::web::s3_sync;
 use crate::{bail, misuse};
 use std::path::Path;
@@ -19,7 +20,7 @@ pub async fn watch(src: &Location, dst: &Location, cfg: &Config) -> Result<Repor
     }
     // Changes in a local source are noticed at once.
     let mut changes = None;
-    let mut watching = tokio::task::JoinSet::new();
+    let mut watching = tasks::Set::new();
     if let Location::Local(path) = src {
         if !Path::new(path).is_dir() {
             bail!("{path} is not a directory");
@@ -29,7 +30,7 @@ pub async fn watch(src: &Location, dst: &Location, cfg: &Config) -> Result<Repor
         watching.spawn(async move {
             let started = {
                 let index = index.clone();
-                tokio::task::spawn_blocking(move || {
+                tasks::spawn_blocking(move || {
                     let watch = Watch::start(&index.root, &events);
                     index.scan();
                     watch

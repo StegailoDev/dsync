@@ -7,17 +7,20 @@ use super::super::source::Source;
 use super::super::tree::{Remote, Tree};
 use super::client::S3;
 use super::known::Cache;
-use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, is_large, part_size};
+use super::{Known, Object, Place, REQUESTS, REQUESTS_FOR_SMALL, for_all, is_large, part_size};
 use crate::error::{Context, Result};
 use crate::scan::{has_trailing_separator, join_safe};
+use crate::select::{self, Selection};
 use crate::session::Config;
 use crate::stats::Stats;
+use crate::tasks;
+use crate::tasks::Set;
 use crate::{ErrorKind, err};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 
 /// Times of files that something else has stored are only known to the second.
 const INEXACT: i64 = 1_000_000_000;
@@ -29,7 +32,8 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     let root = PathBuf::from(if dst.is_empty() { "." } else { dst });
     let count = cfg.requests(REQUESTS);
     let key = place.key.trim_end_matches('/');
-    let whole = key.is_empty() || place.key.ends_with('/');
+    let selection = Selection::new(&cfg.options)?;
+    let whole = key.is_empty() || place.key.ends_with('/') || selection.is_some();
     if is_new(&root) {
         s3.connect_early(count);
     }
@@ -50,9 +54,13 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     let scope = format!("{} {prefix}", s3.identity());
     let cache = Cache::load(&scope);
     // What is missing will be missing here, too.
-    let mut pages = s3.list_all(&prefix, cache.keys().cloned().collect(), true);
+    let is_complete = selection.is_none();
+    let mut pages = match selection {
+        Some(selection) => find_all(&s3, &prefix, &selection, cfg, stats),
+        None => s3.list_all(&prefix, cache.keys().cloned().collect(), true),
+    };
     let first = pages.recv().await.unwrap_or(Ok(Vec::new()))?;
-    if first.is_empty() && !prefix.is_empty() {
+    if first.is_empty() && !prefix.is_empty() && is_complete {
         return Err(
             err!("there is nothing at s3://{}/{prefix}", place.bucket).of(ErrorKind::NotFound)
         );
@@ -71,7 +79,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
     let tree = Tree::new(&root, cfg, stats.clone(), pool.clone())?;
     let loading = {
         let pool = pool.clone();
-        tokio::spawn(async move { pool.run(count, None).await })
+        tasks::spawn(async move { pool.run(count, None).await })
     };
     let mut planner = Planner {
         s3: s3.clone(),
@@ -96,8 +104,8 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
             None => break true,
             Some(Ok(page)) => page,
             Some(Err(e)) => {
-                cfg.events.warn(format!("cannot list all objects: {e}"));
-                Stats::add(&stats.errors, 1);
+                let text = format!("cannot list all objects: {e}");
+                stats.fail_as(&cfg.events, "", &e, &text);
                 break false;
             }
         };
@@ -109,7 +117,7 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         planner.remember(loaded);
     }
     planner.tree.finish(listed);
-    if listed {
+    if listed && is_complete {
         let exists = planner.exists;
         planner.cache.retain(|key| exists.contains(key));
     }
@@ -117,6 +125,78 @@ pub async fn download(place: &Place, dst: &str, cfg: &Config, stats: &Arc<Stats>
         cfg.events.info(format!("cannot write the cache: {e}"));
     }
     Ok(pool.peak())
+}
+
+/// Finds what the user has named, without a listing of everything.
+fn find_all(
+    s3: &Arc<S3>,
+    prefix: &str,
+    selection: &Selection,
+    cfg: &Config,
+    stats: &Arc<Stats>,
+) -> mpsc::Receiver<Result<Vec<Object>>> {
+    let (pages, out) = mpsc::channel(1);
+    let paths: Vec<String> = selection.paths().cloned().collect();
+    let (s3, prefix) = (s3.clone(), prefix.to_string());
+    let (events, stats) = (cfg.events.clone(), stats.clone());
+    let count = cfg.requests(REQUESTS_FOR_SMALL);
+    tasks::spawn(async move {
+        for paths in paths.chunks(4 * count) {
+            let find = |path: String| {
+                let (s3, pages, prefix) = (s3.clone(), pages.clone(), prefix.clone());
+                async move {
+                    let found = find(&s3, &prefix, &path, &pages).await;
+                    (path, found)
+                }
+            };
+            let found = match for_all(paths.to_vec(), count, find).await {
+                Ok(found) => found,
+                Err(e) => {
+                    let _ = pages.send(Err(e)).await;
+                    return;
+                }
+            };
+            let mut objects = Vec::new();
+            for (path, found) in found {
+                match found {
+                    Ok(object) => objects.extend(object),
+                    Err(e) => stats.fail(&events, &path, &e),
+                }
+            }
+            if pages.send(Ok(objects)).await.is_err() {
+                return;
+            }
+        }
+    });
+    out
+}
+
+/// Finds an object, or passes on all of those in a directory.
+async fn find(
+    s3: &Arc<S3>,
+    prefix: &str,
+    path: &str,
+    pages: &mpsc::Sender<Result<Vec<Object>>>,
+) -> Result<Option<Object>> {
+    let key = format!("{prefix}{path}");
+    let dir = match path {
+        "" => key,
+        _ => match s3.head(&key).await? {
+            Some((object, _)) => return Ok(Some(object)),
+            None => format!("{key}/"),
+        },
+    };
+    let mut listing = s3.list_all(&dir, Vec::new(), true);
+    let mut is_empty = true;
+    while let Some(page) = listing.recv().await {
+        let page = page?;
+        is_empty &= page.is_empty();
+        let _ = pages.send(Ok(page)).await;
+    }
+    match is_empty {
+        true => Err(select::nothing_there()),
+        false => Ok(None),
+    }
 }
 
 /// Whether there is nothing yet, so that everything has to be loaded.
@@ -179,7 +259,7 @@ impl Planner<'_> {
                 }
             }
         });
-        let mut questions = JoinSet::new();
+        let mut questions = Set::new();
         let mut unknown = unknown.into_iter();
         loop {
             while questions.len() < self.questions {

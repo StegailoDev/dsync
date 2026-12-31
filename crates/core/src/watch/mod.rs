@@ -20,7 +20,8 @@ use crate::receiver::{DataStreams, Round, run_receiver};
 use crate::removal::{self, Removal};
 use crate::sender::{MEANTIME, Source, run_sender};
 use crate::session::{Config, Location, Report, Session};
-use crate::stats::{Stats, report_progress};
+use crate::stats::{Failed, Stats, report_progress};
+use crate::tasks;
 use crate::web::both;
 use crate::wire::{self, read_frame};
 use crate::{ErrorKind, bail, err, misuse};
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// The sides, wherever their number matters. The source may be either.
+const CONFLICT: &str = "changed on both sides, nothing was copied (see --prefer)";
 const LOCAL: usize = 0;
 const REMOTE: usize = 1;
 
@@ -55,6 +57,9 @@ pub async fn watch(src: &str, dst: &str, cfg: &Config) -> Result<Report> {
     let src = Location::parse_inner(src)?;
     let dst = Location::parse_inner(dst)?;
     no_times(cfg)?;
+    if cfg.options.files.is_some() {
+        misuse!("--files-from only works for copying once");
+    }
     if cfg.options.dry_run {
         misuse!("watching cannot be tried without changing anything; see --two-way");
     }
@@ -169,7 +174,7 @@ struct Live {
     rounds: AtomicU64,
     removal: Arc<Removal>,
     /// Ends with the session.
-    _tasks: tokio::task::JoinSet<()>,
+    _tasks: tasks::Set<()>,
 }
 
 /// What a round copied: the path and what is now on both sides.
@@ -469,7 +474,7 @@ impl<'a> Engine<'a> {
             }
         }
         let progress = (self.cfg.progress && !quiet)
-            .then(|| tokio::spawn(report_progress(self.stats.clone(), self.cfg.events.clone())));
+            .then(|| tasks::spawn(report_progress(self.stats.clone(), self.cfg.events.clone())));
         let [push, pull] = &plan.copies;
         let expected = |paths: &BTreeSet<String>, at: usize| -> HashMap<String, Sig> {
             let sigs = paths.iter();
@@ -618,9 +623,7 @@ impl<'a> Engine<'a> {
             }
         }
         if self.conflicts.get(&path) != Some(&state) {
-            self.cfg.events.warn(format!(
-                "{path}: changed on both sides, nothing was copied (see --prefer)"
-            ));
+            self.cfg.events.warn(format!("{path}: {CONFLICT}"));
             self.conflicts.insert(path, state);
         }
     }
@@ -821,7 +824,24 @@ impl<'a> Engine<'a> {
             connections: self.connections,
             push: self.rules.src == LOCAL,
             files_to_src: 0,
+            failed: self.all_failed(),
         }
+    }
+
+    /// What is not the same on both sides, and why. The other side only tells the
+    /// user.
+    fn all_failed(&self) -> Vec<Failed> {
+        let known = self.stats.all_failed();
+        let known: HashMap<_, _> = known.into_iter().map(|e| (e.path.clone(), e)).collect();
+        let unknown = err!("it could not be copied or deleted");
+        let failed = self.failed.keys().map(|path| match known.get(path) {
+            Some(e) => e.clone(),
+            None => Failed::new(path, &unknown),
+        });
+        let conflict = err!("{CONFLICT}").of(ErrorKind::Conflict);
+        let conflicts = self.conflicts.keys();
+        let conflicts = conflicts.map(|path| Failed::new(path, &conflict));
+        failed.chain(conflicts).collect()
     }
 }
 
@@ -896,13 +916,13 @@ impl Live {
             false => Removal::new(&engine.root, &Options::default())?,
         };
         let (index, local) = Index::new(&engine.root, &cfg.options, events.clone())?;
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = tasks::Set::new();
         {
             let (index, once) = (index.clone(), engine.once);
             tasks.spawn(async move {
                 let watch = {
                     let index = index.clone();
-                    tokio::task::spawn_blocking(move || {
+                    tasks::spawn_blocking(move || {
                         let watch = (!once).then(|| Watch::start(&index.root, &events));
                         index.scan();
                         watch
@@ -993,7 +1013,7 @@ impl Live {
         let count = paths.len();
         let hashes = if side == LOCAL {
             let index = self.index.clone();
-            tokio::task::spawn_blocking(move || peer::hash_files(&index.root, &paths)).await?
+            tasks::spawn_blocking(move || peer::hash_files(&index.root, &paths)).await?
         } else {
             let mut f = wire::Frame::new(T_ROUND);
             f.u8(peer::HASH);
@@ -1014,7 +1034,7 @@ impl Live {
                 let done = peer::apply(&index, &work, &removal, &events);
                 (work, done)
             };
-            return Ok(tokio::task::spawn_blocking(run).await?);
+            return Ok(tasks::spawn_blocking(run).await?);
         }
         let done = peer::decode_done(&self.ask(peer::encode_work(&work)).await?)?;
         for ((path, _), deleted) in work.deletes.iter().zip(&done.deleted) {

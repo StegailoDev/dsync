@@ -9,12 +9,16 @@
 use crate::chunk::{READ, read_at, write_at};
 use crate::error::{Context, Result};
 use crate::pool::Buffer;
+use crate::tasks;
 use crate::{bail, err, meta};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind::NotFound;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
 
 /// Size of a segment between two dsyncs. Part of the protocol.
 pub const SEGMENT: u64 = 8 << 20;
@@ -74,15 +78,38 @@ struct Log {
 impl Temp {
     pub fn new(target: &Path) -> Result<Self> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Relaxed);
-        let path = sibling(target, &format!("{}-{n}.{TMP}", std::process::id()));
-        let file = File::create(&path).with_ctx(|| format!("cannot create {}", path.display()))?;
+        let (path, file) = loop {
+            let n = COUNTER.fetch_add(1, Relaxed);
+            let path = sibling(target, &format!("{}-{n}.{TMP}", std::process::id()));
+            // Another container may have a process with the same number.
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            let file = options.open(&path);
+            let file = file.with_ctx(|| format!("cannot create {}", path.display()))?;
+            if lock(&file) != Lock::Taken {
+                file.set_len(0)?;
+                break (path, file);
+            }
+        };
         Ok(Self {
             path,
             file: Some(file),
             log: None,
             turn: Mutex::default(),
         })
+    }
+
+    /// Starts a file of `size` bytes that is of no use to anyone later.
+    pub fn sized(target: &Path, size: u64) -> Result<Self> {
+        let mut temp = Self::new(target)?;
+        temp.allocate(size)?;
+        Ok(temp)
+    }
+
+    /// Deletes what an earlier attempt left, unless it is in use.
+    pub fn forget(target: &Path) {
+        // This is not the size of any file.
+        Self::resume(target, u64::MAX, 1, &[0; 32], plain_hash);
     }
 
     /// Starts a file of `size` bytes that can be continued later. `identity`
@@ -115,7 +142,7 @@ impl Temp {
                 }),
                 turn: Mutex::default(),
             },
-            Err(_) => Self::new(target)?,
+            Err(_) => return Self::sized(target, size),
         };
         temp.allocate(size)?;
         Ok(temp)
@@ -233,8 +260,10 @@ impl Temp {
 
     /// Puts the finished file in its place.
     pub fn install(mut self, target: &Path) -> Result<()> {
-        // Windows renames only closed files.
-        self.file = None;
+        // Windows renames only closed files. Elsewhere, the lock has to stay.
+        if cfg!(windows) {
+            self.file = None;
+        }
         // From here on, dropping it deletes what is left, also after an error.
         self.discard();
         match fs::rename(&self.path, target) {
@@ -250,7 +279,9 @@ impl Drop for Temp {
     fn drop(&mut self) {
         // Windows deletes only closed files. After an installation there is
         // nothing left under this name.
-        self.file = None;
+        if cfg!(windows) {
+            self.file = None;
+        }
         match self.log.take() {
             Some(log) if log.segments.load(Relaxed) > 0 && !log.useless.load(Relaxed) => {}
             Some(log) => {
@@ -279,18 +310,20 @@ fn check(
         .map_or(1, |n| n.get())
         .min(CHECKERS)
         .min(hashes.iter().flatten().count());
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some(hash) = hashes.get(i) else { return };
+            let Some(hash) = hash else { continue };
+            let (offset, len) = segment(size, segment_size, i as u64);
+            let ok = hash_of(file, offset, len).is_ok_and(|found| found == *hash);
+            have[i].store(ok, Relaxed);
+        }
+    };
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Relaxed);
-                    let Some(hash) = hashes.get(i) else { return };
-                    let Some(hash) = hash else { continue };
-                    let (offset, len) = segment(size, segment_size, i as u64);
-                    let ok = hash_of(file, offset, len).is_ok_and(|found| found == *hash);
-                    have[i].store(ok, Relaxed);
-                }
-            });
+            let scope = tasks::current();
+            s.spawn(|| tasks::within(scope, work));
         }
     });
     have.into_iter().map(AtomicBool::into_inner).collect()
@@ -322,8 +355,8 @@ pub fn from_bits(bits: &[u8], count: usize) -> Result<Vec<bool>> {
         .collect())
 }
 
-/// Opens a log only if no other process has it open.
-fn open_locked(path: &Path, create: bool) -> std::io::Result<File> {
+/// Opens a file only if no other process has it locked.
+pub fn open_locked(path: &Path, create: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).append(true).create(create);
     #[cfg(windows)]
@@ -333,15 +366,157 @@ fn open_locked(path: &Path, create: bool) -> std::io::Result<File> {
         options.access_mode(0xC000_0000).share_mode(0);
     }
     let file = options.open(path)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: a valid file descriptor.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::last_os_error());
+    match lock(&file) {
+        Lock::Taken => Err(std::io::ErrorKind::WouldBlock.into()),
+        Lock::Ours | Lock::Unknown => Ok(file),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    /// Until the file is closed.
+    Ours,
+    /// Someone else has it, or has just deleted the file.
+    Taken,
+    /// The file system cannot tell.
+    Unknown,
+}
+
+/// On Windows, whoever wants to know tries to open the file alone.
+#[cfg(not(target_os = "linux"))]
+pub fn lock(_: &File) -> Lock {
+    match cfg!(windows) {
+        true => Lock::Ours,
+        false => Lock::Unknown,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn lock(file: &File) -> Lock {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: a valid file descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return match e.kind() {
+            std::io::ErrorKind::WouldBlock => Lock::Taken,
+            _ => Lock::Unknown,
+        };
+    }
+    match file.metadata() {
+        Ok(meta) if meta.nlink() == 0 => Lock::Taken,
+        _ => Lock::Ours,
+    }
+}
+
+/// What a transfer left in a directory.
+#[derive(Debug)]
+pub struct Rest {
+    /// The names of its files. The first one stands for all of them.
+    pub names: Vec<String>,
+    /// The file that it was to become. Long names are lost.
+    pub target: String,
+}
+
+/// Finds such files among the names in a directory.
+pub fn rests(names: &[String]) -> Vec<Rest> {
+    let single = |name: &str| {
+        // Nobody else gives files such names.
+        let (target, id) = target_name(name, TMP)?.rsplit_once('.')?;
+        let (process, number) = id.split_once('-')?;
+        let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        (is_number(process) && is_number(number)).then(|| Rest {
+            names: vec![name.into()],
+            target: target.into(),
+        })
+    };
+    let mut out: Vec<_> = names.iter().filter_map(|name| single(name)).collect();
+    let mut pairs = BTreeMap::<&str, Vec<String>>::new();
+    // The part comes first.
+    for suffix in [PART, LOG] {
+        for name in names {
+            if let Some(target) = target_name(name, suffix) {
+                pairs.entry(target).or_default().push(name.clone());
+            }
         }
     }
-    Ok(file)
+    out.extend(pairs.into_iter().map(|(target, names)| Rest {
+        names,
+        target: target.into(),
+    }));
+    out
+}
+
+/// How long after the last change a file counts as being in use where nothing
+/// else tells.
+const PROBABLY_USED: Duration = Duration::from_secs(24 * 3600);
+
+/// Deletes what [`rests`] has found, or only checks whether that is possible.
+/// Returns `false` if it is in use. `age` is how old it is.
+pub fn remove(dir: &Path, rest: &Rest, age: Duration, dry_run: bool) -> std::io::Result<bool> {
+    let first = dir.join(&rest.names[0]);
+    let log = match target_name(&rest.names[0], TMP) {
+        Some(_) => first.clone(),
+        None => dir.join(format!(".{}.{LOG}", rest.target)),
+    };
+    // Whoever writes a part has its log locked, so the log is needed for that even
+    // if it is not there.
+    let is_there = log.try_exists()?;
+    // It may be read-only.
+    let open = || match is_there || dry_run {
+        true => locked_for_reading(&log),
+        false => open_locked(&log, true),
+    };
+    let locked = match open() {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == NotFound => None,
+        Err(e) if is_in_use(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let is_certain = locked.as_ref().is_none_or(|file| lock(file) == Lock::Ours);
+    if !is_certain && age < PROBABLY_USED {
+        return Ok(false);
+    }
+    if dry_run {
+        return Ok(true);
+    }
+    if first != log {
+        delete(&first)?;
+    }
+    if cfg!(windows) {
+        drop(locked);
+        delete(&log)?;
+    } else {
+        delete(&log)?;
+        drop(locked);
+    }
+    Ok(true)
+}
+
+fn locked_for_reading(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    let file = options.open(path)?;
+    match lock(&file) {
+        Lock::Taken => Err(std::io::ErrorKind::WouldBlock.into()),
+        Lock::Ours | Lock::Unknown => Ok(file),
+    }
+}
+
+/// Someone else may have deleted it.
+fn delete(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(_) if meta::unprotect(path) => fs::remove_file(path),
+        Err(e) if e.kind() == NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub fn is_in_use(e: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION
+    e.kind() == std::io::ErrorKind::WouldBlock || cfg!(windows) && e.raw_os_error() == Some(32)
 }
 
 /// A hidden file next to `target`.

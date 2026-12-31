@@ -1,5 +1,6 @@
 //! Source side of a session: announces the file list and streams file data.
 
+use crate::ErrorKind;
 use crate::chunk::{self, Chunk, ChunkHash};
 use crate::error::{Context, Error, Result};
 use crate::event::{Event, Events};
@@ -11,8 +12,10 @@ use crate::partial::{self, SEGMENT};
 use crate::pool::{Buffer, Compressor};
 use crate::proto::*;
 use crate::scan::{SourceTree, join_safe, scan_source};
+use crate::select::Selection;
 use crate::session::error_from;
-use crate::stats::Stats;
+use crate::stats::{Failed, Stats};
+use crate::tasks;
 use crate::wire::{self, Block, Dec, Frame, read_frame};
 use crate::{bail, err, gone};
 use bytes::Bytes;
@@ -109,6 +112,8 @@ pub enum Source {
 }
 
 pub struct SenderOutcome {
+    /// What the receiver could not write.
+    pub failed: Vec<Failed>,
     pub receiver: Totals,
     /// What followed the totals.
     pub rest: Vec<u8>,
@@ -128,7 +133,9 @@ pub async fn run_sender(
     let (tree, first_index, alone) = match source {
         Source::Path(path) => {
             let filter = Filter::new(&opts)?;
-            let tree = tokio::task::spawn_blocking(move || scan_source(&path, &filter)).await??;
+            let selection = Selection::new(&opts)?;
+            let scan = move || scan_source(&path, &filter, selection.as_ref());
+            let tree = tasks::spawn_blocking(scan).await??;
             (tree, 0, true)
         }
         Source::Round { tree, first } => (tree, first, false),
@@ -144,15 +151,15 @@ pub async fn run_sender(
         }
     }
     Stats::add(&stats.files_ignored, tree.ignored);
-    Stats::add(&stats.errors, tree.read_errors);
+    stats.failed(&tree.failed);
     for warning in &tree.warnings {
         events.warn(warning);
     }
     let tree = Arc::new(tree);
-    let list_task = tokio::spawn(send_list(cs, tree.clone(), features));
+    let list_task = tasks::spawn(send_list(cs, tree.clone(), features));
     let path_choice = {
         let (lanes, limit) = (lanes.clone(), opts.bwlimit);
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             if alone {
                 lanes.choose_path(limit).await;
             }
@@ -161,7 +168,7 @@ pub async fn run_sender(
 
     lanes.allow(opts.jobs);
     let levels = Arc::new(Levels::new(opts.compress_level));
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = tasks::Set::new();
     let mut buf = Vec::new();
     let abs_path = |entry: &Entry| {
         if tree.single_file {
@@ -287,10 +294,18 @@ pub async fn run_sender(
     totals.encode(&mut bye);
     // Version 0.3 does not read this.
     bye.var(totals.files_ignored);
+    if alone && features & F_DETAILS != 0 {
+        encode_failed(&stats.all_failed(), &mut bye);
+    }
     wire::write(&mut cs, bye.finish()).await?;
     cs.finish()?;
+    let failed = match alone {
+        true => decode_failed(&mut Dec::new(&rest))?,
+        false => Vec::new(),
+    };
     let outcome = SenderOutcome {
         receiver: receiver_totals,
+        failed,
         rest,
     };
     if !alone {
@@ -344,7 +359,7 @@ async fn send_list(
         wire::write(&mut cs, frame.finish()).await?;
     }
     let mut end = Frame::new(T_LIST_END);
-    end.u8(u8::from(tree.read_errors > 0));
+    end.u8(u8::from(!tree.failed.is_empty()));
     wire::write(&mut cs, end.finish()).await?;
     Ok(cs)
 }
@@ -410,7 +425,7 @@ async fn send_file(
         let (tx, mut rx) = mpsc::channel::<Bytes>(1);
         let producer = {
             let (job, sent) = (job.clone(), sent.clone());
-            tokio::task::spawn_blocking(move || produce(&job, &sent, &tx))
+            tasks::spawn_blocking(move || produce(&job, &sent, &tx))
         };
         let copy = async {
             let limit = &job.stats.up;
@@ -613,9 +628,7 @@ fn produce(job: &Job, sent: &Sent, tx: &mpsc::Sender<Bytes>) -> Result<bool> {
                     Meta::default(),
                 ))?;
             }
-            let mut f = Frame::new(T_FAIL);
-            f.str(e.message());
-            out.send(f)?;
+            out.send(fail_frame(&e))?;
             out.flush()?;
             Ok(false)
         }
@@ -648,7 +661,9 @@ fn produce_inner(
     out: &mut Out<'_>,
 ) -> Result<bool> {
     let mut file = match File::open(abs) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("deleted {MEANTIME}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(err!("deleted {MEANTIME}").of(ErrorKind::NotFound));
+        }
         file => file.with_ctx(|| format!("cannot open {}", abs.display()))?,
     };
     let meta = file.metadata()?;

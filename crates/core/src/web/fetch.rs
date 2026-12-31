@@ -23,6 +23,8 @@ use crate::partial::{self, Temp};
 use crate::removal::Removal;
 use crate::session::Config;
 use crate::stats::Stats;
+use crate::tasks;
+use crate::tasks::Task;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -30,7 +32,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
 
 /// Bytes written and hashed at once.
 const BUFFER: usize = 256 << 10;
@@ -92,6 +93,8 @@ pub struct Pool {
     events: Events,
     retries: u32,
     permissions: bool,
+    /// What has arrived of large files stays after an interruption.
+    resume: bool,
     fsync: bool,
     loaded: Mutex<Vec<Loaded>>,
     connections: AtomicUsize,
@@ -367,6 +370,7 @@ impl Pool {
             events: cfg.events.clone(),
             retries: cfg.retries,
             permissions,
+            resume: cfg.options.resume,
             fsync: cfg.options.fsync,
             loaded: Mutex::default(),
             connections: AtomicUsize::new(0),
@@ -448,7 +452,7 @@ impl Pool {
         mut first: Option<(Connection, Body)>,
     ) -> Result<()> {
         self.queue().most = count;
-        let mut workers = tokio::task::JoinSet::new();
+        let mut workers = tasks::Set::new();
         loop {
             {
                 let mut q = self.queue();
@@ -544,11 +548,16 @@ impl Pool {
         let (target, size, identity) = (item.target.clone(), item.size, item.identity);
         let blocks = item.known.as_ref().map(|known| known.blocks.clone());
         let unit = unit_size(size, segment);
+        let keep = self.resume;
         let find = move || -> Result<(Temp, Vec<bool>)> {
             if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
                 fs::create_dir_all(dir)?;
             }
             let count = size.div_ceil(segment) as usize;
+            if count > 1 && !keep {
+                Temp::forget(&target);
+                return Ok((Temp::sized(&target, size)?, vec![false; count]));
+            }
             if count > 1 {
                 if let Some(rest) = Temp::resume(&target, size, segment, &identity, hash_part) {
                     return Ok(rest);
@@ -575,7 +584,7 @@ impl Pool {
             }
             Ok((temp, have, hashes))
         };
-        let created = match tokio::task::spawn_blocking(create).await {
+        let created = match tasks::spawn_blocking(create).await {
             Ok(result) => result,
             Err(e) => Err(e.into()),
         };
@@ -683,7 +692,7 @@ impl Pool {
                 }
                 pool.removal().install(temp, &file.item.target)
             };
-            tokio::task::spawn_blocking(install).await
+            tasks::spawn_blocking(install).await
         };
         match result {
             Ok(Ok(())) => {
@@ -704,8 +713,7 @@ impl Pool {
     }
 
     fn report(&self, name: &str, e: &Error) {
-        Stats::add(&self.stats.errors, 1);
-        self.events.warn(format!("{name}: {e}"));
+        self.stats.fail(&self.events, name, e);
     }
 
     /// Whether the work at hand has become useless.
@@ -829,7 +837,7 @@ struct Cursor {
     /// Not written yet.
     buf: Vec<u8>,
     hasher: Option<Units>,
-    writing: Option<JoinHandle<Written>>,
+    writing: Option<Task<Written>>,
     spare: Vec<u8>,
 }
 
@@ -862,7 +870,7 @@ impl Cursor {
         let buf = std::mem::replace(&mut self.buf, std::mem::take(&mut self.spare));
         let mut hasher = self.hasher.take().expect("nothing is being written");
         let offset = self.pos - buf.len() as u64;
-        self.writing = Some(tokio::task::spawn_blocking(move || {
+        self.writing = Some(tasks::spawn_blocking(move || {
             hasher.update(&buf);
             let result = temp.write(&buf, offset).map_err(Error::from);
             drop(temp);

@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::limit::Limiter;
 use crate::pool::Buffer;
 use crate::stats::Stats;
+use crate::tasks::{Task, spawn_blocking};
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use std::fs::File;
@@ -18,7 +19,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
-use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::Sleep;
 
 /// Bytes handed over at once.
@@ -244,7 +244,7 @@ struct Reading {
     /// Handed over so far.
     at: u64,
     hasher: Option<Hasher>,
-    next: Option<JoinHandle<Read>>,
+    next: Option<Task<Read>>,
 }
 
 type Read = io::Result<(Buffer, Hasher)>;

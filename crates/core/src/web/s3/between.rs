@@ -9,8 +9,8 @@ use super::super::http::{both, parse_date};
 use super::super::payload::Contents;
 use super::backup::{Backup, directory_of};
 use super::client::{Call, DELETE_AT_ONCE, Passed, S3};
-use super::known::Started;
 use super::pair::{Action, Pair, Rules, Tags};
+use super::pending::{Pending, What};
 use super::{BULK, HASH, Known, MTIME, Object, PARTS, Place, REQUESTS, REQUESTS_FOR_SMALL};
 use super::{for_all, is_large, part_size, seconds};
 use crate::error::{Error, Result};
@@ -18,6 +18,7 @@ use crate::event::Event;
 use crate::filter::Filter;
 use crate::partial::segment;
 use crate::removal;
+use crate::select::{self, Selection};
 use crate::session::Config;
 use crate::stats::Stats;
 use crate::wire::unhex;
@@ -105,7 +106,10 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
         S3::new(src.clone(), &for_source(cfg))?,
         S3::new(dst.clone(), cfg)?,
     ];
-    let (prefixes, single) = resolve(&stores, src, dst, rules.two_way).await?;
+    let selection = Selection::new(&cfg.options)?;
+    // Then the paths start in the source.
+    let whole = rules.two_way || selection.is_some();
+    let (prefixes, single) = resolve(&stores, src, dst, whole).await?;
     let same_storage = stores[0].same_storage(&stores[1]);
     if same_storage && src.bucket == dst.bucket {
         let [a, b] = &prefixes;
@@ -135,7 +139,7 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
     };
     let copier = Arc::new(copier);
     let is_single = single.is_some();
-    let listings = match single {
+    let mut listings: [Listing; 2] = match single {
         Some(objects) => objects.map(|o| o.into_iter().map(|o| (String::new(), o)).collect()),
         None => {
             let (a, b) = both(copier.list(0), copier.list(1)).await;
@@ -148,6 +152,19 @@ pub async fn between(src: &Place, dst: &Place, cfg: &Config, stats: &Arc<Stats>)
         return Err(
             err!("there is nothing at s3://{}/{prefix}", src.bucket).of(ErrorKind::NotFound)
         );
+    }
+    if let Some(selection) = selection {
+        let mut found = BTreeSet::new();
+        for (side, listing) in listings.iter_mut().enumerate() {
+            listing.retain(|path, _| {
+                let of = selection.find(path);
+                found.extend(of.filter(|_| side == 0).map(String::from));
+                of.is_some()
+            });
+        }
+        for path in selection.missing(&found) {
+            copier.report(&path, &select::nothing_there());
+        }
     }
     copier.run(listings, rules).await?;
     Ok(copier.peak.load(Relaxed))
@@ -180,14 +197,13 @@ async fn resolve(
     stores: &[S3; 2],
     src: &Place,
     dst: &Place,
-    two_way: bool,
+    whole: bool,
 ) -> Result<([String; 2], Option<[Option<Object>; 2]>)> {
     let directory = |key: &str| match key.trim_end_matches('/') {
         "" => String::new(),
         key => format!("{key}/"),
     };
-    let whole = src.key.is_empty() || src.key.ends_with('/');
-    if whole || two_way {
+    if whole || src.key.is_empty() || src.key.ends_with('/') {
         return Ok(([directory(&src.key), directory(&dst.key)], None));
     }
     // As with rsync, the directory itself is copied, too.
@@ -300,8 +316,7 @@ impl Copier {
     }
 
     fn report(&self, name: &str, e: &Error) {
-        Stats::add(&self.stats.errors, 1);
-        self.cfg.events.warn(format!("{name}: {e}"));
+        self.stats.fail(&self.cfg.events, name, e);
     }
 
     async fn run(self: &Arc<Self>, listings: [Listing; 2], rules: Rules) -> Result<()> {
@@ -403,10 +418,8 @@ impl Copier {
                     tasks.push(Task { from, path, object });
                 }
                 _ => {
-                    Stats::add(&self.stats.errors, 1);
-                    self.cfg.events.warn(format!(
-                        "{path}: changed on both sides, nothing was copied (see --prefer)"
-                    ));
+                    let e = err!("changed on both sides, nothing was copied (see --prefer)");
+                    self.report(&path, &e.of(ErrorKind::Conflict));
                 }
             }
         }
@@ -771,32 +784,13 @@ impl Copier {
         let place = self.sides[task.from].s3.identity();
         let what = format!("{place}\n{}\n{}\n{part}", source.key, source.etag);
         let what = *blake3::hash(what.as_bytes()).as_bytes();
-        let mut started = Started::load(&to.identity(), key);
-        let mut etags = vec![None; count];
-        let mut upload = None;
-        if let Some((id, hash)) = started.upload.clone() {
-            if hash == what {
-                if let Some(parts) = to.uploaded(key, &id, source.size, part).await? {
-                    for (index, etag) in parts {
-                        etags[index] = Some(etag);
-                    }
-                    upload = Some(id);
-                }
-            } else {
-                to.abort(key, &id).await;
-            }
-        }
-        let upload = match upload {
-            Some(id) => id,
-            None => {
-                started.forget();
-                let id = to.start_upload(key, headers.to_vec()).await?;
-                if let Err(e) = started.save(&id, what) {
-                    self.cfg.events.info(format!("cannot write the cache: {e}"));
-                }
-                id
-            }
+        let what = What {
+            key: key.to_string(),
+            hash: what,
+            size: source.size,
+            part,
         };
+        let (mut pending, etags) = Pending::new(to, what, headers.to_vec(), &self.cfg).await?;
         let missing: Vec<_> = (0..count).filter(|i| etags[*i].is_none()).collect();
         for i in (0..count).filter(|i| etags[*i].is_some()) {
             let (_, len) = segment(source.size, part, i as u64);
@@ -811,7 +805,7 @@ impl Copier {
             key: key.to_string(),
             source: source.clone(),
             part,
-            upload,
+            upload: pending.id().to_string(),
             direct,
             etags: Mutex::new(etags),
             hashes: Mutex::new(vec![None; count]),
@@ -837,8 +831,7 @@ impl Copier {
         if let Err(e) = result {
             if direct {
                 // The other way needs parts of another size.
-                to.abort(key, &large.upload).await;
-                started.forget();
+                pending.give_up().await;
             }
             return Err(e);
         }
@@ -847,7 +840,7 @@ impl Copier {
             etags.iter().flatten().cloned().collect()
         };
         let etag = to.complete_upload(key, &large.upload, &etags).await?;
-        started.forget();
+        pending.done();
         match etag {
             Some(etag) => Ok(etag),
             None => match to.head(key).await? {
@@ -919,9 +912,7 @@ impl Copier {
             let keys: Vec<_> = batch.iter().map(key).collect();
             let kept = keys.iter().filter(|key| !failed.contains_key(*key));
             let kept: Vec<_> = kept.cloned().collect();
-            for (key, message) in s3.delete(&kept).await? {
-                failed.insert(key, err!("{message}"));
-            }
+            failed.extend(s3.delete(&kept).await?);
             for (path, key) in batch.iter().zip(&keys) {
                 let name = self.name(1 - side, path);
                 match failed.remove(key) {

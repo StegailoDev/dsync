@@ -7,6 +7,7 @@ use crate::proto::{Role, T_PROBE};
 use crate::scan::scan_source;
 use crate::session::{Config, Location, Session, TransportMode, check_login};
 use crate::stats::Stats;
+use crate::tasks;
 use crate::wire::{self, Dec, Frame, read_frame};
 use crate::{err, misuse, transport, web};
 use bytes::Bytes;
@@ -182,7 +183,7 @@ pub async fn probe(src: &str, dst: Option<&str>, cfg: &Config) -> Result<Probe> 
             if let (Location::Local(path), true) = (&from, cfg.options.compress_level != 0) {
                 let (path, cfg) = (path.clone(), cfg.clone());
                 let sample = move || compression(&path, &cfg);
-                result.compression = tokio::task::spawn_blocking(sample).await??;
+                result.compression = tasks::spawn_blocking(sample).await??;
             }
         }
     }
@@ -211,13 +212,13 @@ async fn peer(
             f.var((WARM_UP + MEASURE).as_millis() as u64 + 500);
             wire::write(cs, f.finish()).await?;
             let received = Arc::new(AtomicU64::new(0));
-            let reader = tokio::spawn(drain(lanes.clone(), received.clone()));
+            let reader = tasks::spawn(drain(lanes.clone(), received.clone()));
             route.down = Some(measure(&received).await);
             reader.abort();
         }
         if directions[1] {
             let sent = Arc::new(AtomicU64::new(0));
-            let writers = tokio::spawn(fill(lanes.clone(), sent.clone()));
+            let writers = tasks::spawn(fill(lanes.clone(), sent.clone()));
             route.up = Some(measure(&sent).await);
             writers.abort();
         }
@@ -239,11 +240,11 @@ async fn measure(bytes: &AtomicU64) -> f64 {
 /// Reads and forgets everything that arrives.
 async fn drain(lanes: Arc<Lanes>, received: Arc<AtomicU64>) {
     let mut new = lanes.watch();
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = tasks::Set::new();
     while let Some(conn) = new.recv().await {
         let received = received.clone();
         tasks.spawn(async move {
-            let mut streams = tokio::task::JoinSet::new();
+            let mut streams = tasks::Set::new();
             while let Ok(mut stream) = conn.accept_uni().await {
                 let received = received.clone();
                 streams.spawn(async move {
@@ -265,7 +266,7 @@ async fn fill(lanes: Arc<Lanes>, sent: Arc<AtomicU64>) {
             .fill(&mut noise);
     }
     let noise = Bytes::from(noise);
-    let mut streams = tokio::task::JoinSet::new();
+    let mut streams = tasks::Set::new();
     for conn in lanes.connections() {
         for _ in 0..STREAMS_PER_LANE {
             let (conn, noise, sent) = (conn.clone(), noise.clone(), sent.clone());
@@ -301,7 +302,7 @@ pub async fn serve(lanes: Arc<Lanes>, mut cr: quinn::RecvStream) {
 
 /// Compresses parts of the source as a transfer would.
 fn compression(path: &str, cfg: &Config) -> Result<Option<Compression>> {
-    let tree = scan_source(path, &Filter::new(&cfg.options)?)?;
+    let tree = scan_source(path, &Filter::new(&cfg.options)?, None)?;
     let files: Vec<_> = tree.entries.iter().filter(|e| e.size > 0).collect();
     let step = files.len().div_ceil(SAMPLES).max(1);
     let files: Vec<_> = files.into_iter().step_by(step).collect();
