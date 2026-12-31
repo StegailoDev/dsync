@@ -20,7 +20,7 @@ in `/usr/local/bin` (for root), `~/.local/bin` or `%LOCALAPPDATA%\Programs\dsync
 or directory:
 
 ```sh
-curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.4.3 sh
+curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.5.0 sh
 ```
 
 You can also download an archive from the

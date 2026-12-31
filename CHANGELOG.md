@@ -3,6 +3,20 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
+## 0.5.0
+
+Works together with 0.2.0 and later on the other side. An older dsync that would have to
+limit or keep something itself is refused with a message.
+
+* **`--backup-dir DIR`** keeps the old versions of files that are replaced or deleted,
+  in a directory inside of the destination or elsewhere. Also for S3, in both directions
+  and with `watch`.
+* **`--max-delete N`** deletes nothing if it would be more files than that. `--two-way`
+  and `watch` stop before they change anything then.
+* **`--bwlimit 20M`** leaves something of the line for others. For all kinds of
+  transfers, all connections together.
+* The library has the same as `backup_dir`, `max_delete` and `bwlimit` in `Options`.
+
 ## 0.4.3
 
 Works together with 0.2.0 and later on the other side. `list` and `remove` need 0.4.3
