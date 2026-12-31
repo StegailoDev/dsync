@@ -64,6 +64,10 @@ either, and reported.
   dsync leaves this directory alone: it is not copied from the source, and nothing in it
   is deleted. With `.old/monday`, that is true for all of `.old`, because its name begins
   with a dot. With `old/monday`, it is only true for `old/monday`.
+* **This only holds for runs with `--backup-dir`.** Without it, `.old` is a directory like
+  any other: `--delete` removes it with all old versions, because the source has no such
+  directory, and copying the destination back copies them, too. Add `--ignore /.old/` to
+  these runs, or keep the old versions outside of the destination.
 * A path such as `/srv/old` or `../old` is somewhere else and must not overlap with the
   destination. With a [daemon](#daemon), `/old` starts at its root, and in S3 at the
   bucket. On another disk, or without hard links, files are copied there.
