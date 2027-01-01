@@ -1,6 +1,7 @@
 //! Terminal output.
 
 use crate::Failure;
+use crate::update::Update;
 use dsync::internal::json_string;
 use dsync::{Cleaned, Event, Probe, Progress, Report, Route, Synced};
 use std::io::{IsTerminal, Write};
@@ -402,6 +403,18 @@ pub fn print_cleaned(c: &Cleaned, dry_run: bool) {
         line += "\nnothing was changed (--dry-run)";
     }
     eprintln!("{line}");
+}
+
+pub fn print_update(u: &Update) {
+    let (from, to, path) = (u.from, &u.to, u.path.display());
+    if !u.available() {
+        return eprintln!("dsync {to} is installed already: {path}");
+    }
+    match u.updated {
+        true => eprintln!("dsync {to} is installed, before it was {from}: {path}"),
+        false => eprintln!("dsync {to} is available, {from} is installed: {path}"),
+    }
+    eprintln!("what is new: {}", u.notes());
 }
 
 /// A table of the ways, with the fastest one marked.

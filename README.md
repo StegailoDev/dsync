@@ -70,7 +70,8 @@ irm https://dsync.stegailo.com/install.ps1 | iex
 ```
 
 Or download any version from the [releases page](https://dsync.stegailo.com/releases/),
-or build it with `cargo install dsync-cli`.
+or build it with `cargo install dsync-cli`. Later, `dsync update` installs the latest
+version.
 
 Install it on the remote machine as well. S3 and downloads do not need that.
 

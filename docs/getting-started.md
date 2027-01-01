@@ -20,8 +20,10 @@ in `/usr/local/bin` (for root), `~/.local/bin` or `%LOCALAPPDATA%\Programs\dsync
 or directory:
 
 ```sh
-curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.6.0 sh
+curl -fsSL https://dsync.stegailo.com/install.sh | DSYNC_VERSION=0.6.1 sh
 ```
+
+Later, `dsync update` replaces it with the [latest version](cli.md#updating).
 
 You can also download an archive from the
 [releases page](https://dsync.stegailo.com/releases/), or build dsync with

@@ -38,6 +38,7 @@ With `--json`, stdout has nothing but JSON, one object per line. Each has an
 | `synced` | `dsync watch`: changes were copied | `to_dst`, `to_src`, `moved`, `deleted`, `literal_bytes`, `elapsed_s` |
 | `report` | the last line, if it worked | see below |
 | `cleaned` | the last line of `dsync clean` | `removed` (`path`, `size` and `mtime` of each), `bytes`, `in_use`, `newer`, `failed` |
+| `update` | the last line of `dsync update` | `installed` (the version before), `version` (the latest, or the one you asked for), `updated`, `path` |
 | `probe` | the last line of `dsync probe` | `routes`, `fastest`, `compression` |
 | `error` | the last line, if it failed | `error` |
 

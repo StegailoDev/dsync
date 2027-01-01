@@ -5,6 +5,7 @@ dsync [OPTIONS] SRC DST              copy
 dsync watch [OPTIONS] A B            keep both the same until Ctrl-C
 dsync probe [OPTIONS] SRC [DST]      measure which way is the fastest
 dsync clean [OPTIONS] PLACE          remove what interrupted transfers have left
+dsync update [-n] [X.Y.Z]            install the latest or another version of dsync
 dsync serve --root DIR [OPTIONS]     run a daemon
 ```
 
@@ -450,6 +451,31 @@ DSYNC_TOKEN=secret dsync dsync://server/reports/ ./reports/
 The client trusts a server's certificate the first time it connects and
 refuses if it changes later, like SSH does. To check it the first time too,
 pass the fingerprint that the daemon prints: `--fingerprint HEX`.
+
+## Updating
+
+```sh
+dsync update            # install the latest version
+dsync update -n         # is there a newer one?
+dsync update 0.6.1      # exactly this one, which may also be older
+```
+
+It downloads the release from dsync.stegailo.com, checks its SHA-256, tries whether it
+runs here, and only then replaces the program you have called, in one step. If anything
+fails, the old one stays. Where you may not write, such as in `/usr/local/bin`, use `sudo`.
+
+* Transfers, `dsync watch` and daemons that are running go on with the old version until
+  you start them again. On Windows, a hidden directory `.dsync-update-…` with the old
+  program stays next to the new one that long, and a later `dsync update` removes it.
+* Other computers have their own dsync: `ssh root@server dsync update`.
+* There are releases for Linux and Windows, on x86-64 and ARM64. Elsewhere, use
+  `cargo install dsync-cli --locked`.
+
+dsync never looks for updates by itself. To stay up to date, let cron do it once a week:
+
+```
+0 4 * * 1  /usr/local/bin/dsync update -q
+```
 
 ## What is preserved
 

@@ -3,6 +3,14 @@
 Versions follow [Semantic Versioning](https://semver.org). From 0.2.0 on,
 different versions work together.
 
+## 0.6.1
+
+Works together with 0.2.0 and later on the other side.
+
+* **`dsync update`** downloads the latest release, checks its SHA-256 and replaces the
+  program that runs. `dsync update -n` only tells whether there is a newer one, and
+  `dsync update 0.6.1` installs this version. dsync never looks for updates by itself.
+
 ## 0.6.0
 
 Works together with 0.2.0 and later on the other side. What is new needs 0.6.0 there, too,

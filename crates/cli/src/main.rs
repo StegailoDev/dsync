@@ -1,8 +1,9 @@
 //! The `dsync` command.
 
 mod ui;
+mod update;
 
-use dsync::{Config, DEFAULT_PORT, ErrorKind, Events, ServeConfig};
+use dsync::{Config, DEFAULT_PORT, ErrorKind, Event, Events, ServeConfig};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -41,6 +42,7 @@ dsync: fast, verified file synchronization
   dsync watch A B          keep both the same until Ctrl-C
   dsync probe SRC [DST]    measure which way is the fastest
   dsync clean PLACE        remove what interrupted transfers have left
+  dsync update             install the latest version of dsync
   dsync serve --root DIR   run a daemon for dsync:// clients
 
 SRC and DST are local paths, HOST:PATH over SSH, dsync://HOST/PATH or
@@ -74,6 +76,7 @@ Usage:
   dsync watch [OPTIONS] A B            keep both the same until Ctrl-C
   dsync probe [OPTIONS] SRC [DST]      measure which way is the fastest
   dsync clean [OPTIONS] PLACE          remove what interrupted transfers have left
+  dsync update [-n] [X.Y.Z]            install the latest or another version of dsync
   dsync serve --root DIR [OPTIONS]     (see dsync serve --help)
 
 Places:
@@ -177,6 +180,10 @@ Cleaning:
   stays. -n only shows them, --ignore works, too.
       --older-than TIME    only what was last written to so long ago, such as 2h
                            or 7d (default 1d)
+
+Updating:
+  dsync update downloads the latest release, checks its SHA-256 and replaces this
+  program, if that is older. -n only tells whether there is a newer one.
 
 From S3 to S3:
       --ignore-existing    copy only what is missing in DST
@@ -388,6 +395,10 @@ fn run() -> Result<ExitCode> {
             dsync::internal::run_attach(port.map_err(|_| usage("--attach needs a port", ""))?)?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some("--updated") if args.items.len() == 2 => {
+            update::finish(&args.items[1]);
+            return Ok(ExitCode::SUCCESS);
+        }
         Some("serve") => {
             args.pos = 1;
             return run_daemon(args);
@@ -489,6 +500,9 @@ fn run() -> Result<ExitCode> {
     }
     if older_than.is_some() {
         return Err(usage("--older-than is for dsync clean", ""));
+    }
+    if is_command("update") {
+        return update(&positional[1..], output);
     }
     if is_command("probe") {
         return probe(&positional[1..], cfg, output, json);
@@ -601,6 +615,37 @@ fn clean(
         true => ExitCode::SUCCESS,
         false => ExitCode::from(23),
     })
+}
+
+fn update(version: &[String], output: ui::Output) -> Result<ExitCode> {
+    if version.len() > 1 {
+        let hint = "the form is dsync update [X.Y.Z]";
+        return Err(usage("only one version can be installed", hint));
+    }
+    let (quiet, dry_run, json) = (output.quiet, output.dry_run, output.json);
+    let progress = output.progress;
+    let ui = ui::Ui::new(output);
+    let events = Events::new({
+        let ui = ui.clone();
+        move |event| {
+            // The files it downloads are of no interest.
+            if matches!(event, Event::Progress(_) | Event::Warning(_)) {
+                ui.event(event);
+            }
+        }
+    });
+    let wanted = version.first().map(String::as_str);
+    let result = update::update(wanted, dry_run, progress, events);
+    ui.finish();
+    let Some(result) = result? else {
+        return Ok(ExitCode::from(130));
+    };
+    if json {
+        ui::print_json("update", &result.to_json());
+    } else if !quiet {
+        ui::print_update(&result);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_version() -> ExitCode {
